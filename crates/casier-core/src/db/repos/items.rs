@@ -322,6 +322,76 @@ pub fn update_title_and_sync_fts(
     Ok(())
 }
 
+/// Updates an item's `body_text` and `updated_at`, then refreshes its `items_fts` entry.
+///
+/// # Errors
+/// Returns `CoreError::NotFound` if the item does not exist, or `CoreError::Sqlite`.
+pub fn update_body_text_and_sync_fts(
+    conn: &Connection,
+    id: Uuid,
+    body_text: &str,
+    updated_at: i64,
+) -> CoreResult<()> {
+    let id_str = id.to_string();
+    let changed = conn.execute(
+        "UPDATE items SET body_text = ?2, updated_at = ?3 WHERE id = ?1",
+        params![id_str, body_text, updated_at],
+    )?;
+    if changed == 0 {
+        return Err(CoreError::NotFound(format!("item {id_str}")));
+    }
+    sync_item_fts(conn, &id_str)?;
+    Ok(())
+}
+
+/// Returns the set of item UUIDs matching optional metadata filters, suitable for
+/// pre-filtering `VectorArena` scans during hybrid RRF search.
+///
+/// # Errors
+/// Returns `CoreError::Sqlite` or `CoreError::InvalidInput` on malformed UUIDs.
+pub fn list_filtered_ids(
+    conn: &Connection,
+    kind: Option<ItemKind>,
+    status: Option<ItemStatus>,
+    category_slug: Option<&str>,
+    tag: Option<&str>,
+) -> CoreResult<std::collections::HashSet<Uuid>> {
+    let mut sql = String::from("SELECT i.id FROM items i WHERE 1 = 1");
+    let mut bind: Vec<Value> = Vec::new();
+
+    if let Some(kind) = kind {
+        sql.push_str(" AND i.kind = ?");
+        bind.push(Value::Text(kind.as_str().to_owned()));
+    }
+    if let Some(status) = status {
+        sql.push_str(" AND i.status = ?");
+        bind.push(Value::Text(status.as_str().to_owned()));
+    }
+    if let Some(category_slug) = category_slug {
+        sql.push_str(" AND i.category_slug = ?");
+        bind.push(Value::Text(category_slug.to_owned()));
+    }
+    if let Some(tag) = tag {
+        sql.push_str(
+            " AND EXISTS (
+                SELECT 1
+                FROM item_tags it
+                JOIN tags t ON t.id = it.tag_id
+                WHERE it.item_id = i.id AND t.slug = ?
+            )",
+        );
+        bind.push(Value::Text(tag.to_owned()));
+    }
+
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(params_from_iter(bind), |row| row.get::<_, String>(0))?;
+    let mut ids = std::collections::HashSet::new();
+    for row in rows {
+        ids.insert(parse_uuid(&row?)?);
+    }
+    Ok(ids)
+}
+
 struct RawItem {
     id: String,
     kind: String,

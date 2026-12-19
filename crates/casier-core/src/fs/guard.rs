@@ -196,12 +196,11 @@ fn expand_path_variants(path: &Path) -> Vec<PathBuf> {
         }
     } else if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty())
         && let Some(name) = path.file_name()
+        && let Ok(canon_parent) = std::fs::canonicalize(parent)
     {
-        if let Ok(canon_parent) = std::fs::canonicalize(parent) {
-            let joined = canon_parent.join(name);
-            if joined != path {
-                variants.push(joined);
-            }
+        let joined = canon_parent.join(name);
+        if joined != path {
+            variants.push(joined);
         }
     }
     variants

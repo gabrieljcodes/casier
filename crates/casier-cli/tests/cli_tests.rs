@@ -2,12 +2,13 @@
 
 use std::path::PathBuf;
 
-use casier_cli::cli::{Cli, Command, ConfigCommand, SearchModeArg};
+use casier_cli::cli::{Cli, Command, ConfigCommand, ModelsCommand, SearchModeArg, SimilarModeArg};
 use casier_cli::client::{CliError, SseFrame, SseParser, decode_sse_event, encode_query_component};
 use casier_cli::{config_cmd, format, resolve_ingest_path};
 use casier_protocol::{
-    CasierConfig, DryRunAction, DryRunResponse, FileEntry, GpuState, GpuTelemetry, IngestResponse,
-    Item, ItemDetail, ItemKind, ItemStatus, ItemSummary, LedgerOp, LedgerOpKind, ListItemsResponse,
+    CasierConfig, CpuRuntimeStatus, DryRunAction, DryRunResponse, FileEntry, GpuState,
+    GpuTelemetry, IngestResponse, Item, ItemDetail, ItemKind, ItemStatus, ItemSummary, LedgerOp,
+    LedgerOpKind, ListItemsResponse, ModelKind, ModelStatusEntry, ModelStatusResponse,
     MoveResponse, PinResponse, SearchHit, SearchMatchSource, SearchMode, SearchResponse, SseEvent,
     StatusResponse, TagAssignment, TagSource, UndoResponse,
 };
@@ -176,6 +177,91 @@ fn cli_parses_global_flags_and_subcommands() {
 }
 
 #[test]
+fn cli_parses_similar_and_models_subcommands() {
+    let id = Uuid::from_u128(0x0190_0000_0000_7000_8000_0000_0000_0077);
+    let sim_id = Cli::try_parse_from([
+        "casier",
+        "similar",
+        &id.to_string(),
+        "--mode",
+        "visual",
+        "--limit",
+        "5",
+    ])
+    .expect("similar uuid should parse");
+    match sim_id.command {
+        Command::Similar(args) => {
+            assert_eq!(args.target, id.to_string());
+            assert_eq!(args.mode, SimilarModeArg::Visual);
+            assert_eq!(args.limit, Some(5));
+        }
+        other => panic!("unexpected command: {other:?}"),
+    }
+
+    let sim_file = Cli::try_parse_from(["casier", "similar", "./shot.png", "--limit", "3"])
+        .expect("similar file should parse");
+    match sim_file.command {
+        Command::Similar(args) => {
+            assert_eq!(args.target, "./shot.png");
+            assert_eq!(args.mode, SimilarModeArg::All);
+            assert_eq!(args.limit, Some(3));
+        }
+        other => panic!("unexpected command: {other:?}"),
+    }
+
+    let models_list =
+        Cli::try_parse_from(["casier", "models", "list", "--verify"]).expect("models list");
+    match models_list.command {
+        Command::Models(args) => match args.command {
+            ModelsCommand::List { verify } => assert!(verify),
+            other @ ModelsCommand::Pull { .. } => {
+                panic!("unexpected models subcommand: {other:?}")
+            }
+        },
+        other => panic!("unexpected command: {other:?}"),
+    }
+
+    let models_pull = Cli::try_parse_from([
+        "casier",
+        "models",
+        "pull",
+        "siglip2-base-patch16-256",
+        "--verify",
+    ])
+    .expect("models pull ids");
+    match models_pull.command {
+        Command::Models(args) => match args.command {
+            ModelsCommand::Pull { ids, all, verify } => {
+                assert_eq!(ids, vec!["siglip2-base-patch16-256"]);
+                assert!(!all);
+                assert!(verify);
+            }
+            other @ ModelsCommand::List { .. } => {
+                panic!("unexpected models subcommand: {other:?}")
+            }
+        },
+        other => panic!("unexpected command: {other:?}"),
+    }
+
+    let models_all =
+        Cli::try_parse_from(["casier", "models", "pull", "--all"]).expect("models pull all");
+    match models_all.command {
+        Command::Models(args) => match args.command {
+            ModelsCommand::Pull { ids, all, verify } => {
+                let empty: [String; 0] = [];
+                assert_eq!(ids, empty);
+                assert!(all);
+                assert!(!verify);
+            }
+            other @ ModelsCommand::List { .. } => {
+                panic!("unexpected models subcommand: {other:?}")
+            }
+        },
+        other => panic!("unexpected command: {other:?}"),
+    }
+}
+
+#[test]
 fn formatters_core_views_produce_clean_output_and_valid_json() {
     let id = Uuid::from_u128(0x0190_0000_0000_7000_8000_0000_0000_0010);
 
@@ -202,10 +288,17 @@ fn formatters_core_views_produce_clean_output_and_valid_json() {
         cooling_items: 3,
         needs_review_items: 1,
         watcher_active: true,
+        cpu_ai: Some(CpuRuntimeStatus {
+            visual_loaded: true,
+            text_loaded: false,
+            visual_vectors: 18,
+            text_vectors: 42,
+        }),
     };
     let status_text = format::format_status(&status);
     assert!(status_text.contains("casierd  0.1.0"));
     assert!(status_text.contains("watcher  active"));
+    assert!(status_text.contains("cpu_ai   visual=loaded (18 vec)  text=unloaded (42 vec)"));
     assert!(status_text.contains("7100/8188 MiB free"));
     assert!(serde_json::to_string(&status).is_ok());
 
@@ -308,6 +401,74 @@ fn formatters_mutations_and_events_produce_clean_output() {
     });
     assert!(sse_text.contains("ledger_executed"));
     assert!(sse_text.contains("ops=3"));
+}
+
+#[test]
+fn format_models_status_covers_all_states() {
+    assert_eq!(
+        format::format_models_status(&ModelStatusResponse { models: Vec::new() }),
+        "No models configured."
+    );
+    let models = ModelStatusResponse {
+        models: vec![
+            ModelStatusEntry {
+                id: "siglip2-base-patch16-256".to_owned(),
+                kind: ModelKind::Visual,
+                filename: "vision_model_quantized.onnx".to_owned(),
+                path: PathBuf::from("/models/vision.onnx"),
+                revision: "abc".to_owned(),
+                expected_sha256: Some("deadbeef".to_owned()),
+                installed: true,
+                verified: true,
+                size_bytes: Some(94_737_653),
+                size_hint_mib: Some(90),
+            },
+            ModelStatusEntry {
+                id: "qwen3-vl-4b".to_owned(),
+                kind: ModelKind::Vlm,
+                filename: "Qwen3VL-4B-Instruct-Q4_K_M.gguf".to_owned(),
+                path: PathBuf::from("/models/qwen.gguf"),
+                revision: "def".to_owned(),
+                expected_sha256: Some("cafebabe".to_owned()),
+                installed: true,
+                verified: false,
+                size_bytes: Some(4096),
+                size_hint_mib: Some(2382),
+            },
+            ModelStatusEntry {
+                id: "qwen3-vl-8b".to_owned(),
+                kind: ModelKind::Vlm,
+                filename: "Qwen3VL-8B-Instruct-Q4_K_M.gguf".to_owned(),
+                path: PathBuf::from("/models/qwen8.gguf"),
+                revision: "ghi".to_owned(),
+                expected_sha256: None,
+                installed: true,
+                verified: false,
+                size_bytes: Some(512),
+                size_hint_mib: None,
+            },
+            ModelStatusEntry {
+                id: "multilingual-e5-small".to_owned(),
+                kind: ModelKind::Text,
+                filename: "model.onnx".to_owned(),
+                path: PathBuf::from("/models/model.onnx"),
+                revision: "jkl".to_owned(),
+                expected_sha256: Some("1234".to_owned()),
+                installed: false,
+                verified: false,
+                size_bytes: None,
+                size_hint_mib: Some(448),
+            },
+        ],
+    };
+    let models_text = format::format_models_status(&models);
+    assert!(models_text.contains("siglip2-base-patch16-256"));
+    assert!(models_text.contains("90.3 MiB"));
+    assert!(models_text.contains("ok"));
+    assert!(models_text.contains("unverified"));
+    assert!(models_text.contains("unpinned"));
+    assert!(models_text.contains("~448 MiB"));
+    assert!(models_text.contains("3/4 model file(s) installed"));
 }
 
 #[test]

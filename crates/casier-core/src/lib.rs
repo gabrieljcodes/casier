@@ -1,8 +1,14 @@
-//! Domain storage core, safe filesystem organizer, and watchers for `casier`.
+//! Domain storage core, safe filesystem organizer, watchers, Tier 1 CPU
+//! extractors, ONNX embeddings, `simsimd` vector arena, hybrid RRF search,
+//! and model manifest/downloader for `casier`.
 
+pub mod ai;
 pub mod db;
 pub mod error;
+pub mod extract;
 pub mod fs;
+pub mod models;
+pub mod search;
 pub mod watch;
 
 pub use db::Database;

@@ -7,7 +7,8 @@ use bytes::Bytes;
 use casier_protocol::{
     ApiError, DryRunResponse, ErrorCode, IngestRequest, IngestResponse, ItemDetail, ListItemsQuery,
     ListItemsResponse, MoveRequest, MoveResponse, PinRequest, PinResponse, ProtocolError,
-    SearchQuery, SearchResponse, SseEvent, StatusResponse, UndoRequest, UndoResponse,
+    SearchQuery, SearchResponse, SimilarFileRequest, SimilarQuery, SseEvent, StatusResponse,
+    UndoRequest, UndoResponse,
 };
 use http::{Method, Request, StatusCode, header};
 use http_body_util::{BodyExt, Full};
@@ -88,6 +89,18 @@ pub enum CliError {
         /// Reason string.
         reason: String,
     },
+
+    /// Standalone `casier-core` error (e.g. model manifest/download).
+    #[error(transparent)]
+    Core(#[from] casier_core::error::CoreError),
+
+    /// Invalid arguments passed to `casier models`.
+    #[error("{0}")]
+    InvalidModelsArgs(String),
+
+    /// Background blocking task failed to join.
+    #[error("background task failed: {0}")]
+    TaskJoin(String),
 }
 
 /// Async HTTP/1.1 + SSE client bound to a `casierd` Unix Domain Socket.
@@ -139,6 +152,22 @@ impl CasierClient {
         }
         let target = format!("/v1/search{}", build_query(&pairs));
         self.request_json::<(), _>(Method::GET, &target, None).await
+    }
+
+    /// Sends `POST /v1/search/similar/{id}`.
+    pub async fn similar_item(
+        &self,
+        id: Uuid,
+        query: &SimilarQuery,
+    ) -> Result<SearchResponse, CliError> {
+        let target = format!("/v1/search/similar/{id}");
+        self.request_json(Method::POST, &target, Some(query)).await
+    }
+
+    /// Sends `POST /v1/search/similar-file`.
+    pub async fn similar_file(&self, req: &SimilarFileRequest) -> Result<SearchResponse, CliError> {
+        self.request_json(Method::POST, "/v1/search/similar-file", Some(req))
+            .await
     }
 
     /// Queries `GET /v1/items`.
@@ -251,11 +280,11 @@ impl CasierClient {
             })?;
             if let Ok(chunk) = frame.into_data() {
                 for sse_frame in parser.push(&chunk) {
-                    if let Some(event) = decode_sse_event(&sse_frame)? {
-                        if !on_event(event)? {
-                            conn_task.abort();
-                            return Ok(());
-                        }
+                    if let Some(event) = decode_sse_event(&sse_frame)?
+                        && !on_event(event)?
+                    {
+                        conn_task.abort();
+                        return Ok(());
                     }
                 }
             }
@@ -464,15 +493,15 @@ pub fn decode_sse_event(frame: &SseFrame) -> Result<Option<SseEvent>, CliError> 
     if let Ok(event) = serde_json::from_str::<SseEvent>(&frame.data) {
         return Ok(Some(event));
     }
-    if let Some(ref event_name) = frame.event {
-        if event_name != "message" {
-            let payload: serde_json::Value = serde_json::from_str(&frame.data)?;
-            let wrapped = serde_json::json!({
-                "event": event_name,
-                "data": payload,
-            });
-            return Ok(Some(serde_json::from_value::<SseEvent>(wrapped)?));
-        }
+    if let Some(ref event_name) = frame.event
+        && event_name != "message"
+    {
+        let payload: serde_json::Value = serde_json::from_str(&frame.data)?;
+        let wrapped = serde_json::json!({
+            "event": event_name,
+            "data": payload,
+        });
+        return Ok(Some(serde_json::from_value::<SseEvent>(wrapped)?));
     }
     Ok(Some(serde_json::from_str::<SseEvent>(&frame.data)?))
 }

@@ -1,7 +1,8 @@
 use std::convert::Infallible;
 use std::io::ErrorKind;
 use std::path::Path;
-use std::time::{Duration, Instant};
+use std::sync::PoisonError;
+use std::time::Duration;
 
 use axum::extract::rejection::{JsonRejection, QueryRejection};
 use axum::extract::{Path as AxumPath, Query, Request, State};
@@ -11,15 +12,19 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use casier_core::CoreError;
-use casier_core::db::fts::{FtsSearchParams, search_fts};
 use casier_core::db::repos::items::{ItemCursor, ItemListFilter};
 use casier_core::db::repos::{files, items, tags};
+use casier_core::extract::thumb::load_bounded_image;
 use casier_core::fs::pipeline::{IngestOptions, OrganizerService, build_item_detail};
+use casier_core::models::list_model_status;
+use casier_core::search::rrf::{
+    SimilarFilter, find_similar_to_image, find_similar_with_filters, hybrid_search,
+};
 use casier_protocol::api::{
     ApiError, DryRunResponse, ErrorCode, GpuTelemetry, IngestRequest, IngestResponse, ItemDetail,
-    ItemSummary, ListItemsQuery, ListItemsResponse, MoveRequest, MoveResponse, PinRequest,
-    PinResponse, SearchHit, SearchMatchSource, SearchQuery, SearchResponse, SseEvent,
-    StatusResponse, UndoRequest, UndoResponse,
+    ItemSummary, ListItemsQuery, ListItemsResponse, ModelStatusResponse, MoveRequest, MoveResponse,
+    PinRequest, PinResponse, SearchQuery, SearchResponse, SimilarFileRequest, SimilarQuery,
+    SseEvent, StatusResponse, UndoRequest, UndoResponse,
 };
 use casier_protocol::domain::{GpuState, ItemKind, ItemStatus, JobStatus, SearchMode};
 use futures_util::stream::{self, Stream, StreamExt};
@@ -33,7 +38,6 @@ use crate::state::{AppState, constant_time_eq, now_unix_secs};
 
 const DEFAULT_LIST_LIMIT: usize = 50;
 const MAX_QUERY_LIMIT: usize = 500;
-const MAX_SNIPPET_CHARS: usize = 200;
 const SSE_KEEP_ALIVE_SECS: u64 = 15;
 
 /// Builds the pure domain Axum router mounted on the owner-only `0600` Unix Domain Socket.
@@ -41,6 +45,9 @@ pub fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/v1/status", get(get_status))
         .route("/v1/search", get(search_items))
+        .route("/v1/search/similar/{id}", post(search_similar_item))
+        .route("/v1/search/similar-file", post(search_similar_file))
+        .route("/v1/models", get(get_models))
         .route("/v1/items", get(list_items))
         .route("/v1/items/{id}", get(get_item))
         .route("/v1/ingest", post(ingest_file))
@@ -313,6 +320,7 @@ async fn get_status(State(state): State<AppState>) -> Result<Json<StatusResponse
         cooling_items,
         needs_review_items,
         watcher_active: state.is_watcher_active(),
+        cpu_ai: Some(state.cpu_runtime_status()),
     }))
 }
 
@@ -320,77 +328,156 @@ async fn search_items(
     State(state): State<AppState>,
     query_res: Result<Query<SearchQuery>, QueryRejection>,
 ) -> Result<Json<SearchResponse>, HttpApiError> {
-    let query = extract_query(query_res)?;
-    let started = Instant::now();
-    let limit = query.limit.min(MAX_QUERY_LIMIT);
+    let mut query = extract_query(query_res)?;
+    query.limit = query.limit.min(MAX_QUERY_LIMIT);
 
-    let effective_kind = if query.mode == SearchMode::Links {
-        if let Some(kind) = query.kind
-            && kind != ItemKind::Link
-        {
-            return Ok(Json(SearchResponse {
-                query: query.q,
-                mode: query.mode,
-                hits: Vec::new(),
-                total_returned: 0,
-                next_cursor: None,
-                took_ms: elapsed_ms(started),
-            }));
-        }
-        Some(ItemKind::Link)
-    } else {
-        query.kind
-    };
+    let visual_arena = state.visual_arena.clone();
+    let text_arena = state.text_arena.clone();
+    let cpu_ai = state.cpu_ai.clone();
+    let visual_min_score = state.config.ai_cpu.visual_min_score;
 
-    let fts_params = FtsSearchParams {
-        query: query.q.clone(),
-        kind: effective_kind,
-        status: query.status,
-        category_slug: query.category_slug.clone(),
-        tag: query.tag.clone(),
-        limit,
-    };
+    let response = run_db(&state, move |db| {
+        let visual_embedder = if matches!(query.mode, SearchMode::All | SearchMode::Visual) {
+            cpu_ai.try_visual_embedder()
+        } else {
+            None
+        };
+        let text_embedder = if matches!(
+            query.mode,
+            SearchMode::All | SearchMode::Text | SearchMode::Links
+        ) {
+            cpu_ai.try_text_embedder()
+        } else {
+            None
+        };
 
-    let hits = run_db(&state, move |db| {
-        let conn = db.conn();
-        let raw_hits = search_fts(conn, &fts_params)?;
-        let mut results = Vec::with_capacity(raw_hits.len());
-        for hit in raw_hits {
-            let Some(item) = items::get(conn, hit.item_id)? else {
-                continue;
-            };
-            let file = if item.kind == ItemKind::File {
-                files::get(conn, item.id)?
-            } else {
-                None
-            };
-            let item_tags = tags::list_for_item(conn, item.id)?
-                .into_iter()
-                .map(|t| t.slug)
-                .collect();
-            let snippet = build_snippet(&hit.summary);
-            results.push(SearchHit {
-                item,
-                file,
-                tags: item_tags,
-                score: f64_to_f32(hit.score),
-                sources: vec![SearchMatchSource::Fts],
-                snippet,
-            });
-        }
-        Ok(results)
+        let visual_guard = visual_arena.read().unwrap_or_else(PoisonError::into_inner);
+        let text_guard = text_arena.read().unwrap_or_else(PoisonError::into_inner);
+        hybrid_search(
+            db,
+            &query,
+            &visual_guard,
+            &text_guard,
+            visual_embedder.as_deref(),
+            text_embedder.as_deref(),
+            visual_min_score,
+        )
     })
     .await?;
 
-    let total_returned = hits.len();
-    Ok(Json(SearchResponse {
-        query: query.q,
-        mode: query.mode,
-        hits,
-        total_returned,
-        next_cursor: None,
-        took_ms: elapsed_ms(started),
-    }))
+    Ok(Json(response))
+}
+
+async fn search_similar_item(
+    State(state): State<AppState>,
+    AxumPath(raw_id): AxumPath<String>,
+    body_res: Result<Json<SimilarQuery>, JsonRejection>,
+) -> Result<Json<SearchResponse>, HttpApiError> {
+    let id = parse_uuid_param(&raw_id)?;
+    let req = extract_json(body_res)?;
+    let mode = req.mode.unwrap_or(SearchMode::All);
+    let limit = req.limit.unwrap_or(DEFAULT_LIST_LIMIT).min(MAX_QUERY_LIMIT);
+    let filter = SimilarFilter {
+        kind: None,
+        status: None,
+        category_slug: req.category,
+        tag: req.tag,
+        calibration: None,
+    };
+
+    let visual_arena = state.visual_arena.clone();
+    let text_arena = state.text_arena.clone();
+    let visual_min_score = state.config.ai_cpu.visual_min_score;
+
+    let response = run_db(&state, move |db| {
+        let visual_guard = visual_arena.read().unwrap_or_else(PoisonError::into_inner);
+        let text_guard = text_arena.read().unwrap_or_else(PoisonError::into_inner);
+        find_similar_with_filters(
+            db,
+            id,
+            &visual_guard,
+            &text_guard,
+            mode,
+            limit,
+            visual_min_score,
+            &filter,
+        )
+    })
+    .await?;
+
+    Ok(Json(response))
+}
+
+async fn search_similar_file(
+    State(state): State<AppState>,
+    body_res: Result<Json<SimilarFileRequest>, JsonRejection>,
+) -> Result<Json<SearchResponse>, HttpApiError> {
+    let req = extract_json(body_res)?;
+    if req.path.as_os_str().is_empty() {
+        return Err(HttpApiError::bad_request(
+            "similar-file path cannot be empty",
+        ));
+    }
+    if !req.path.is_absolute() {
+        return Err(HttpApiError::bad_request(
+            "similar-file path must be an absolute path",
+        ));
+    }
+    let meta = std::fs::symlink_metadata(&req.path).map_err(|err| {
+        if err.kind() == ErrorKind::NotFound {
+            HttpApiError::not_found(format!("file `{}` not found", req.path.display()))
+        } else {
+            HttpApiError::bad_request(format!("cannot stat `{}`: {err}", req.path.display()))
+        }
+    })?;
+    if !meta.file_type().is_file() {
+        return Err(HttpApiError::bad_request(format!(
+            "`{}` must be a regular file",
+            req.path.display()
+        )));
+    }
+
+    let embedder = match state.cpu_ai.visual_embedder() {
+        Ok(embedder) => embedder,
+        Err(err) => {
+            return Err(HttpApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                ErrorCode::Unavailable,
+                format!("visual embedding model unavailable: {err}"),
+            ));
+        }
+    };
+
+    let limit = req.limit.unwrap_or(DEFAULT_LIST_LIMIT).min(MAX_QUERY_LIMIT);
+    let path = req.path;
+    let visual_arena = state.visual_arena.clone();
+    let visual_min_score = state.config.ai_cpu.visual_min_score;
+
+    let response = run_db(&state, move |db| {
+        let img = load_bounded_image(&path)?;
+        let visual_guard = visual_arena.read().unwrap_or_else(PoisonError::into_inner);
+        find_similar_to_image(
+            db,
+            &img,
+            &visual_guard,
+            embedder.as_ref(),
+            limit,
+            visual_min_score,
+        )
+    })
+    .await?;
+
+    Ok(Json(response))
+}
+
+async fn get_models(
+    State(state): State<AppState>,
+) -> Result<Json<ModelStatusResponse>, HttpApiError> {
+    let config = state.config.clone();
+    let models = tokio::task::spawn_blocking(move || list_model_status(&config, false))
+        .await
+        .map_err(|err| HttpApiError::internal(format!("worker task panicked: {err}")))?;
+    Ok(Json(ModelStatusResponse { models }))
 }
 
 async fn list_items(
@@ -693,27 +780,4 @@ const fn sse_event_name(ev: &SseEvent) -> &'static str {
         SseEvent::LedgerUndone { .. } => "ledger_undone",
         SseEvent::Heartbeat { .. } => "heartbeat",
     }
-}
-
-fn build_snippet(summary: &str) -> Option<String> {
-    let trimmed = summary.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let mut iter = trimmed.chars();
-    let head: String = iter.by_ref().take(MAX_SNIPPET_CHARS).collect();
-    if iter.next().is_some() {
-        Some(format!("{head}..."))
-    } else {
-        Some(head)
-    }
-}
-
-fn elapsed_ms(started: Instant) -> u64 {
-    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
-}
-
-#[allow(clippy::cast_possible_truncation)]
-fn f64_to_f32(value: f64) -> f32 {
-    value as f32
 }

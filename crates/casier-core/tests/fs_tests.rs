@@ -458,3 +458,104 @@ fn dry_run_cooling_due_and_manual_move_record_feedback() {
     assert_eq!(fb[0].chosen_category, "code-assets");
     assert_eq!(fb[0].predicted_category.as_deref(), Some("documents-pdfs"));
 }
+
+#[test]
+fn ingest_enqueues_ocr_and_embed_only_for_eligible_non_duplicates() {
+    let dir = tempdir().unwrap();
+    let cfg = test_config(dir.path());
+    let guard = SelfWriteGuard::default();
+    let mut db = Database::in_memory().unwrap();
+
+    // PDF gets CpuExtract + CpuOcr + CpuEmbed.
+    let pdf = cfg.paths.downloads_dir.join("notes.pdf");
+    std::fs::write(&pdf, b"%PDF-1.7 unique bytes").unwrap();
+    let pdf_resp =
+        OrganizerService::ingest_path(&mut db, &cfg, &guard, &pdf, false, false).unwrap();
+    let pdf_id = pdf_resp.item.item.id;
+    assert!(
+        casier_core::db::repos::jobs::get_by_item_and_kind(
+            db.conn(),
+            pdf_id,
+            casier_protocol::domain::JobKind::CpuExtract
+        )
+        .unwrap()
+        .is_some()
+    );
+    assert!(
+        casier_core::db::repos::jobs::get_by_item_and_kind(
+            db.conn(),
+            pdf_id,
+            casier_protocol::domain::JobKind::CpuOcr
+        )
+        .unwrap()
+        .is_some()
+    );
+    assert!(
+        casier_core::db::repos::jobs::get_by_item_and_kind(
+            db.conn(),
+            pdf_id,
+            casier_protocol::domain::JobKind::CpuEmbed
+        )
+        .unwrap()
+        .is_some()
+    );
+
+    // Exact duplicate skips CpuOcr and CpuEmbed.
+    let dup = cfg.paths.downloads_dir.join("notes-dup.pdf");
+    std::fs::write(&dup, b"%PDF-1.7 unique bytes").unwrap();
+    let dup_resp =
+        OrganizerService::ingest_path(&mut db, &cfg, &guard, &dup, false, false).unwrap();
+    let dup_id = dup_resp.item.item.id;
+    assert!(
+        casier_core::db::repos::jobs::get_by_item_and_kind(
+            db.conn(),
+            dup_id,
+            casier_protocol::domain::JobKind::CpuExtract
+        )
+        .unwrap()
+        .is_some()
+    );
+    assert!(
+        casier_core::db::repos::jobs::get_by_item_and_kind(
+            db.conn(),
+            dup_id,
+            casier_protocol::domain::JobKind::CpuOcr
+        )
+        .unwrap()
+        .is_none()
+    );
+    assert!(
+        casier_core::db::repos::jobs::get_by_item_and_kind(
+            db.conn(),
+            dup_id,
+            casier_protocol::domain::JobKind::CpuEmbed
+        )
+        .unwrap()
+        .is_none()
+    );
+
+    // Non-image, non-PDF (.rs) skips CpuOcr, gets CpuExtract + CpuEmbed.
+    let code = cfg.paths.downloads_dir.join("lib.rs");
+    std::fs::write(&code, b"pub fn hi() {}\n").unwrap();
+    let code_resp =
+        OrganizerService::ingest_path(&mut db, &cfg, &guard, &code, false, false).unwrap();
+    let code_id = code_resp.item.item.id;
+    assert!(
+        casier_core::db::repos::jobs::get_by_item_and_kind(
+            db.conn(),
+            code_id,
+            casier_protocol::domain::JobKind::CpuOcr
+        )
+        .unwrap()
+        .is_none()
+    );
+    assert!(
+        casier_core::db::repos::jobs::get_by_item_and_kind(
+            db.conn(),
+            code_id,
+            casier_protocol::domain::JobKind::CpuEmbed
+        )
+        .unwrap()
+        .is_some()
+    );
+}

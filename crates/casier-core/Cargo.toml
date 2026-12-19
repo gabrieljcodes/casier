@@ -10,20 +10,32 @@ description = "SQLite WAL storage, FTS5 search, migrations, and transactional re
 [dependencies]
 blake3.workspace = true
 casier-protocol.workspace = true
+flate2.workspace = true
 globset.workspace = true
+half.workspace = true
+image.workspace = true
 infer.workspace = true
 libc.workspace = true
+ndarray.workspace = true
 notify.workspace = true
+ort.workspace = true
 rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
+simsimd.workspace = true
+tar.workspace = true
+tempfile.workspace = true
 thiserror.workspace = true
+tokenizers.workspace = true
+tokio.workspace = true
 tracing.workspace = true
+ureq.workspace = true
 uuid.workspace = true
 xattr.workspace = true
+zip.workspace = true
 
 [dev-dependencies]
-tempfile.workspace = true
 
 [lints]
 workspace = true

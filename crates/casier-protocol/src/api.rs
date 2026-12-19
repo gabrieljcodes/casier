@@ -112,6 +112,19 @@ pub struct GpuTelemetry {
     pub blocked_by_process: Option<String>,
 }
 
+/// Live CPU embedding runtime and vector arena counts.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CpuRuntimeStatus {
+    /// Whether the visual ONNX embedder is currently loaded in memory.
+    pub visual_loaded: bool,
+    /// Whether the text ONNX embedder is currently loaded in memory.
+    pub text_loaded: bool,
+    /// Number of vectors currently held in the visual arena.
+    pub visual_vectors: usize,
+    /// Number of vectors currently held in the text arena.
+    pub text_vectors: usize,
+}
+
 /// Response payload for `GET /v1/status`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StatusResponse {
@@ -138,6 +151,9 @@ pub struct StatusResponse {
     /// Whether filesystem watchers are currently active.
     #[serde(default)]
     pub watcher_active: bool,
+    /// Optional Tier 1 CPU AI session and vector arena telemetry.
+    #[serde(default)]
+    pub cpu_ai: Option<CpuRuntimeStatus>,
 }
 
 /// Retrieval channel contributing to a search hit.
@@ -259,6 +275,115 @@ pub struct SearchResponse {
     pub next_cursor: Option<String>,
     /// Query latency in milliseconds.
     pub took_ms: u64,
+}
+
+/// Query payload for `POST /v1/search/similar/{id}`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SimilarQuery {
+    /// Optional search mode override (`all`, `visual`, `text`, `links`).
+    pub mode: Option<SearchMode>,
+    /// Optional maximum number of similar items to return.
+    pub limit: Option<usize>,
+    /// Optional filter by category slug.
+    pub category: Option<String>,
+    /// Optional filter by canonical tag slug.
+    pub tag: Option<String>,
+}
+
+/// Request payload for `POST /v1/search/similar-file`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SimilarFileRequest {
+    /// Absolute path to the local image file used as query.
+    pub path: PathBuf,
+    /// Optional maximum number of similar items to return.
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+/// Role of a managed local model artifact.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelKind {
+    /// Visual/multimodal embedding ONNX artifact (`SigLIP` 2).
+    Visual,
+    /// Text embedding ONNX artifact (`multilingual-e5-small`).
+    Text,
+    /// Primary local VLM GGUF weights.
+    Vlm,
+    /// Multimodal projector (`mmproj`) GGUF weights.
+    Mmproj,
+}
+
+impl ModelKind {
+    /// All variants in declaration order.
+    pub const ALL: &'static [Self] = &[Self::Visual, Self::Text, Self::Vlm, Self::Mmproj];
+
+    /// Returns the canonical `snake_case` identifier.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Visual => "visual",
+            Self::Text => "text",
+            Self::Vlm => "vlm",
+            Self::Mmproj => "mmproj",
+        }
+    }
+}
+
+impl fmt::Display for ModelKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for ModelKind {
+    type Err = ProtocolError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "visual" => Ok(Self::Visual),
+            "text" => Ok(Self::Text),
+            "vlm" => Ok(Self::Vlm),
+            "mmproj" => Ok(Self::Mmproj),
+            other => Err(ProtocolError::InvalidEnumValue {
+                enum_name: "ModelKind",
+                value: other.to_owned(),
+            }),
+        }
+    }
+}
+
+/// Status of a single managed model artifact reported by `casier models list` / `GET /v1/models`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelStatusEntry {
+    /// Logical model group identifier (e.g. `siglip2-base-patch16-256`, `qwen3-vl-4b`).
+    pub id: String,
+    /// Artifact role.
+    pub kind: ModelKind,
+    /// Safe filename on disk (or basename when overridden).
+    pub filename: String,
+    /// Resolved local filesystem path.
+    pub path: PathBuf,
+    /// Pinned upstream revision identifier.
+    pub revision: String,
+    /// Expected hex-encoded SHA256 digest, when pinned.
+    pub expected_sha256: Option<String>,
+    /// Whether the artifact file exists locally.
+    pub installed: bool,
+    /// Whether the local file matched `expected_sha256` during verification.
+    pub verified: bool,
+    /// Actual file size in bytes when installed.
+    pub size_bytes: Option<u64>,
+    /// Approximate expected download size in MiB, when known.
+    pub size_hint_mib: Option<u64>,
+}
+
+/// Response payload for `GET /v1/models`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelStatusResponse {
+    /// Status entries for all configured/managed model artifacts.
+    pub models: Vec<ModelStatusEntry>,
 }
 
 /// Query parameters for `GET /v1/items`.

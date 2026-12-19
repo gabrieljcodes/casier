@@ -6,18 +6,21 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::Bytes;
+use casier_core::ai::{LazyCpuAiManager, MockTextEmbedder, MockVisualEmbedder};
 use casier_core::db::Database;
+use casier_core::db::repos::items as item_repo;
+use casier_core::db::repos::jobs::{EnqueueJob, enqueue as enqueue_job};
 use casier_core::fs::guard::SelfWriteGuard;
 use casier_protocol::api::{
     ApiError, DryRunResponse, IngestRequest, IngestResponse, ItemDetail, ListItemsResponse,
-    MoveRequest, MoveResponse, PinRequest, PinResponse, SearchResponse, StatusResponse,
-    UndoRequest, UndoResponse,
+    ModelStatusResponse, MoveRequest, MoveResponse, PinRequest, PinResponse, SearchMatchSource,
+    SearchResponse, SimilarFileRequest, SimilarQuery, StatusResponse, UndoRequest, UndoResponse,
 };
 use casier_protocol::config::CasierConfig;
-use casier_protocol::domain::{ItemStatus, LedgerOpKind};
+use casier_protocol::domain::{Item, ItemKind, ItemStatus, JobKind, LedgerOpKind, SearchMode};
 use casierd::{
     AppState, DaemonError, bind_uds_exclusively, build_http_router, build_router,
-    load_or_create_api_token,
+    load_or_create_api_token, now_unix_secs, worker::process_next_cpu_job,
 };
 use http::{Method, Request, StatusCode, header};
 use http_body_util::{BodyExt, Full};
@@ -559,4 +562,351 @@ async fn optional_http_bearer_auth_enforces_token() {
     let _ = tokio::time::timeout(Duration::from_secs(3), server)
         .await
         .expect("http server shuts down");
+}
+
+fn write_solid_png(path: &Path, rgb: [u8; 3]) {
+    let img = image::RgbImage::from_pixel(32, 32, image::Rgb(rgb));
+    img.save(path).expect("save synthetic png");
+}
+
+fn seed_text_item(state: &AppState, kind: ItemKind, title: &str, body: &str) -> uuid::Uuid {
+    let now = now_unix_secs();
+    let id = uuid::Uuid::now_v7();
+    let item = Item {
+        id,
+        kind,
+        status: ItemStatus::Archived,
+        title: title.to_owned(),
+        summary: String::new(),
+        body_text: body.to_owned(),
+        origin_url: (kind == ItemKind::Link).then(|| "https://tokio.rs/docs".to_owned()),
+        referrer_url: None,
+        origin_domain: (kind == ItemKind::Link).then(|| "tokio.rs".to_owned()),
+        category_slug: None,
+        ai_confidence: None,
+        pinned: false,
+        metadata_json: serde_json::json!({}),
+        created_at: now,
+        updated_at: now,
+    };
+    let db = state.db.lock().expect("lock db");
+    item_repo::insert(db.conn(), &item).expect("insert item");
+    enqueue_job(
+        db.conn(),
+        &EnqueueJob {
+            item_id: id,
+            kind: JobKind::CpuEmbed,
+            priority: 2,
+            max_attempts: 3,
+            run_after: now,
+        },
+        now,
+    )
+    .expect("enqueue embed");
+    id
+}
+
+async fn drain_cpu_jobs(state: &AppState) -> usize {
+    let mut processed = 0_usize;
+    while process_next_cpu_job(state).await {
+        processed += 1;
+        assert!(processed < 50, "CPU job loop did not terminate");
+    }
+    processed
+}
+
+async fn assert_hybrid_queries(
+    sock_path: &Path,
+    primary_red_id: uuid::Uuid,
+    peer_red_id: uuid::Uuid,
+    primary_red_path: &Path,
+    note_id: uuid::Uuid,
+    link_id: uuid::Uuid,
+) {
+    let (status, body) = uds_request(sock_path, Method::GET, "/v1/status", None).await;
+    assert_eq!(status, StatusCode::OK);
+    let status_resp: StatusResponse = parse_json(&body);
+    let cpu_ai = status_resp.cpu_ai.expect("cpu_ai status populated");
+    assert!(cpu_ai.visual_loaded);
+    assert!(cpu_ai.text_loaded);
+    assert_eq!(cpu_ai.visual_vectors, 2);
+    assert_eq!(cpu_ai.text_vectors, 4);
+
+    // mode=all
+    let (status, body) = uds_request(
+        sock_path,
+        Method::GET,
+        "/v1/search?q=red&mode=all&limit=10",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let all_resp: SearchResponse = parse_json(&body);
+    assert_ne!(all_resp.total_returned, 0);
+    assert!(all_resp.hits.iter().any(|h| h.item.id == primary_red_id));
+
+    // mode=visual
+    let (status, body) = uds_request(
+        sock_path,
+        Method::GET,
+        "/v1/search?q=red&mode=visual&limit=10",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let vis_resp: SearchResponse = parse_json(&body);
+    assert_ne!(vis_resp.total_returned, 0);
+    assert!(
+        vis_resp
+            .hits
+            .iter()
+            .any(|h| h.sources.contains(&SearchMatchSource::Visual))
+    );
+
+    // mode=text
+    let (status, body) = uds_request(
+        sock_path,
+        Method::GET,
+        "/v1/search?q=ownership&mode=text&limit=10",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let text_resp: SearchResponse = parse_json(&body);
+    assert!(text_resp.hits.iter().any(|h| h.item.id == note_id));
+
+    // mode=links
+    let (status, body) = uds_request(
+        sock_path,
+        Method::GET,
+        "/v1/search?q=tokio&mode=links&limit=10",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let link_resp: SearchResponse = parse_json(&body);
+    assert_ne!(link_resp.total_returned, 0);
+    assert!(link_resp.hits.iter().all(|h| h.item.kind == ItemKind::Link));
+    assert!(link_resp.hits.iter().any(|h| h.item.id == link_id));
+
+    // POST /v1/search/similar/{id} excludes self
+    let sim_payload = serde_json::to_vec(&SimilarQuery {
+        mode: Some(SearchMode::Visual),
+        limit: Some(5),
+        category: None,
+        tag: None,
+    })
+    .expect("serialize similar");
+    let (status, body) = uds_request(
+        sock_path,
+        Method::POST,
+        &format!("/v1/search/similar/{primary_red_id}"),
+        Some(Bytes::from(sim_payload)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let sim_resp: SearchResponse = parse_json(&body);
+    assert!(sim_resp.hits.iter().all(|h| h.item.id != primary_red_id));
+    assert!(sim_resp.hits.iter().any(|h| h.item.id == peer_red_id));
+
+    // POST /v1/search/similar-file
+    let sim_file_payload = serde_json::to_vec(&SimilarFileRequest {
+        path: primary_red_path.to_path_buf(),
+        limit: Some(5),
+    })
+    .expect("serialize similar-file");
+    let (status, body) = uds_request(
+        sock_path,
+        Method::POST,
+        "/v1/search/similar-file",
+        Some(Bytes::from(sim_file_payload)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let sim_file_resp: SearchResponse = parse_json(&body);
+    assert_ne!(sim_file_resp.total_returned, 0);
+
+    // GET /v1/models
+    let (status, body) = uds_request(sock_path, Method::GET, "/v1/models", None).await;
+    assert_eq!(status, StatusCode::OK);
+    let models_resp: ModelStatusResponse = parse_json(&body);
+    assert_ne!(models_resp.models.len(), 0);
+}
+
+#[tokio::test]
+async fn hybrid_rrf_search_all_visual_text_links_and_similar() {
+    let dir = TempDir::new().expect("tempdir");
+    let mut config = test_config(dir.path());
+    config.ai_cpu.ocr.enabled = false;
+    config.ai_cpu.visual_min_score = 0.0;
+    let sock_path = config.server.uds_path.clone();
+    let red_a_path = config.paths.downloads_dir.join("crimson-poster-a.png");
+    let red_b_path = config.paths.downloads_dir.join("crimson-poster-b.png");
+    write_solid_png(&red_a_path, [235, 20, 20]);
+    write_solid_png(&red_b_path, [225, 25, 25]);
+
+    let mocks = Arc::new(LazyCpuAiManager::with_mocks(
+        Some(Arc::new(MockVisualEmbedder::new())),
+        Some(Arc::new(MockTextEmbedder::new())),
+    ));
+    let (base_state, shutdown_tx) = test_state(config, None);
+    let state = base_state.with_cpu_ai(mocks);
+    let (listener, _uds_guard) = bind_uds_exclusively(&sock_path).expect("bind uds");
+    let router = build_router(state.clone());
+
+    let mut serve_shutdown = state.shutdown_rx.clone();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, router)
+            .with_graceful_shutdown(async move {
+                let _ = serve_shutdown.wait_for(|v| *v).await;
+            })
+            .await;
+    });
+
+    let mut ingested_ids = Vec::new();
+    for path in [&red_a_path, &red_b_path] {
+        let payload = serde_json::to_vec(&IngestRequest {
+            path: path.to_string_lossy().into_owned(),
+            origin_url: None,
+            referrer_url: None,
+            suggested_filename: None,
+            tags: Vec::new(),
+            category_slug: None,
+            now: false,
+            dry_run: false,
+        })
+        .expect("serialize ingest");
+        let (status, body) = uds_request(
+            &sock_path,
+            Method::POST,
+            "/v1/ingest",
+            Some(Bytes::from(payload)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let resp: IngestResponse = parse_json(&body);
+        ingested_ids.push(resp.item.item.id);
+    }
+
+    let note_id = seed_text_item(
+        &state,
+        ItemKind::Note,
+        "Rust ownership notes",
+        "Borrow checker guarantees memory safety without garbage collection.",
+    );
+    let link_id = seed_text_item(
+        &state,
+        ItemKind::Link,
+        "Tokio async runtime docs",
+        "Guide to tasks, channels, and select in Rust tokio.",
+    );
+
+    assert_ne!(drain_cpu_jobs(&state).await, 0);
+    assert_hybrid_queries(
+        &sock_path,
+        ingested_ids[0],
+        ingested_ids[1],
+        &red_a_path,
+        note_id,
+        link_id,
+    )
+    .await;
+
+    let _ = shutdown_tx.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(3), server)
+        .await
+        .expect("server shuts down");
+}
+
+#[tokio::test]
+async fn search_gracefully_falls_back_to_fts_when_models_missing() {
+    let dir = TempDir::new().expect("tempdir");
+    let mut config = test_config(dir.path());
+    config.ai_cpu.ocr.enabled = false;
+    let sock_path = config.server.uds_path.clone();
+    let pdf_path = config.paths.downloads_dir.join("annual-budget-2026.pdf");
+    fs::write(&pdf_path, b"%PDF-1.7\n1 0 obj<<>>endobj\n%%EOF\n").expect("write pdf");
+
+    let (state, shutdown_tx) = test_state(config, None);
+    let (listener, _uds_guard) = bind_uds_exclusively(&sock_path).expect("bind uds");
+    let router = build_router(state.clone());
+
+    let mut serve_shutdown = state.shutdown_rx.clone();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, router)
+            .with_graceful_shutdown(async move {
+                let _ = serve_shutdown.wait_for(|v| *v).await;
+            })
+            .await;
+    });
+
+    let ingest_payload = serde_json::to_vec(&IngestRequest {
+        path: pdf_path.to_string_lossy().into_owned(),
+        origin_url: None,
+        referrer_url: None,
+        suggested_filename: None,
+        tags: Vec::new(),
+        category_slug: None,
+        now: false,
+        dry_run: false,
+    })
+    .expect("serialize ingest");
+    let (status, body) = uds_request(
+        &sock_path,
+        Method::POST,
+        "/v1/ingest",
+        Some(Bytes::from(ingest_payload)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let ingest_resp: IngestResponse = parse_json(&body);
+    let item_id = ingest_resp.item.item.id;
+
+    // CPU jobs complete cleanly even when ONNX models are not installed.
+    let _ = drain_cpu_jobs(&state).await;
+
+    let (status, body) = uds_request(&sock_path, Method::GET, "/v1/status", None).await;
+    assert_eq!(status, StatusCode::OK);
+    let status_resp: StatusResponse = parse_json(&body);
+    let cpu_ai = status_resp.cpu_ai.expect("cpu_ai present");
+    assert!(!cpu_ai.visual_loaded);
+    assert!(!cpu_ai.text_loaded);
+    assert_eq!(cpu_ai.visual_vectors, 0);
+    assert_eq!(cpu_ai.text_vectors, 0);
+
+    let (status, body) = uds_request(
+        &sock_path,
+        Method::GET,
+        "/v1/search?q=budget&mode=all&limit=10",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let search_resp: SearchResponse = parse_json(&body);
+    assert_eq!(search_resp.total_returned, 1);
+    assert_eq!(search_resp.hits[0].item.id, item_id);
+    assert_eq!(search_resp.hits[0].sources, vec![SearchMatchSource::Fts]);
+
+    // similar-file returns 503 Unavailable when visual model is absent.
+    let png_path = dir.path().join("probe.png");
+    write_solid_png(&png_path, [10, 20, 200]);
+    let sim_file_payload = serde_json::to_vec(&SimilarFileRequest {
+        path: png_path,
+        limit: Some(5),
+    })
+    .expect("serialize similar-file");
+    let (status, body) = uds_request(
+        &sock_path,
+        Method::POST,
+        "/v1/search/similar-file",
+        Some(Bytes::from(sim_file_payload)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    let _: ApiError = parse_json(&body);
+
+    let _ = shutdown_tx.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(3), server)
+        .await
+        .expect("server shuts down");
 }

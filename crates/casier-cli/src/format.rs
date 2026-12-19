@@ -3,8 +3,9 @@
 use std::fmt::Write as _;
 
 use casier_protocol::{
-    DryRunResponse, IngestResponse, ItemDetail, ItemSummary, ListItemsResponse, MoveResponse,
-    PinResponse, SearchResponse, SseEvent, StatusResponse, UndoResponse,
+    DryRunResponse, IngestResponse, ItemDetail, ItemSummary, ListItemsResponse,
+    ModelStatusResponse, MoveResponse, PinResponse, SearchResponse, SseEvent, StatusResponse,
+    UndoResponse,
 };
 use uuid::Uuid;
 
@@ -31,6 +32,24 @@ pub fn format_status(status: &StatusResponse) -> String {
         "jobs     queued={}  running={}  failed={}",
         status.queued_jobs, status.running_jobs, status.failed_jobs
     );
+
+    if let Some(ref cpu) = status.cpu_ai {
+        let visual = if cpu.visual_loaded {
+            "loaded"
+        } else {
+            "unloaded"
+        };
+        let text = if cpu.text_loaded {
+            "loaded"
+        } else {
+            "unloaded"
+        };
+        let _ = writeln!(
+            out,
+            "cpu_ai   visual={visual} ({} vec)  text={text} ({} vec)",
+            cpu.visual_vectors, cpu.text_vectors
+        );
+    }
 
     let gpu = &status.gpu;
     let vram = match (gpu.free_vram_mib, gpu.total_vram_mib) {
@@ -450,6 +469,70 @@ pub fn format_sse_event(event: &SseEvent) -> String {
         } => format!("ledger_undone    batch={batch_id}  reverted_ops={reverted_ops}"),
         SseEvent::Heartbeat { ts } => format!("heartbeat        ts={ts}"),
     }
+}
+
+/// Formats `casier models list` output as an aligned monospace table.
+pub fn format_models_status(resp: &ModelStatusResponse) -> String {
+    if resp.models.is_empty() {
+        return "No models configured.".to_owned();
+    }
+
+    let mut out = String::new();
+    out.push_str("ID                         KIND   STATE      VERIFY           SIZE  FILE\n");
+    for entry in &resp.models {
+        let state = if entry.installed {
+            "installed"
+        } else {
+            "missing"
+        };
+        let verify = if !entry.installed {
+            "-"
+        } else if entry.verified {
+            "ok"
+        } else if entry.expected_sha256.is_some() {
+            "unverified"
+        } else {
+            "unpinned"
+        };
+        let size = format_model_size(entry.size_bytes, entry.size_hint_mib);
+        let _ = writeln!(
+            out,
+            "{:<26} {:<6} {:<10} {:<10} {:>10}  {}",
+            truncate_chars(&entry.id, 26),
+            entry.kind.as_str(),
+            state,
+            verify,
+            size,
+            entry.filename
+        );
+    }
+    let installed_count = resp.models.iter().filter(|m| m.installed).count();
+    let _ = write!(
+        out,
+        "{installed_count}/{} model file(s) installed",
+        resp.models.len()
+    );
+    out
+}
+
+pub fn format_model_size(size_bytes: Option<u64>, size_hint_mib: Option<u64>) -> String {
+    if let Some(bytes) = size_bytes {
+        if bytes >= 1_048_576 {
+            #[allow(clippy::cast_precision_loss)]
+            let mib = bytes as f64 / 1_048_576.0;
+            return format!("{mib:.1} MiB");
+        }
+        if bytes >= 1024 {
+            #[allow(clippy::cast_precision_loss)]
+            let kib = bytes as f64 / 1024.0;
+            return format!("{kib:.1} KiB");
+        }
+        return format!("{bytes} B");
+    }
+    if let Some(hint) = size_hint_mib {
+        return format!("~{hint} MiB");
+    }
+    "-".to_owned()
 }
 
 fn append_item_table(out: &mut String, items: &[ItemSummary]) {

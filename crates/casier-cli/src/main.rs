@@ -1,14 +1,16 @@
 //! `casier` CLI entrypoint talking to `casierd` over Unix Domain Socket.
 
 use std::io::{self, Write};
+use std::path::PathBuf;
 use std::process::ExitCode;
 
-use casier_cli::cli::{Cli, Command, ConfigCommand};
+use casier_cli::cli::{Cli, Command, ConfigCommand, ModelsCommand, SimilarArgs};
 use casier_cli::client::{CasierClient, CliError};
 use casier_cli::{config_cmd, format, resolve_ingest_path};
+use casier_core::models::{PullProgress, PullStatus, list_model_status, pull_models};
 use casier_protocol::{
-    ApiError, ErrorCode, IngestRequest, ItemStatus, ListItemsQuery, MoveRequest, SearchQuery,
-    UndoRequest,
+    ApiError, ErrorCode, IngestRequest, ItemStatus, ListItemsQuery, ModelStatusResponse,
+    MoveRequest, SearchQuery, SimilarFileRequest, SimilarQuery, UndoRequest, expand_path,
 };
 use clap::Parser;
 use http::StatusCode;
@@ -53,6 +55,10 @@ async fn run(cli: Cli) -> Result<(), CliError> {
     }
 
     let (config, _) = config_cmd::load_config_or_default(&config_path)?;
+    if let Command::Models(models_args) = cli.command {
+        return run_models_command(&config, models_args.command, cli.json).await;
+    }
+
     let socket_path = config_cmd::resolve_socket_path(cli.socket.as_deref(), &config)?;
     let client = CasierClient::new(socket_path);
 
@@ -75,6 +81,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             let resp = client.search(&query).await?;
             emit(&resp, cli.json, format::format_search)
         }
+        Command::Similar(args) => run_similar(&client, args, cli.json).await,
         Command::List(args) => {
             let query = ListItemsQuery {
                 kind: args.kind.map(Into::into),
@@ -133,7 +140,143 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             emit(&resp, cli.json, format::format_undo)
         }
         Command::WatchEvents => run_watch_events(&client, cli.json).await,
-        Command::Config(_) => unreachable!("handled above"),
+        Command::Config(_) | Command::Models(_) => unreachable!("handled above"),
+    }
+}
+
+async fn run_similar(
+    client: &CasierClient,
+    args: SimilarArgs,
+    json_output: bool,
+) -> Result<(), CliError> {
+    let resp = if let Ok(id) = Uuid::parse_str(&args.target) {
+        let query = SimilarQuery {
+            mode: Some(args.mode.into()),
+            limit: args.limit,
+            category: None,
+            tag: None,
+        };
+        client.similar_item(id, &query).await?
+    } else {
+        let resolved = resolve_ingest_path(&PathBuf::from(&args.target))?;
+        let req = SimilarFileRequest {
+            path: PathBuf::from(resolved),
+            limit: args.limit,
+        };
+        client.similar_file(&req).await?
+    };
+    emit(&resp, json_output, format::format_search)
+}
+
+async fn run_models_command(
+    config: &casier_protocol::CasierConfig,
+    command: ModelsCommand,
+    json_output: bool,
+) -> Result<(), CliError> {
+    match command {
+        ModelsCommand::List { verify } => {
+            let cfg = config.clone();
+            let models = tokio::task::spawn_blocking(move || list_model_status(&cfg, verify))
+                .await
+                .map_err(|err| CliError::TaskJoin(err.to_string()))?;
+            let resp = ModelStatusResponse { models };
+            emit(&resp, json_output, format::format_models_status)
+        }
+        ModelsCommand::Pull { ids, all, verify } => {
+            if ids.is_empty() && !all {
+                return Err(CliError::InvalidModelsArgs(
+                    "specify one or more model IDs or pass --all".to_owned(),
+                ));
+            }
+            let models_dir = expand_path(&config.paths.models_dir)?;
+            let target_ids = if all { Vec::new() } else { ids };
+            let outcomes = tokio::task::spawn_blocking(move || {
+                let target_refs: Vec<&str> = target_ids.iter().map(String::as_str).collect();
+                let mut last_artifact = String::new();
+                let mut last_status: Option<PullStatus> = None;
+                let mut last_reported_bytes = 0_u64;
+                pull_models(&models_dir, &target_refs, verify, |progress| {
+                    if !json_output {
+                        print_pull_progress(
+                            progress,
+                            &mut last_artifact,
+                            &mut last_status,
+                            &mut last_reported_bytes,
+                        );
+                    }
+                })
+            })
+            .await
+            .map_err(|err| CliError::TaskJoin(err.to_string()))??;
+
+            if json_output {
+                let summary: Vec<serde_json::Value> = outcomes
+                    .iter()
+                    .map(|o| {
+                        serde_json::json!({
+                            "artifact_id": o.artifact_id,
+                            "path": o.path,
+                            "skipped": o.skipped,
+                            "verified": o.verified,
+                            "bytes": o.bytes,
+                        })
+                    })
+                    .collect();
+                print_json(&summary)?;
+            } else {
+                for outcome in &outcomes {
+                    let action = if outcome.skipped {
+                        "skipped"
+                    } else {
+                        "downloaded"
+                    };
+                    let verified = if outcome.verified { "yes" } else { "no" };
+                    let size = format::format_model_size(Some(outcome.bytes), None);
+                    println!(
+                        "{action:<11} {}  {size}  verified={verified}",
+                        outcome.artifact_id
+                    );
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+fn print_pull_progress(
+    progress: &PullProgress,
+    last_artifact: &mut String,
+    last_status: &mut Option<PullStatus>,
+    last_reported_bytes: &mut u64,
+) {
+    const PROGRESS_STEP_BYTES: u64 = 64 * 1024 * 1024;
+    let changed = *last_artifact != progress.artifact_id || *last_status != Some(progress.status);
+    if changed {
+        last_artifact.clone_from(&progress.artifact_id);
+        *last_status = Some(progress.status);
+        *last_reported_bytes = 0;
+    }
+
+    match progress.status {
+        PullStatus::Downloading => {
+            if changed
+                || progress
+                    .downloaded_bytes
+                    .saturating_sub(*last_reported_bytes)
+                    >= PROGRESS_STEP_BYTES
+            {
+                let got = format::format_model_size(Some(progress.downloaded_bytes), None);
+                let total = format::format_model_size(progress.total_bytes, None);
+                println!("downloading {}  {got} / {total}", progress.artifact_id);
+                *last_reported_bytes = progress.downloaded_bytes;
+            }
+        }
+        PullStatus::Verifying => {
+            if changed {
+                println!("verifying   {}", progress.artifact_id);
+            }
+        }
+        PullStatus::Skipped | PullStatus::Done => {}
     }
 }
 

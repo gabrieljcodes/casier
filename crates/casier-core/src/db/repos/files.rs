@@ -263,6 +263,32 @@ pub fn update_recent_symlink(
     Ok(())
 }
 
+/// Updates extracted thumbnail key and perceptual hash (`pHash`) without touching other fields.
+///
+/// # Errors
+/// Returns `CoreError::NotFound` if `item_id` has no file entry, or `CoreError::Sqlite`.
+pub fn update_extraction_metadata(
+    conn: &Connection,
+    item_id: Uuid,
+    thumb_key: Option<&str>,
+    phash: Option<&str>,
+) -> CoreResult<()> {
+    let id_str = item_id.to_string();
+    let changed = conn.execute(
+        "UPDATE file_entries
+         SET thumb_key = COALESCE(?2, thumb_key),
+             phash = COALESCE(?3, phash)
+         WHERE item_id = ?1",
+        params![id_str, thumb_key, phash],
+    )?;
+    if changed == 0 {
+        return Err(crate::error::CoreError::NotFound(format!(
+            "file_entry {id_str}"
+        )));
+    }
+    Ok(())
+}
+
 struct RawFileEntry {
     item_id: String,
     group_id: Option<String>,

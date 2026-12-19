@@ -1,13 +1,21 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 
-use casier_core::db::repos::{files, items};
+use casier_core::ai::f32_to_f16_le_bytes;
+use casier_core::db::repos::{files, items, jobs, tags, vectors};
+use casier_core::extract::pdf::render_pdf_cover;
+use casier_core::extract::thumb::load_bounded_image;
+use casier_core::extract::video::extract_video_keyframes;
+use casier_core::fs::inspect::hash_file_blake3;
 use casier_core::fs::pipeline::OrganizerService;
 use casier_core::fs::symlinks::gc_recent_symlinks;
 use casier_core::watch::{DownloadsWatcher, LibraryReconciler, ReconcileOutcome, WatchConfig};
 use casier_protocol::api::SseEvent;
-use casier_protocol::domain::ItemStatus;
+use casier_protocol::domain::{
+    FileEntry, Item, ItemStatus, Job, JobKind, JobStatus, VectorRecord, VectorSpace,
+};
+use image::DynamicImage;
 use notify::Event;
 use tokio::sync::{mpsc as tokio_mpsc, watch};
 use tokio::task::JoinHandle;
@@ -20,9 +28,13 @@ const NOTIFY_CHANNEL_BOUND: usize = 1024;
 const WATCH_POLL_INTERVAL: Duration = Duration::from_millis(250);
 const COOLING_TICK_INTERVAL: Duration = Duration::from_secs(5);
 const RECENTS_GC_INTERVAL: Duration = Duration::from_secs(600);
+const CPU_JOB_POLL_INTERVAL: Duration = Duration::from_millis(500);
+const IDLE_UNLOAD_CHECK_INTERVAL: Duration = Duration::from_secs(30);
+const OCR_MARKER: &str = "\n\n[OCR]\n";
 
-/// Spawns the background downloads watcher, library reconciler, and periodic
-/// maintenance tasks (cooling execution every 5s, `Recentes` symlink GC every 10m).
+/// Spawns the background downloads watcher, library reconciler, Tier 1 CPU job
+/// worker, and periodic maintenance tasks (cooling execution every 5s, idle ONNX
+/// unload every 30s, `Recentes` symlink GC every 10m).
 pub fn spawn_background_workers(
     state: &AppState,
     shutdown: watch::Receiver<bool>,
@@ -34,17 +46,19 @@ pub fn spawn_background_workers(
         spawn_downloads_worker(state.clone(), &watch_cfg, shutdown.clone());
     let (reconciler_started, reconciler_handle) =
         spawn_reconciler_worker(state.clone(), &watch_cfg, shutdown.clone());
+    let cpu_jobs_handle = spawn_cpu_jobs_worker(state.clone(), shutdown.clone());
     let maintenance_handle = spawn_maintenance_worker(state.clone(), shutdown);
 
     state.set_watcher_active(downloads_started && reconciler_started);
 
-    let mut handles = Vec::with_capacity(3);
+    let mut handles = Vec::with_capacity(4);
     if let Some(h) = downloads_handle {
         handles.push(h);
     }
     if let Some(h) = reconciler_handle {
         handles.push(h);
     }
+    handles.push(cpu_jobs_handle);
     handles.push(maintenance_handle);
     handles
 }
@@ -367,6 +381,12 @@ fn spawn_maintenance_worker(
         );
         cooling_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
+        let mut idle_tick = interval_at(
+            TokioInstant::now() + IDLE_UNLOAD_CHECK_INTERVAL,
+            IDLE_UNLOAD_CHECK_INTERVAL,
+        );
+        idle_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+
         let mut gc_tick = interval_at(
             TokioInstant::now() + RECENTS_GC_INTERVAL,
             RECENTS_GC_INTERVAL,
@@ -383,12 +403,528 @@ fn spawn_maintenance_worker(
                 _ = cooling_tick.tick() => {
                     run_cooling_pass(&state).await;
                 }
+                _ = idle_tick.tick() => {
+                    run_idle_unload_sweep(&state);
+                }
                 _ = gc_tick.tick() => {
                     run_recents_gc(&state).await;
                 }
             }
         }
     })
+}
+
+fn spawn_cpu_jobs_worker(state: AppState, mut shutdown: watch::Receiver<bool>) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut poll_tick = interval(CPU_JOB_POLL_INTERVAL);
+        poll_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+
+        loop {
+            tokio::select! {
+                _ = shutdown.changed() => {
+                    if *shutdown.borrow() {
+                        break;
+                    }
+                }
+                _ = poll_tick.tick() => {
+                    while !*shutdown.borrow() {
+                        let worked = process_next_cpu_job(&state).await;
+                        if !worked {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    })
+}
+
+/// Claims and executes at most one queued Tier 1 CPU job (`CpuExtract`, `CpuOcr`, `CpuEmbed`).
+///
+/// Returns `true` if a job was claimed and processed.
+pub async fn process_next_cpu_job(state: &AppState) -> bool {
+    let db = state.db.clone();
+    let now_secs = now_unix_secs();
+    let claimed = tokio::task::spawn_blocking(move || {
+        let mut db_guard = db.lock().unwrap_or_else(PoisonError::into_inner);
+        jobs::claim_next(
+            db_guard.conn_mut(),
+            &[JobKind::CpuExtract, JobKind::CpuOcr, JobKind::CpuEmbed],
+            now_secs,
+        )
+    })
+    .await;
+
+    let job = match claimed {
+        Ok(Ok(Some(job))) => job,
+        Ok(Ok(None)) => return false,
+        Ok(Err(err)) => {
+            tracing::warn!(error = %err, "failed to claim Tier 1 CPU job");
+            return false;
+        }
+        Err(join_err) => {
+            tracing::error!(error = %join_err, "CPU job claim task panicked");
+            return false;
+        }
+    };
+
+    state.publish_event(SseEvent::JobUpdated {
+        job_id: job.id,
+        item_id: job.item_id,
+        kind: job.kind,
+        status: JobStatus::Running,
+    });
+
+    let outcome = match job.kind {
+        JobKind::CpuExtract => execute_cpu_extract(state, job.item_id).await,
+        JobKind::CpuOcr => execute_cpu_ocr(state, job.item_id).await,
+        JobKind::CpuEmbed => execute_cpu_embed(state, job.item_id).await,
+        JobKind::GpuVlm | JobKind::UrlFetch => Ok(None),
+    };
+
+    finalize_cpu_job(state, &job, outcome).await;
+    true
+}
+
+async fn finalize_cpu_job(
+    state: &AppState,
+    job: &Job,
+    outcome: casier_core::CoreResult<Option<ItemStatus>>,
+) {
+    let db = state.db.clone();
+    let job_id = job.id;
+    let item_id = job.item_id;
+    let kind = job.kind;
+    let attempts = job.attempts;
+    let now_secs = now_unix_secs();
+
+    match outcome {
+        Ok(maybe_status) => {
+            let res = tokio::task::spawn_blocking(move || {
+                let db_guard = db.lock().unwrap_or_else(PoisonError::into_inner);
+                jobs::complete(db_guard.conn(), job_id, now_secs)
+            })
+            .await;
+            if let Ok(Ok(())) = res {
+                state.publish_event(SseEvent::JobUpdated {
+                    job_id,
+                    item_id,
+                    kind,
+                    status: JobStatus::Done,
+                });
+                if let Some(status) = maybe_status {
+                    state.publish_event(SseEvent::ItemUpdated { item_id, status });
+                }
+            } else {
+                tracing::warn!(job_id, item_id = %item_id, "failed to mark CPU job done");
+            }
+        }
+        Err(err) => {
+            let err_msg = err.to_string();
+            let shift = u32::try_from(attempts.clamp(0, 6)).unwrap_or(6);
+            let backoff_secs = (1_i64 << shift).saturating_mul(5);
+            tracing::warn!(
+                job_id,
+                item_id = %item_id,
+                kind = %kind,
+                error = %err_msg,
+                backoff_secs,
+                "Tier 1 CPU job failed"
+            );
+            let res = tokio::task::spawn_blocking(move || {
+                let db_guard = db.lock().unwrap_or_else(PoisonError::into_inner);
+                jobs::fail_with_backoff(db_guard.conn(), job_id, &err_msg, backoff_secs, now_secs)
+            })
+            .await;
+            if let Ok(Ok(updated)) = res {
+                state.publish_event(SseEvent::JobUpdated {
+                    job_id,
+                    item_id,
+                    kind,
+                    status: updated.status,
+                });
+            }
+        }
+    }
+}
+
+async fn load_item_and_file(
+    state: &AppState,
+    item_id: Uuid,
+) -> casier_core::CoreResult<(Option<Item>, Option<FileEntry>)> {
+    let db = state.db.clone();
+    tokio::task::spawn_blocking(move || {
+        let db_guard = db.lock().unwrap_or_else(PoisonError::into_inner);
+        Ok((
+            items::get(db_guard.conn(), item_id)?,
+            files::get(db_guard.conn(), item_id)?,
+        ))
+    })
+    .await
+    .map_err(|err| casier_core::CoreError::Io(std::io::Error::other(err.to_string())))?
+}
+
+async fn execute_cpu_extract(
+    state: &AppState,
+    item_id: Uuid,
+) -> casier_core::CoreResult<Option<ItemStatus>> {
+    let (Some(item), Some(file)) = load_item_and_file(state, item_id).await? else {
+        return Ok(None);
+    };
+    let path = PathBuf::from(&file.current_path);
+    if !path.is_file() {
+        return Ok(Some(item.status));
+    }
+
+    let blake3 = if let Some(hash) = file.blake3 {
+        hash
+    } else {
+        let p = path.clone();
+        tokio::task::spawn_blocking(move || hash_file_blake3(&p))
+            .await
+            .map_err(|err| casier_core::CoreError::Io(std::io::Error::other(err.to_string())))??
+    };
+    let mime = file.mime_type.as_deref().unwrap_or("");
+    let ext = file.ext.as_deref().unwrap_or("");
+    let content = state
+        .extractor
+        .extract_file(&path, &blake3, mime, ext, &state.config)
+        .await?;
+
+    let thumb_key = content.thumb_key;
+    let phash = content.phash;
+    let text_content = content.text_content;
+    let db = state.db.clone();
+    let now_secs = now_unix_secs();
+
+    tokio::task::spawn_blocking(move || {
+        let db_guard = db.lock().unwrap_or_else(PoisonError::into_inner);
+        files::update_extraction_metadata(
+            db_guard.conn(),
+            item_id,
+            thumb_key.as_deref(),
+            phash.as_deref(),
+        )?;
+        if let Some(text) = text_content.as_deref().map(str::trim)
+            && !text.is_empty()
+            && let Some(current) = items::get(db_guard.conn(), item_id)?
+        {
+            let merged = merge_extracted_text(&current.body_text, text);
+            if merged != current.body_text {
+                items::update_body_text_and_sync_fts(db_guard.conn(), item_id, &merged, now_secs)?;
+            }
+        }
+        Ok::<_, casier_core::CoreError>(())
+    })
+    .await
+    .map_err(|err| casier_core::CoreError::Io(std::io::Error::other(err.to_string())))??;
+
+    Ok(Some(item.status))
+}
+
+async fn execute_cpu_ocr(
+    state: &AppState,
+    item_id: Uuid,
+) -> casier_core::CoreResult<Option<ItemStatus>> {
+    if !state.config.ai_cpu.ocr.enabled {
+        return Ok(None);
+    }
+
+    let (Some(item), Some(file)) = load_item_and_file(state, item_id).await? else {
+        return Ok(None);
+    };
+    let path = PathBuf::from(&file.current_path);
+    if !path.is_file() {
+        return Ok(Some(item.status));
+    }
+
+    let timeout = Duration::from_secs(state.config.ai_cpu.subprocess_timeout_secs.max(1));
+    let images = load_visual_images(
+        &path,
+        file.mime_type.as_deref().unwrap_or(""),
+        file.ext.as_deref().unwrap_or(""),
+        timeout,
+        false,
+    )
+    .await?;
+    if images.is_empty() {
+        return Ok(Some(item.status));
+    }
+
+    let ocr_text = state
+        .extractor
+        .run_ocr_for_images(&images, &state.config)
+        .await?;
+    let trimmed = ocr_text.trim().to_owned();
+    if trimmed.is_empty() {
+        return Ok(Some(item.status));
+    }
+
+    let db = state.db.clone();
+    let now_secs = now_unix_secs();
+    tokio::task::spawn_blocking(move || {
+        let db_guard = db.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(current) = items::get(db_guard.conn(), item_id)? {
+            let merged = merge_ocr_text(&current.body_text, &trimmed);
+            if merged != current.body_text {
+                items::update_body_text_and_sync_fts(db_guard.conn(), item_id, &merged, now_secs)?;
+            }
+        }
+        Ok::<_, casier_core::CoreError>(())
+    })
+    .await
+    .map_err(|err| casier_core::CoreError::Io(std::io::Error::other(err.to_string())))??;
+
+    Ok(Some(item.status))
+}
+
+async fn execute_cpu_embed(
+    state: &AppState,
+    item_id: Uuid,
+) -> casier_core::CoreResult<Option<ItemStatus>> {
+    let text_available = state.cpu_ai.text_available();
+    let visual_available = state.cpu_ai.visual_available();
+    if !text_available && !visual_available {
+        tracing::debug!(item_id = %item_id, "no CPU embedding models available; skipping CpuEmbed");
+        return Ok(None);
+    }
+
+    let db = state.db.clone();
+    let (item_opt, file_opt, tag_slugs) = tokio::task::spawn_blocking(move || {
+        let db_guard = db.lock().unwrap_or_else(PoisonError::into_inner);
+        let item = items::get(db_guard.conn(), item_id)?;
+        let file = files::get(db_guard.conn(), item_id)?;
+        let tag_slugs: Vec<String> = tags::list_for_item(db_guard.conn(), item_id)?
+            .into_iter()
+            .map(|t| t.slug)
+            .collect();
+        Ok::<_, casier_core::CoreError>((item, file, tag_slugs))
+    })
+    .await
+    .map_err(|err| casier_core::CoreError::Io(std::io::Error::other(err.to_string())))??;
+
+    let Some(item) = item_opt else {
+        return Ok(None);
+    };
+
+    if text_available {
+        embed_text_for_item(state, &item, file_opt.as_ref(), &tag_slugs).await?;
+    }
+    if visual_available && let Some(ref file) = file_opt {
+        embed_visuals_for_item(state, item_id, file).await?;
+    }
+
+    Ok(Some(item.status))
+}
+
+async fn embed_text_for_item(
+    state: &AppState,
+    item: &Item,
+    file: Option<&FileEntry>,
+    tag_slugs: &[String],
+) -> casier_core::CoreResult<()> {
+    let passage = build_embedding_passage(item, file, tag_slugs);
+    if passage.is_empty() {
+        return Ok(());
+    }
+    let permit = state
+        .cpu_ai
+        .inference_semaphore()
+        .acquire_owned()
+        .await
+        .map_err(|_| casier_core::CoreError::Conflict("inference semaphore closed".to_owned()))?;
+    let cpu_ai = state.cpu_ai.clone();
+    let (model_id, dims, norm_f16) = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let embedder = cpu_ai.text_embedder()?;
+        let vec = embedder.embed_passage(&passage)?;
+        let dims = u32::try_from(vec.len()).unwrap_or(0);
+        let bytes = f32_to_f16_le_bytes(&vec);
+        Ok::<_, casier_core::CoreError>((embedder.model_id().to_owned(), dims, bytes))
+    })
+    .await
+    .map_err(|err| casier_core::CoreError::Io(std::io::Error::other(err.to_string())))??;
+
+    let record = VectorRecord {
+        item_id: item.id,
+        space: VectorSpace::TextE5,
+        sub_index: 0,
+        dims,
+        norm_f16,
+        model_id,
+    };
+    persist_and_index_vector(state, record).await
+}
+
+async fn embed_visuals_for_item(
+    state: &AppState,
+    item_id: Uuid,
+    file: &FileEntry,
+) -> casier_core::CoreResult<()> {
+    let path = PathBuf::from(&file.current_path);
+    if !path.is_file() {
+        return Ok(());
+    }
+    let timeout = Duration::from_secs(state.config.ai_cpu.subprocess_timeout_secs.max(1));
+    let images = load_visual_images(
+        &path,
+        file.mime_type.as_deref().unwrap_or(""),
+        file.ext.as_deref().unwrap_or(""),
+        timeout,
+        true,
+    )
+    .await?;
+
+    for (idx, img) in images.into_iter().enumerate() {
+        let sub_index = u32::try_from(idx).unwrap_or(0);
+        let permit = state
+            .cpu_ai
+            .inference_semaphore()
+            .acquire_owned()
+            .await
+            .map_err(|_| {
+                casier_core::CoreError::Conflict("inference semaphore closed".to_owned())
+            })?;
+        let cpu_ai = state.cpu_ai.clone();
+        let (model_id, dims, norm_f16) = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let embedder = cpu_ai.visual_embedder()?;
+            let vec = embedder.embed_image(&img)?;
+            let dims = u32::try_from(vec.len()).unwrap_or(0);
+            let bytes = f32_to_f16_le_bytes(&vec);
+            Ok::<_, casier_core::CoreError>((embedder.model_id().to_owned(), dims, bytes))
+        })
+        .await
+        .map_err(|err| casier_core::CoreError::Io(std::io::Error::other(err.to_string())))??;
+
+        let record = VectorRecord {
+            item_id,
+            space: VectorSpace::VisualSiglip2,
+            sub_index,
+            dims,
+            norm_f16,
+            model_id,
+        };
+        persist_and_index_vector(state, record).await?;
+    }
+    Ok(())
+}
+
+async fn persist_and_index_vector(
+    state: &AppState,
+    record: VectorRecord,
+) -> casier_core::CoreResult<()> {
+    let db = state.db.clone();
+    let space = record.space;
+    let item_id = record.item_id;
+    let sub_index = record.sub_index;
+    let norm_copy = record.norm_f16.clone();
+
+    tokio::task::spawn_blocking(move || {
+        let db_guard = db.lock().unwrap_or_else(PoisonError::into_inner);
+        vectors::upsert(db_guard.conn(), &record)
+    })
+    .await
+    .map_err(|err| casier_core::CoreError::Io(std::io::Error::other(err.to_string())))??;
+
+    state.upsert_arena_vector(space, item_id, sub_index, &norm_copy)
+}
+
+async fn load_visual_images(
+    path: &Path,
+    mime_type: &str,
+    ext: &str,
+    timeout: Duration,
+    include_video: bool,
+) -> casier_core::CoreResult<Vec<DynamicImage>> {
+    let mime = mime_type.trim().to_ascii_lowercase();
+    let ext_clean = ext.trim().trim_start_matches('.').to_ascii_lowercase();
+
+    if mime.starts_with("image/")
+        || matches!(
+            ext_clean.as_str(),
+            "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "tif" | "tiff"
+        )
+    {
+        let p = path.to_path_buf();
+        let img = tokio::task::spawn_blocking(move || load_bounded_image(&p))
+            .await
+            .map_err(|err| casier_core::CoreError::Io(std::io::Error::other(err.to_string())))??;
+        return Ok(vec![img]);
+    }
+    if mime == "application/pdf" || ext_clean == "pdf" {
+        let cover = render_pdf_cover(path, timeout).await?;
+        return Ok(vec![cover]);
+    }
+    if include_video
+        && (mime.starts_with("video/")
+            || matches!(
+                ext_clean.as_str(),
+                "mp4" | "mkv" | "webm" | "mov" | "avi" | "m4v"
+            ))
+    {
+        return extract_video_keyframes(path, timeout).await;
+    }
+    Ok(Vec::new())
+}
+
+fn build_embedding_passage(item: &Item, file: Option<&FileEntry>, tag_slugs: &[String]) -> String {
+    let mut parts = Vec::new();
+    if !item.title.trim().is_empty() {
+        parts.push(item.title.trim().to_owned());
+    }
+    if let Some(f) = file
+        && !f.original_filename.trim().is_empty()
+        && f.original_filename.trim() != item.title.trim()
+    {
+        parts.push(f.original_filename.trim().to_owned());
+    }
+    if !tag_slugs.is_empty() {
+        parts.push(tag_slugs.join(" "));
+    }
+    if !item.summary.trim().is_empty() {
+        parts.push(item.summary.trim().to_owned());
+    }
+    if !item.body_text.trim().is_empty() {
+        parts.push(item.body_text.trim().to_owned());
+    }
+    parts.join("\n")
+}
+
+fn merge_extracted_text(existing_body: &str, extracted: &str) -> String {
+    if existing_body.trim().is_empty() {
+        return extracted.to_owned();
+    }
+    if let Some((_, ocr_tail)) = existing_body.split_once(OCR_MARKER) {
+        return format!("{extracted}{OCR_MARKER}{ocr_tail}");
+    }
+    if existing_body.contains(extracted) {
+        existing_body.to_owned()
+    } else {
+        extracted.to_owned()
+    }
+}
+
+fn merge_ocr_text(existing_body: &str, ocr_text: &str) -> String {
+    let base = existing_body
+        .split_once(OCR_MARKER)
+        .map_or(existing_body, |(head, _)| head)
+        .trim_end();
+    if base.is_empty() {
+        ocr_text.to_owned()
+    } else {
+        format!("{base}{OCR_MARKER}{ocr_text}")
+    }
+}
+
+fn run_idle_unload_sweep(state: &AppState) {
+    let idle_secs = state.config.ai_cpu.idle_unload_secs;
+    if idle_secs == 0 {
+        return;
+    }
+    let _ = state
+        .cpu_ai
+        .unload_if_idle(Instant::now(), Duration::from_secs(idle_secs));
 }
 
 async fn run_cooling_pass(state: &AppState) {

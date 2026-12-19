@@ -13,6 +13,7 @@ path = "src/main.rs"
 
 [dependencies]
 bytes.workspace = true
+casier-core.workspace = true
 casier-protocol.workspace = true
 clap.workspace = true
 http.workspace = true

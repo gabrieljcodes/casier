@@ -136,11 +136,6 @@ impl OrganizerService {
             });
         }
 
-        let job_kind = if prepared.item.status == ItemStatus::QueuedVlm {
-            JobKind::GpuVlm
-        } else {
-            JobKind::CpuExtract
-        };
         let sidecar_inspections = inspect_untracked_sidecars(db.conn(), &prepared.sidecar_paths)?;
         let item_id = prepared.item.id;
         let should_process_now =
@@ -152,17 +147,7 @@ impl OrganizerService {
             for raw_tag in &opts.tags {
                 tags::attach(tx, item_id, raw_tag, TagSource::User)?;
             }
-            jobs::enqueue(
-                tx,
-                &EnqueueJob {
-                    item_id,
-                    kind: job_kind,
-                    priority: 0,
-                    max_attempts: 5,
-                    run_after: now_secs,
-                },
-                now_secs,
-            )?;
+            enqueue_tier_jobs(tx, &prepared, config, now_secs)?;
             if let Some(gid) = prepared.group_id {
                 for sc in &sidecar_inspections {
                     insert_sidecar_record(
@@ -548,19 +533,19 @@ impl OrganizerService {
                 blake3_verified: Some(move_res.blake3_verified.clone()),
                 created_at: now_secs,
             }];
-            if let Some(ref sym) = sym_outcome {
-                if !sym.reused {
-                    ops.push(NewLedgerOp {
-                        batch_id,
-                        item_id,
-                        op_kind: LedgerOpKind::SymlinkCreate,
-                        src_path: None,
-                        dst_path: Some(sym.target_path.to_string_lossy().into_owned()),
-                        symlink_path: Some(sym.symlink_path.to_string_lossy().into_owned()),
-                        blake3_verified: None,
-                        created_at: now_secs,
-                    });
-                }
+            if let Some(ref sym) = sym_outcome
+                && !sym.reused
+            {
+                ops.push(NewLedgerOp {
+                    batch_id,
+                    item_id,
+                    op_kind: LedgerOpKind::SymlinkCreate,
+                    src_path: None,
+                    dst_path: Some(sym.target_path.to_string_lossy().into_owned()),
+                    symlink_path: Some(sym.symlink_path.to_string_lossy().into_owned()),
+                    blake3_verified: None,
+                    created_at: now_secs,
+                });
             }
             ledger::record_batch(tx, &ops)
         })?;
@@ -679,10 +664,10 @@ pub fn is_ignored_path(path: &Path, config: &CasierConfig) -> bool {
         if name.starts_with(".casier-tmp-") || name.starts_with(".casier-lnk-") {
             return true;
         }
-        if let Some(globset) = compile_ignore_globs(&config.organizer.ignore_globs) {
-            if globset.is_match(name) {
-                return true;
-            }
+        if compile_ignore_globs(&config.organizer.ignore_globs)
+            .is_some_and(|globset| globset.is_match(name))
+        {
+            return true;
         }
     }
 
@@ -690,10 +675,11 @@ pub fn is_ignored_path(path: &Path, config: &CasierConfig) -> bool {
         return true;
     }
 
-    if let Ok(rel) = path.strip_prefix(&config.paths.downloads_dir) {
-        if rel.components().count() > 1 {
-            return true;
-        }
+    if path
+        .strip_prefix(&config.paths.downloads_dir)
+        .is_ok_and(|rel| rel.components().count() > 1)
+    {
+        return true;
     }
 
     false
@@ -777,14 +763,14 @@ fn chosen_stem(file: &FileEntry, explicit_stem: Option<&str>, rename_generic_onl
     if let Some(stem) = explicit_stem {
         return stem.to_owned();
     }
-    if let Some(ref suggested) = file.suggested_filename {
-        if !rename_generic_only || is_generic_filename(&file.original_filename) {
-            return Path::new(suggested)
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or(suggested)
-                .to_owned();
-        }
+    if let Some(ref suggested) = file.suggested_filename
+        && (!rename_generic_only || is_generic_filename(&file.original_filename))
+    {
+        return Path::new(suggested)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or(suggested)
+            .to_owned();
     }
     Path::new(&file.original_filename)
         .file_stem()
@@ -1299,4 +1285,62 @@ fn resolve_undo_batch(conn: &Connection, req: &UndoRequest) -> CoreResult<Uuid> 
     }
     ledger::last_active_batch(conn)?
         .ok_or_else(|| CoreError::NotFound("no active ledger batch to undo".to_owned()))
+}
+
+fn enqueue_tier_jobs(
+    tx: &Connection,
+    prepared: &PreparedIngest,
+    config: &CasierConfig,
+    now_secs: i64,
+) -> CoreResult<()> {
+    let item_id = prepared.item.id;
+    let is_duplicate = prepared.duplicate_of.is_some();
+    let is_primary = prepared.is_sidecar_of.is_none();
+
+    let enqueue_one = |kind: JobKind, priority: i64| -> CoreResult<()> {
+        jobs::enqueue(
+            tx,
+            &EnqueueJob {
+                item_id,
+                kind,
+                priority,
+                max_attempts: 5,
+                run_after: now_secs,
+            },
+            now_secs,
+        )?;
+        Ok(())
+    };
+
+    // Duplicates skip expensive OCR/embedding work; only lightweight extraction is queued.
+    enqueue_one(JobKind::CpuExtract, 10)?;
+    if !is_duplicate && is_primary {
+        if config.ai_cpu.ocr.enabled
+            && is_ocr_eligible(
+                prepared.file_entry.mime_type.as_deref(),
+                prepared.file_entry.ext.as_deref(),
+            )
+        {
+            enqueue_one(JobKind::CpuOcr, 5)?;
+        }
+        enqueue_one(JobKind::CpuEmbed, 2)?;
+        if prepared.item.status == ItemStatus::QueuedVlm {
+            enqueue_one(JobKind::GpuVlm, 0)?;
+        }
+    }
+    Ok(())
+}
+
+fn is_ocr_eligible(mime_type: Option<&str>, ext: Option<&str>) -> bool {
+    if mime_type.is_some_and(|mime| {
+        mime == "application/pdf" || (mime.starts_with("image/") && mime != "image/svg+xml")
+    }) {
+        return true;
+    }
+    ext.is_some_and(|e| {
+        matches!(
+            e.to_ascii_lowercase().as_str(),
+            "png" | "jpg" | "jpeg" | "webp" | "bmp" | "tif" | "tiff" | "gif" | "pdf"
+        )
+    })
 }

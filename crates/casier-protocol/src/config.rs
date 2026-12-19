@@ -446,7 +446,7 @@ impl OcrConfig {
 }
 
 /// CPU-only embedding and OCR pipeline configuration.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AiCpuConfig {
     /// Visual embedding model identifier.
@@ -457,6 +457,20 @@ pub struct AiCpuConfig {
     pub idle_unload_secs: u64,
     /// Intra-op thread count for ONNX Runtime.
     pub intra_op_threads: usize,
+    /// Maximum concurrent Tier 1 CPU extraction/OCR jobs.
+    pub max_concurrent_jobs: usize,
+    /// Timeout in seconds for bounded extraction subprocesses (`ffmpeg`, `ffprobe`, `pdftotext`, `pdftoppm`).
+    pub subprocess_timeout_secs: u64,
+    /// Maximum number of PDF pages extracted for FTS5 indexing.
+    pub pdf_max_pages: u32,
+    /// Maximum UTF-8 byte budget for extracted PDF text.
+    pub pdf_max_text_bytes: usize,
+    /// Maximum number of archive entry names inspected (headers only).
+    pub archive_max_entries: usize,
+    /// Timeout in seconds for CPU `tesseract` OCR runs.
+    pub ocr_timeout_secs: u64,
+    /// Minimum calibrated `SigLIP` 2 sigmoid score in `[0.0, 1.0]` for visual search hits.
+    pub visual_min_score: f32,
     /// Lightweight CPU OCR configuration (`tesseract`).
     pub ocr: OcrConfig,
 }
@@ -468,6 +482,13 @@ impl Default for AiCpuConfig {
             text_model: "multilingual-e5-small".to_owned(),
             idle_unload_secs: 300,
             intra_op_threads: 4,
+            max_concurrent_jobs: 2,
+            subprocess_timeout_secs: 25,
+            pdf_max_pages: 20,
+            pdf_max_text_bytes: 262_144,
+            archive_max_entries: 500,
+            ocr_timeout_secs: 20,
+            visual_min_score: 0.15,
             ocr: OcrConfig::default(),
         }
     }
@@ -481,6 +502,48 @@ impl AiCpuConfig {
             return Err(ProtocolError::validation(
                 "ai_cpu.intra_op_threads",
                 "must be greater than 0",
+            ));
+        }
+        if self.max_concurrent_jobs == 0 {
+            return Err(ProtocolError::validation(
+                "ai_cpu.max_concurrent_jobs",
+                "must be at least 1",
+            ));
+        }
+        if self.subprocess_timeout_secs == 0 {
+            return Err(ProtocolError::validation(
+                "ai_cpu.subprocess_timeout_secs",
+                "must be at least 1",
+            ));
+        }
+        if self.pdf_max_pages == 0 {
+            return Err(ProtocolError::validation(
+                "ai_cpu.pdf_max_pages",
+                "must be at least 1",
+            ));
+        }
+        if self.pdf_max_text_bytes < 1024 {
+            return Err(ProtocolError::validation(
+                "ai_cpu.pdf_max_text_bytes",
+                "must be at least 1024",
+            ));
+        }
+        if self.archive_max_entries == 0 {
+            return Err(ProtocolError::validation(
+                "ai_cpu.archive_max_entries",
+                "must be at least 1",
+            ));
+        }
+        if self.ocr_timeout_secs == 0 {
+            return Err(ProtocolError::validation(
+                "ai_cpu.ocr_timeout_secs",
+                "must be at least 1",
+            ));
+        }
+        if !self.visual_min_score.is_finite() || !(0.0..=1.0).contains(&self.visual_min_score) {
+            return Err(ProtocolError::validation(
+                "ai_cpu.visual_min_score",
+                "must be finite and in [0.0, 1.0]",
             ));
         }
         self.ocr.validate()?;
@@ -666,13 +729,13 @@ impl AiGpuConfig {
                 "must be at least 64 pixels",
             ));
         }
-        if let Some(req_mib) = self.required_free_vram_mib {
-            if req_mib <= self.emergency_floor_vram_mib {
-                return Err(ProtocolError::validation(
-                    "ai_gpu.required_free_vram_mib",
-                    "must exceed emergency_floor_vram_mib",
-                ));
-            }
+        if let Some(req_mib) = self.required_free_vram_mib
+            && req_mib <= self.emergency_floor_vram_mib
+        {
+            return Err(ProtocolError::validation(
+                "ai_gpu.required_free_vram_mib",
+                "must exceed emergency_floor_vram_mib",
+            ));
         }
         if self.profiles.is_empty() {
             return Err(ProtocolError::validation(

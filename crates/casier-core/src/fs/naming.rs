@@ -228,10 +228,10 @@ fn strip_copy_suffix(stem: &str) -> &str {
     if let Some((head, num)) = s
         .strip_suffix(')')
         .and_then(|without_paren| without_paren.rsplit_once('('))
+        && !num.is_empty()
+        && num.bytes().all(|b| b.is_ascii_digit())
     {
-        if !num.is_empty() && num.bytes().all(|b| b.is_ascii_digit()) {
-            s = head.trim();
-        }
+        s = head.trim();
     }
     if let Some(without_copy) = s.strip_suffix("copy") {
         let candidate = without_copy.trim_end_matches([' ', '_', '-']);
@@ -239,10 +239,11 @@ fn strip_copy_suffix(stem: &str) -> &str {
             s = candidate;
         }
     }
-    if let Some((head, tail)) = s.rsplit_once(['_', '-', ' ']) {
-        if !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit()) {
-            return head.trim();
-        }
+    if let Some((head, tail)) = s.rsplit_once(['_', '-', ' '])
+        && !tail.is_empty()
+        && tail.bytes().all(|b| b.is_ascii_digit())
+    {
+        return head.trim();
     }
     s
 }

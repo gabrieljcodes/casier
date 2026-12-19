@@ -146,6 +146,19 @@ pub async fn run_daemon_with_shutdown(
     )
     .with_shutdown(shutdown_rx.clone());
 
+    match state.hydrate_arenas_from_db() {
+        Ok((visual_count, text_count)) => {
+            tracing::info!(
+                visual_vectors = visual_count,
+                text_vectors = text_count,
+                "hydrated in-memory simsimd vector arenas from SQLite"
+            );
+        }
+        Err(err) => {
+            tracing::warn!(error = %err, "failed to hydrate vector arenas on boot");
+        }
+    }
+
     let uds_router = build_router(state.clone());
     let http_server = if let Some((listener, _)) = http_listener_and_token {
         let http_router = build_http_router(state.clone())?;

@@ -5,14 +5,15 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 use casier_protocol::{
-    ApiError, CasierConfig, DryRunAction, DryRunResponse, ErrorCode, EventEntry, EventInput,
-    FileEntry, GpuState, GpuTelemetry, InboxRequest, IngestRequest, IngestResponse, Item,
-    ItemDetail, ItemKind, ItemRelation, ItemStatus, ItemSummary, ItemTag, ItemVectorMeta, Job,
-    JobKind, JobStatus, LedgerOp, LedgerOpKind, ListItemsQuery, ListItemsResponse, MoveRequest,
-    MoveResponse, NotesMirrorMode, PinRequest, PinResponse, ProtocolError, RelationKind,
-    RoutingFeedback, SearchHit, SearchMatchSource, SearchMode, SearchQuery, SearchResponse,
-    SseEvent, StatusResponse, Tag, TagAssignment, TagSource, UndoRequest, UndoResponse,
-    VectorRecord, VectorSpace, default_config_path_with_lookup, default_uds_path_with_lookup,
+    ApiError, CasierConfig, CpuRuntimeStatus, DryRunAction, DryRunResponse, ErrorCode, EventEntry,
+    EventInput, FileEntry, GpuState, GpuTelemetry, InboxRequest, IngestRequest, IngestResponse,
+    Item, ItemDetail, ItemKind, ItemRelation, ItemStatus, ItemSummary, ItemTag, ItemVectorMeta,
+    Job, JobKind, JobStatus, LedgerOp, LedgerOpKind, ListItemsQuery, ListItemsResponse, ModelKind,
+    ModelStatusEntry, ModelStatusResponse, MoveRequest, MoveResponse, NotesMirrorMode, PinRequest,
+    PinResponse, ProtocolError, RelationKind, RoutingFeedback, SearchHit, SearchMatchSource,
+    SearchMode, SearchQuery, SearchResponse, SimilarFileRequest, SimilarQuery, SseEvent,
+    StatusResponse, Tag, TagAssignment, TagSource, UndoRequest, UndoResponse, VectorRecord,
+    VectorSpace, default_config_path_with_lookup, default_uds_path_with_lookup,
     expand_path_with_lookup,
 };
 use serde::Serialize;
@@ -130,6 +131,7 @@ fn domain_enum_strings_match_sqlite_checks() {
         ],
         &["fts", "visual", "text", "exact", "hybrid"],
     );
+    assert_enum_roundtrip(ModelKind::ALL, &["visual", "text", "vlm", "mmproj"]);
 }
 
 #[test]
@@ -146,6 +148,13 @@ fn default_config_is_valid_and_reflects_approved_defaults() {
     assert_eq!(cfg.ai_cpu.ocr.languages, vec!["eng", "por"]);
     assert_eq!(cfg.ai_cpu.visual_model, "siglip2-base-patch16-256");
     assert_eq!(cfg.ai_cpu.text_model, "multilingual-e5-small");
+    assert_eq!(cfg.ai_cpu.max_concurrent_jobs, 2);
+    assert_eq!(cfg.ai_cpu.subprocess_timeout_secs, 25);
+    assert_eq!(cfg.ai_cpu.pdf_max_pages, 20);
+    assert_eq!(cfg.ai_cpu.pdf_max_text_bytes, 262_144);
+    assert_eq!(cfg.ai_cpu.archive_max_entries, 500);
+    assert_eq!(cfg.ai_cpu.ocr_timeout_secs, 20);
+    assert!((cfg.ai_cpu.visual_min_score - 0.15).abs() < f32::EPSILON);
     assert_eq!(cfg.ai_gpu.active_profile, "fast");
     assert_eq!(cfg.ai_gpu.max_gpu_util_avg_pct, 48);
     assert_eq!(cfg.ai_gpu.gpu_util_window_secs, 8);
@@ -487,6 +496,12 @@ fn status_search_and_detail_roundtrip_json() {
         cooling_items: 3,
         needs_review_items: 1,
         watcher_active: true,
+        cpu_ai: Some(CpuRuntimeStatus {
+            visual_loaded: true,
+            text_loaded: false,
+            visual_vectors: 42,
+            text_vectors: 100,
+        }),
     });
 
     let query: SearchQuery = serde_json::from_str(r#"{"q":"black hair"}"#).unwrap();
@@ -680,5 +695,84 @@ fn marco1_dtos_roundtrip_json() {
     assert_json_roundtrip(&SseEvent::LedgerExecuted {
         batch_id,
         ops_count: 2,
+    });
+}
+
+#[test]
+fn marco2_config_validation_and_dtos_roundtrip() {
+    let legacy_m1_toml = r#"
+[ai_cpu]
+visual_model = "siglip2-base-patch16-256"
+text_model = "multilingual-e5-small"
+idle_unload_secs = 120
+intra_op_threads = 2
+"#;
+    let cfg = CasierConfig::from_toml_str(legacy_m1_toml).expect("M1 TOML must load");
+    assert_eq!(cfg.ai_cpu.max_concurrent_jobs, 2);
+    assert_eq!(cfg.ai_cpu.subprocess_timeout_secs, 25);
+    assert_eq!(cfg.ai_cpu.pdf_max_pages, 20);
+    assert_eq!(cfg.ai_cpu.pdf_max_text_bytes, 262_144);
+    assert_eq!(cfg.ai_cpu.archive_max_entries, 500);
+    assert_eq!(cfg.ai_cpu.ocr_timeout_secs, 20);
+    assert!((cfg.ai_cpu.visual_min_score - 0.15).abs() < f32::EPSILON);
+
+    let mut bad = CasierConfig::default();
+    bad.ai_cpu.max_concurrent_jobs = 0;
+    assert!(bad.validate().is_err());
+
+    let mut bad = CasierConfig::default();
+    bad.ai_cpu.subprocess_timeout_secs = 0;
+    assert!(bad.validate().is_err());
+
+    let mut bad = CasierConfig::default();
+    bad.ai_cpu.pdf_max_pages = 0;
+    assert!(bad.validate().is_err());
+
+    let mut bad = CasierConfig::default();
+    bad.ai_cpu.pdf_max_text_bytes = 512;
+    assert!(bad.validate().is_err());
+
+    let mut bad = CasierConfig::default();
+    bad.ai_cpu.archive_max_entries = 0;
+    assert!(bad.validate().is_err());
+
+    let mut bad = CasierConfig::default();
+    bad.ai_cpu.ocr_timeout_secs = 0;
+    assert!(bad.validate().is_err());
+
+    for invalid_score in [-0.01_f32, 1.01, f32::NAN, f32::INFINITY] {
+        let mut bad = CasierConfig::default();
+        bad.ai_cpu.visual_min_score = invalid_score;
+        assert!(bad.validate().is_err());
+    }
+
+    let mut boundary = CasierConfig::default();
+    boundary.ai_cpu.visual_min_score = 0.0;
+    assert!(boundary.validate().is_ok());
+    boundary.ai_cpu.visual_min_score = 1.0;
+    assert!(boundary.validate().is_ok());
+
+    let sim_q: SimilarQuery = serde_json::from_str(r#"{"limit":5}"#).unwrap();
+    assert!(sim_q.mode.is_none());
+    assert_eq!(sim_q.limit, Some(5));
+    assert_json_roundtrip(&sim_q);
+    assert_json_roundtrip(&SimilarFileRequest {
+        path: PathBuf::from("/home/alice/Downloads/ref.png"),
+        limit: Some(10),
+    });
+    assert_json_roundtrip(&CpuRuntimeStatus::default());
+    assert_json_roundtrip(&ModelStatusResponse {
+        models: vec![ModelStatusEntry {
+            id: "siglip2-base-patch16-256".to_owned(),
+            kind: ModelKind::Visual,
+            filename: "vision_model.onnx".to_owned(),
+            path: PathBuf::from("/home/alice/.local/share/casier/models/vision_model.onnx"),
+            revision: "main".to_owned(),
+            expected_sha256: None,
+            installed: false,
+            verified: false,
+            size_bytes: None,
+            size_hint_mib: Some(350),
+        }],
     });
 }

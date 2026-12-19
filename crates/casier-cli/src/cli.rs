@@ -40,6 +40,9 @@ pub enum Command {
     /// Search tracked items via hybrid/FTS5 retrieval.
     Search(SearchArgs),
 
+    /// Find items similar to an item UUID or a local image file.
+    Similar(SimilarArgs),
+
     /// List tracked items with optional filters.
     List(ListArgs),
 
@@ -85,6 +88,24 @@ pub enum Command {
 
     /// Manage the declarative `casier` TOML configuration file.
     Config(ConfigArgs),
+
+    /// Inspect and download local AI models without requiring `casierd`.
+    Models(ModelsArgs),
+}
+
+/// Arguments for `casier similar`.
+#[derive(Debug, Clone, Args)]
+pub struct SimilarArgs {
+    /// Target item UUID or local image file path.
+    pub target: String,
+
+    /// Similarity space (`all`, `visual`, `text`).
+    #[arg(long, value_enum, default_value_t = SimilarModeArg::All)]
+    pub mode: SimilarModeArg,
+
+    /// Maximum number of similar hits to return.
+    #[arg(long)]
+    pub limit: Option<usize>,
 }
 
 /// Arguments for `casier search`.
@@ -194,6 +215,60 @@ pub enum ConfigCommand {
 
     /// Print the resolved configuration file path.
     Path,
+}
+
+/// Arguments for `casier models`.
+#[derive(Debug, Clone, Args)]
+pub struct ModelsArgs {
+    /// Model management subcommand.
+    #[command(subcommand)]
+    pub command: ModelsCommand,
+}
+
+/// Subcommands under `casier models`.
+#[derive(Debug, Clone, Subcommand)]
+pub enum ModelsCommand {
+    /// List configured model files and installation/checksum status.
+    List {
+        /// Recompute SHA-256 checksums for installed model files.
+        #[arg(long)]
+        verify: bool,
+    },
+
+    /// Download model files directly into `paths.models_dir`.
+    Pull {
+        /// Specific model IDs to download (omit with `--all`).
+        ids: Vec<String>,
+
+        /// Download all manifest models.
+        #[arg(long)]
+        all: bool,
+
+        /// Re-verify SHA-256 checksums of already-installed files.
+        #[arg(long)]
+        verify: bool,
+    },
+}
+
+/// CLI value enum restricting `casier similar --mode` to `all|visual|text`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum SimilarModeArg {
+    /// Combine visual and text similarity.
+    All,
+    /// Visual similarity via `SigLIP` 2 embeddings.
+    Visual,
+    /// Text semantic similarity via E5 embeddings.
+    Text,
+}
+
+impl From<SimilarModeArg> for SearchMode {
+    fn from(value: SimilarModeArg) -> Self {
+        match value {
+            SimilarModeArg::All => Self::All,
+            SimilarModeArg::Visual => Self::Visual,
+            SimilarModeArg::Text => Self::Text,
+        }
+    }
 }
 
 /// CLI value enum mirroring [`SearchMode`].

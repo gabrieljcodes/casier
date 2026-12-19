@@ -44,13 +44,13 @@ pub fn load_config_or_default(config_path: &Path) -> Result<(CasierConfig, bool)
 pub fn init_config(config_path: &Path, force: bool) -> Result<PathBuf, CliError> {
     let serialized = CasierConfig::default().to_toml_string()?;
 
-    if let Some(parent) = config_path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent).map_err(|err| CliError::Io {
-                context: format!("creating config directory {}", parent.display()),
-                source: err,
-            })?;
-        }
+    if let Some(parent) = config_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).map_err(|err| CliError::Io {
+            context: format!("creating config directory {}", parent.display()),
+            source: err,
+        })?;
     }
 
     if !force {

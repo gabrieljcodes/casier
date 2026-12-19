@@ -29,7 +29,7 @@ chrono = "0.4"
 url = "2.5"
 tempfile = "3"
 
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal", "sync", "time", "fs", "io-util"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "process", "signal", "sync", "time", "fs", "io-util"] }
 tokio-stream = { version = "0.1", features = ["sync"] }
 futures-util = "0.3"
 axum = { version = "0.8", features = ["json", "tokio", "http1", "query"] }
@@ -48,6 +48,19 @@ libc = "0.2"
 clap = { version = "4", features = ["derive"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 getrandom = "0.3"
+
+# Marco 2: CPU extractors, ONNX dynamic CPU runtime, simsimd arena, standalone model pull
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp", "tiff"] }
+half = { version = "2", features = ["std"] }
+simsimd = "6"
+ort = { version = "=2.0.0-rc.13", default-features = false, features = ["std", "load-dynamic", "ndarray", "api-27"] }
+ndarray = "0.17"
+tokenizers = { version = "0.22", default-features = false, features = ["fancy-regex"] }
+zip = { version = "8", default-features = false }
+tar = "0.4"
+flate2 = "1"
+sha2 = "0.10"
+ureq = { version = ">=3.5, <3.6", default-features = false, features = ["rustls"] }
 
 [workspace.lints.clippy]
 pedantic = { level = "warn", priority = -1 }
