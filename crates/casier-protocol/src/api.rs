@@ -110,6 +110,21 @@ pub struct GpuTelemetry {
     pub loaded_model: Option<String>,
     /// Name of the blocked external process currently occupying the GPU, if any.
     pub blocked_by_process: Option<String>,
+    /// OS process ID of the managed `llama-server` subprocess, if running.
+    #[serde(default)]
+    pub child_pid: Option<u32>,
+    /// Total number of mid-batch or idle-safe GPU preemptions since daemon start.
+    #[serde(default)]
+    pub preemptions: u64,
+}
+
+/// Response payload for `POST /v1/gpu/drain` and `POST /v1/gpu/evict`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GpuActionResponse {
+    /// Resulting GPU scheduler state.
+    pub state: GpuState,
+    /// Human-readable action summary.
+    pub message: String,
 }
 
 /// Live CPU embedding runtime and vector arena counts.

@@ -30,11 +30,11 @@ const COOLING_TICK_INTERVAL: Duration = Duration::from_secs(5);
 const RECENTS_GC_INTERVAL: Duration = Duration::from_secs(600);
 const CPU_JOB_POLL_INTERVAL: Duration = Duration::from_millis(500);
 const IDLE_UNLOAD_CHECK_INTERVAL: Duration = Duration::from_secs(30);
-const OCR_MARKER: &str = "\n\n[OCR]\n";
+pub(crate) const OCR_MARKER: &str = "\n\n[OCR]\n";
 
 /// Spawns the background downloads watcher, library reconciler, Tier 1 CPU job
-/// worker, and periodic maintenance tasks (cooling execution every 5s, idle ONNX
-/// unload every 30s, `Recentes` symlink GC every 10m).
+/// worker, Tier 2 GPU VLM scheduler, and periodic maintenance tasks (cooling
+/// execution every 5s, idle ONNX unload every 30s, `Recentes` symlink GC every 10m).
 pub fn spawn_background_workers(
     state: &AppState,
     shutdown: watch::Receiver<bool>,
@@ -47,11 +47,12 @@ pub fn spawn_background_workers(
     let (reconciler_started, reconciler_handle) =
         spawn_reconciler_worker(state.clone(), &watch_cfg, shutdown.clone());
     let cpu_jobs_handle = spawn_cpu_jobs_worker(state.clone(), shutdown.clone());
+    let gpu_vlm_handle = crate::gpu_worker::spawn_gpu_vlm_worker(state.clone(), shutdown.clone());
     let maintenance_handle = spawn_maintenance_worker(state.clone(), shutdown);
 
     state.set_watcher_active(downloads_started && reconciler_started);
 
-    let mut handles = Vec::with_capacity(4);
+    let mut handles = Vec::with_capacity(5);
     if let Some(h) = downloads_handle {
         handles.push(h);
     }
@@ -59,6 +60,7 @@ pub fn spawn_background_workers(
         handles.push(h);
     }
     handles.push(cpu_jobs_handle);
+    handles.push(gpu_vlm_handle);
     handles.push(maintenance_handle);
     handles
 }
@@ -717,7 +719,7 @@ async fn execute_cpu_embed(
     Ok(Some(item.status))
 }
 
-async fn embed_text_for_item(
+pub(crate) async fn embed_text_for_item(
     state: &AppState,
     item: &Item,
     file: Option<&FileEntry>,
@@ -830,7 +832,7 @@ async fn persist_and_index_vector(
     state.upsert_arena_vector(space, item_id, sub_index, &norm_copy)
 }
 
-async fn load_visual_images(
+pub(crate) async fn load_visual_images(
     path: &Path,
     mime_type: &str,
     ext: &str,

@@ -5,10 +5,10 @@ use std::path::{Path, PathBuf};
 
 use bytes::Bytes;
 use casier_protocol::{
-    ApiError, DryRunResponse, ErrorCode, IngestRequest, IngestResponse, ItemDetail, ListItemsQuery,
-    ListItemsResponse, MoveRequest, MoveResponse, PinRequest, PinResponse, ProtocolError,
-    SearchQuery, SearchResponse, SimilarFileRequest, SimilarQuery, SseEvent, StatusResponse,
-    UndoRequest, UndoResponse,
+    ApiError, DryRunResponse, ErrorCode, GpuActionResponse, IngestRequest, IngestResponse,
+    ItemDetail, ListItemsQuery, ListItemsResponse, MoveRequest, MoveResponse, PinRequest,
+    PinResponse, ProtocolError, SearchQuery, SearchResponse, SimilarFileRequest, SimilarQuery,
+    SseEvent, StatusResponse, UndoRequest, UndoResponse,
 };
 use http::{Method, Request, StatusCode, header};
 use http_body_util::{BodyExt, Full};
@@ -229,6 +229,18 @@ impl CasierClient {
     /// Sends `POST /v1/undo`.
     pub async fn undo(&self, req: &UndoRequest) -> Result<UndoResponse, CliError> {
         self.request_json(Method::POST, "/v1/undo", Some(req)).await
+    }
+
+    /// Sends `POST /v1/gpu/drain`.
+    pub async fn gpu_drain(&self) -> Result<GpuActionResponse, CliError> {
+        self.request_json::<(), _>(Method::POST, "/v1/gpu/drain", None)
+            .await
+    }
+
+    /// Sends `POST /v1/gpu/evict`.
+    pub async fn gpu_evict(&self) -> Result<GpuActionResponse, CliError> {
+        self.request_json::<(), _>(Method::POST, "/v1/gpu/evict", None)
+            .await
     }
 
     /// Streams Server-Sent Events from `GET /v1/events`.

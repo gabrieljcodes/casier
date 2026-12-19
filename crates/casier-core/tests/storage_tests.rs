@@ -970,3 +970,71 @@ fn map_sqlite_conflict_distinguishes_unique_and_pk_from_fk_and_check() {
         Err(CoreError::Sqlite(_))
     ));
 }
+
+#[test]
+fn jobs_requeue_preempted_keeps_zero_net_attempts_over_ten_cycles() {
+    let mut db = Database::in_memory().unwrap();
+    let item = make_item(ItemKind::File, ItemStatus::QueuedVlm, "render.png", 100);
+    items::insert(db.conn(), &item).unwrap();
+
+    let job = jobs::enqueue(
+        db.conn(),
+        &EnqueueJob {
+            item_id: item.id,
+            kind: JobKind::GpuVlm,
+            priority: 5,
+            max_attempts: 3,
+            run_after: 100,
+        },
+        100,
+    )
+    .unwrap();
+    assert_eq!(job.attempts, 0);
+
+    for cycle in 0_i64..10 {
+        let now = 100 + cycle * 20;
+        let claimed = jobs::claim_next(db.conn_mut(), &[JobKind::GpuVlm], now)
+            .unwrap()
+            .expect("job should be claimable on every cycle");
+        assert_eq!(claimed.id, job.id);
+        assert_eq!(claimed.attempts, 1);
+
+        let requeued =
+            jobs::requeue_preempted(db.conn(), job.id, now + 15, "emergency VRAM floor").unwrap();
+        assert_eq!(requeued.status, JobStatus::Queued);
+        assert_eq!(requeued.attempts, 0);
+        assert_eq!(requeued.run_after, now + 15);
+        assert_eq!(requeued.last_error.as_deref(), Some("emergency VRAM floor"));
+
+        // Calling requeue_preempted again on an already-queued job is idempotent.
+        let idempotent =
+            jobs::requeue_preempted(db.conn(), job.id, now + 15, "duplicate signal").unwrap();
+        assert_eq!(idempotent.attempts, 0);
+        assert_eq!(idempotent.status, JobStatus::Queued);
+    }
+
+    // Also verify list_with_embeddings respects limit.
+    for i in 0_u8..3 {
+        feedback::record(
+            db.conn(),
+            &NewRoutingFeedback {
+                item_id: Some(item.id),
+                original_filename: Some(format!("f{i}.png")),
+                mime_type: Some("image/png".to_owned()),
+                origin_domain: None,
+                summary_snippet: None,
+                predicted_category: None,
+                chosen_category: "references-visual".to_owned(),
+                chosen_filename: None,
+                embed_f16: Some(vec![i, 0, 1, 0]),
+                created_at: 500 + i64::from(i),
+            },
+        )
+        .unwrap();
+    }
+    assert_eq!(
+        feedback::list_with_embeddings(db.conn(), 2).unwrap().len(),
+        2
+    );
+    assert_eq!(feedback::list_with_embeddings(db.conn(), 0).unwrap(), []);
+}

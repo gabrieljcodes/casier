@@ -559,3 +559,143 @@ fn ingest_enqueues_ocr_and_embed_only_for_eligible_non_duplicates() {
         .is_some()
     );
 }
+
+#[test]
+fn persist_vlm_triage_handles_confidence_thresholds_and_pins() {
+    let dir = tempdir().unwrap();
+    let cfg = test_config(dir.path());
+    let guard = SelfWriteGuard::default();
+    let mut db = Database::in_memory().unwrap();
+
+    // Non-deterministic .png starts as QueuedVlm.
+    let high_path = cfg.paths.downloads_dir.join("image.png");
+    std::fs::write(&high_path, b"\x89PNG\r\n\x1a\nhigh").unwrap();
+    let high =
+        OrganizerService::ingest_path(&mut db, &cfg, &guard, &high_path, false, false).unwrap();
+    let high_id = high.item.item.id;
+    assert_eq!(high.item.item.status, ItemStatus::QueuedVlm);
+
+    let triaged = OrganizerService::persist_vlm_triage(
+        &mut db,
+        &cfg,
+        high_id,
+        "references-visual",
+        Some("ref_black_hair_portrait.png"),
+        "Portrait lighting study",
+        &["Black Hair".to_owned(), "concept-art".to_owned()],
+        0.92,
+        1_000,
+    )
+    .unwrap();
+    assert_eq!(triaged.item.status, ItemStatus::Cooling);
+    assert_eq!(
+        triaged.item.category_slug.as_deref(),
+        Some("references-visual")
+    );
+    assert_eq!(
+        triaged.file.as_ref().unwrap().suggested_filename.as_deref(),
+        Some("ref_black_hair_portrait.png")
+    );
+    assert_eq!(
+        triaged.file.as_ref().unwrap().cooling_until,
+        Some(1_000 + 600)
+    );
+    assert_eq!(triaged.tags.len(), 2);
+    // VLM summary & tags are indexed into FTS5 immediately.
+    let fts_hits = casier_core::search_fts(
+        db.conn(),
+        &casier_core::FtsSearchParams {
+            query: "portrait concept art".to_owned(),
+            limit: 5,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(fts_hits.len(), 1);
+    assert_eq!(fts_hits[0].item_id, high_id);
+
+    // Low confidence transitions to NeedsReview without cooling deadline.
+    let low_path = cfg.paths.downloads_dir.join("unclear.png");
+    std::fs::write(&low_path, b"\x89PNG\r\n\x1a\nlow").unwrap();
+    let low =
+        OrganizerService::ingest_path(&mut db, &cfg, &guard, &low_path, false, false).unwrap();
+    let low_triaged = OrganizerService::persist_vlm_triage(
+        &mut db,
+        &cfg,
+        low.item.item.id,
+        "references-visual",
+        None,
+        "Ambiguous sketch",
+        &[],
+        0.35,
+        1_000,
+    )
+    .unwrap();
+    assert_eq!(low_triaged.item.status, ItemStatus::NeedsReview);
+    assert_eq!(low_triaged.file.unwrap().cooling_until, None);
+
+    // Pinned item preserves status while updating metadata/tags.
+    items::set_pin(db.conn(), low.item.item.id, true, 1_010).unwrap();
+    let pinned_triaged = OrganizerService::persist_vlm_triage(
+        &mut db,
+        &cfg,
+        low.item.item.id,
+        "code-assets",
+        None,
+        "Pinned override",
+        &["pinned-tag".to_owned()],
+        0.99,
+        1_020,
+    )
+    .unwrap();
+    assert!(pinned_triaged.item.pinned);
+    assert_eq!(pinned_triaged.item.status, ItemStatus::NeedsReview);
+    assert_eq!(pinned_triaged.item.summary, "Pinned override");
+}
+
+#[test]
+fn move_item_with_feedback_embed_persists_vector() {
+    let dir = tempdir().unwrap();
+    let cfg = test_config(dir.path());
+    let guard = SelfWriteGuard::default();
+    let mut db = Database::in_memory().unwrap();
+
+    let path = cfg.paths.downloads_dir.join("ref.png");
+    std::fs::write(&path, b"\x89PNG\r\n\x1a\nref").unwrap();
+    let ingested =
+        OrganizerService::ingest_path(&mut db, &cfg, &guard, &path, false, false).unwrap();
+    let item_id = ingested.item.item.id;
+    OrganizerService::persist_vlm_triage(
+        &mut db,
+        &cfg,
+        item_id,
+        "references-visual",
+        None,
+        "Study",
+        &[],
+        0.9,
+        1_000,
+    )
+    .unwrap();
+
+    let emb = vec![1_u8, 2, 3, 4, 5, 6, 7, 8];
+    OrganizerService::move_item_with_feedback_embed(
+        &mut db,
+        &cfg,
+        &guard,
+        item_id,
+        "code-assets",
+        Some("manual_override_stem"),
+        true,
+        Some(emb.clone()),
+    )
+    .unwrap();
+    let fb = casier_core::db::repos::feedback::list_with_embeddings(db.conn(), 5).unwrap();
+    assert_eq!(fb.len(), 1);
+    assert_eq!(fb[0].embed_f16.as_deref(), Some(emb.as_slice()));
+    assert_eq!(fb[0].chosen_category, "code-assets");
+    assert_eq!(
+        fb[0].predicted_category.as_deref(),
+        Some("references-visual")
+    );
+}

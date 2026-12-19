@@ -91,6 +91,9 @@ pub enum Command {
 
     /// Inspect and download local AI models without requiring `casierd`.
     Models(ModelsArgs),
+
+    /// Inspect or control the Tier 2 GPU VLM scheduler.
+    Gpu(GpuArgs),
 }
 
 /// Arguments for `casier similar`.
@@ -248,6 +251,27 @@ pub enum ModelsCommand {
         #[arg(long)]
         verify: bool,
     },
+}
+
+/// Arguments for `casier gpu`.
+#[derive(Debug, Clone, Args)]
+pub struct GpuArgs {
+    /// GPU scheduler subcommand.
+    #[command(subcommand)]
+    pub command: GpuCommand,
+}
+
+/// Subcommands under `casier gpu`.
+#[derive(Debug, Clone, Subcommand)]
+pub enum GpuCommand {
+    /// Display detailed GPU and NVML scheduler telemetry from `casierd`.
+    Status,
+
+    /// Wake the Tier 2 GPU worker to drain queued VLM jobs immediately.
+    Drain,
+
+    /// Evict the loaded VLM subprocess immediately and free all VRAM.
+    Evict,
 }
 
 /// CLI value enum restricting `casier similar --mode` to `all|visual|text`.

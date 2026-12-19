@@ -89,6 +89,27 @@ pub fn list_recent(conn: &Connection, limit: usize) -> CoreResult<Vec<RoutingFee
     rows.map(|r| map_raw_feedback(r?)).collect()
 }
 
+/// Lists up to `limit` routing feedback entries that store an `embed_f16` vector, newest first.
+///
+/// # Errors
+/// Returns `CoreError::Sqlite` or decode errors on malformed persisted UUIDs.
+pub fn list_with_embeddings(conn: &Connection, limit: usize) -> CoreResult<Vec<RoutingFeedback>> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+    let sql = format!(
+        "SELECT {SELECT_FEEDBACK_COLS}
+         FROM routing_feedback
+         WHERE embed_f16 IS NOT NULL
+         ORDER BY created_at DESC, id DESC
+         LIMIT ?1"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(params![limit_i64], read_raw_feedback)?;
+    rows.map(|r| map_raw_feedback(r?)).collect()
+}
+
 /// Lists all routing feedback entries that store an `embed_f16` vector, newest first.
 ///
 /// # Errors

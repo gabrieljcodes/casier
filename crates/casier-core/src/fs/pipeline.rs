@@ -289,6 +289,31 @@ impl OrganizerService {
         new_stem: Option<&str>,
         record_feedback: bool,
     ) -> CoreResult<MoveResponse> {
+        Self::move_item_with_feedback_embed(
+            db,
+            config,
+            guard,
+            item_id,
+            category_slug,
+            new_stem,
+            record_feedback,
+            None,
+        )
+    }
+
+    /// Variant of [`Self::move_item`] persisting an optional `f16` embedding in
+    /// `routing_feedback` for few-shot nearest-neighbor VLM prompt selection.
+    #[allow(clippy::too_many_arguments)]
+    pub fn move_item_with_feedback_embed(
+        db: &mut Database,
+        config: &CasierConfig,
+        guard: &SelfWriteGuard,
+        item_id: Uuid,
+        category_slug: &str,
+        new_stem: Option<&str>,
+        record_feedback: bool,
+        feedback_embed_f16: Option<Vec<u8>>,
+    ) -> CoreResult<MoveResponse> {
         let op_kind = if record_feedback {
             LedgerOpKind::UserOverride
         } else {
@@ -303,8 +328,79 @@ impl OrganizerService {
             new_stem,
             op_kind,
             record_feedback,
+            feedback_embed_f16,
             now_unix_secs(),
         )
+    }
+
+    /// Persists sanitized Tier 2 VLM triage output for an item, transitioning
+    /// non-pinned items to [`ItemStatus::Cooling`] or [`ItemStatus::NeedsReview`]
+    /// according to `config.organizer.min_confidence_to_move`, attaching VLM tags,
+    /// and syncing `items_fts`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn persist_vlm_triage(
+        db: &mut Database,
+        config: &CasierConfig,
+        item_id: Uuid,
+        category_slug: &str,
+        suggested_filename: Option<&str>,
+        summary: &str,
+        vlm_tags: &[String],
+        confidence: f32,
+        now_secs: i64,
+    ) -> CoreResult<ItemDetail> {
+        if find_category(config, category_slug).is_none() {
+            return Err(CoreError::Validation(format!(
+                "unknown category slug: {category_slug}"
+            )));
+        }
+        if !confidence.is_finite() {
+            return Err(CoreError::Validation(
+                "VLM confidence must be finite".to_owned(),
+            ));
+        }
+        let clamped_confidence = confidence.clamp(0.0, 1.0);
+
+        db.with_transaction(|tx| {
+            let mut item = items::get(tx, item_id)?
+                .ok_or_else(|| CoreError::NotFound(format!("item {item_id}")))?;
+            let mut file = files::get(tx, item_id)?
+                .ok_or_else(|| CoreError::NotFound(format!("file_entry {item_id}")))?;
+
+            summary.clone_into(&mut item.summary);
+            item.category_slug = Some(category_slug.to_owned());
+            item.ai_confidence = Some(clamped_confidence);
+            item.updated_at = now_secs;
+
+            if let Some(suggested) = suggested_filename {
+                file.suggested_filename = Some(suggested.to_owned());
+            }
+
+            if !item.pinned {
+                if clamped_confidence >= config.organizer.min_confidence_to_move {
+                    item.status = ItemStatus::Cooling;
+                    let delay =
+                        i64::try_from(config.organizer.cooling_period_secs).unwrap_or(i64::MAX);
+                    file.cooling_until = Some(now_secs.saturating_add(delay));
+                } else {
+                    item.status = ItemStatus::NeedsReview;
+                    file.cooling_until = None;
+                }
+            }
+
+            items::update(tx, &item)?;
+            files::upsert(tx, &file)?;
+
+            for raw_tag in vlm_tags {
+                if let Ok(slug) = tags::normalize_slug(raw_tag) {
+                    tags::attach(tx, item_id, &slug, TagSource::Vlm)?;
+                }
+            }
+            Ok(())
+        })?;
+
+        build_item_detail(db.conn(), item_id)?
+            .ok_or_else(|| CoreError::NotFound(format!("item {item_id}")))
     }
 
     /// Reverts a ledger batch (`batch_id`, latest active batch for `item_id`, or global `"last"`).
@@ -460,6 +556,7 @@ impl OrganizerService {
             None,
             LedgerOpKind::MoveRename,
             false,
+            None,
             now_secs,
         )?;
         Ok(Some(moved))
@@ -569,6 +666,7 @@ impl OrganizerService {
         new_stem: Option<&str>,
         op_kind: LedgerOpKind,
         record_feedback: bool,
+        feedback_embed_f16: Option<Vec<u8>>,
         now_secs: i64,
     ) -> CoreResult<MoveResponse> {
         let cat = find_category(config, category_slug).ok_or_else(|| {
@@ -630,7 +728,7 @@ impl OrganizerService {
         let batch_id = Uuid::now_v7();
         let moved_ops = persist_move_transaction(
             db,
-            &PersistMoveCtx {
+            PersistMoveCtx {
                 batch_id,
                 item: &item,
                 file: &file,
@@ -641,6 +739,7 @@ impl OrganizerService {
                 primary_name_final: &primary_name_final,
                 op_kind,
                 record_feedback,
+                feedback_embed_f16,
                 has_explicit_stem: new_stem.is_some(),
                 now_secs,
             },
@@ -895,6 +994,7 @@ struct PersistMoveCtx<'a> {
     primary_name_final: &'a str,
     op_kind: LedgerOpKind,
     record_feedback: bool,
+    feedback_embed_f16: Option<Vec<u8>>,
     has_explicit_stem: bool,
     now_secs: i64,
 }
@@ -1076,7 +1176,7 @@ fn move_sidecars_or_rollback(
 
 fn persist_move_transaction(
     db: &mut Database,
-    ctx: &PersistMoveCtx<'_>,
+    ctx: PersistMoveCtx<'_>,
 ) -> CoreResult<Vec<LedgerOp>> {
     let item_id = ctx.item.id;
     db.with_transaction(|tx| {
@@ -1167,7 +1267,7 @@ fn persist_move_transaction(
                     chosen_filename: ctx
                         .has_explicit_stem
                         .then(|| ctx.primary_name_final.to_owned()),
-                    embed_f16: None,
+                    embed_f16: ctx.feedback_embed_f16,
                     created_at: ctx.now_secs,
                 },
             )?;

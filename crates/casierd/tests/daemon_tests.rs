@@ -8,19 +8,25 @@ use std::time::Duration;
 use bytes::Bytes;
 use casier_core::ai::{LazyCpuAiManager, MockTextEmbedder, MockVisualEmbedder};
 use casier_core::db::Database;
+use casier_core::db::repos::feedback as feedback_repo;
 use casier_core::db::repos::items as item_repo;
-use casier_core::db::repos::jobs::{EnqueueJob, enqueue as enqueue_job};
+use casier_core::db::repos::jobs::{EnqueueJob, enqueue as enqueue_job, get_by_item_and_kind};
 use casier_core::fs::guard::SelfWriteGuard;
+use casier_core::gpu::{GpuProcessInfo, GpuSnapshot, MockGpuProbe, MockVlmBackend};
 use casier_protocol::api::{
-    ApiError, DryRunResponse, IngestRequest, IngestResponse, ItemDetail, ListItemsResponse,
-    ModelStatusResponse, MoveRequest, MoveResponse, PinRequest, PinResponse, SearchMatchSource,
-    SearchResponse, SimilarFileRequest, SimilarQuery, StatusResponse, UndoRequest, UndoResponse,
+    ApiError, DryRunResponse, GpuActionResponse, IngestRequest, IngestResponse, ItemDetail,
+    ListItemsResponse, ModelStatusResponse, MoveRequest, MoveResponse, PinRequest, PinResponse,
+    SearchMatchSource, SearchResponse, SimilarFileRequest, SimilarQuery, StatusResponse,
+    UndoRequest, UndoResponse,
 };
 use casier_protocol::config::CasierConfig;
-use casier_protocol::domain::{Item, ItemKind, ItemStatus, JobKind, LedgerOpKind, SearchMode};
+use casier_protocol::domain::{
+    GpuState, Item, ItemKind, ItemStatus, JobKind, JobStatus, LedgerOpKind, SearchMode,
+};
 use casierd::{
     AppState, DaemonError, bind_uds_exclusively, build_http_router, build_router,
-    load_or_create_api_token, now_unix_secs, worker::process_next_cpu_job,
+    gpu_worker::spawn_gpu_vlm_worker, load_or_create_api_token, now_unix_secs,
+    worker::process_next_cpu_job,
 };
 use http::{Method, Request, StatusCode, header};
 use http_body_util::{BodyExt, Full};
@@ -909,4 +915,433 @@ async fn search_gracefully_falls_back_to_fts_when_models_missing() {
     let _ = tokio::time::timeout(Duration::from_secs(3), server)
         .await
         .expect("server shuts down");
+}
+
+fn free_gpu_snapshot() -> GpuSnapshot {
+    GpuSnapshot {
+        total_vram_mib: 8192,
+        used_vram_mib: 1000,
+        free_vram_mib: 7192,
+        gpu_util_pct: 5,
+        processes: Vec::new(),
+    }
+}
+
+fn blocked_gpu_snapshot() -> GpuSnapshot {
+    GpuSnapshot {
+        total_vram_mib: 8192,
+        used_vram_mib: 4000,
+        free_vram_mib: 4192,
+        gpu_util_pct: 65,
+        processes: vec![GpuProcessInfo {
+            pid: 4242,
+            pgid: Some(4242),
+            name: "blender".to_owned(),
+            cmdline: Some("/usr/bin/blender scene.blend".to_owned()),
+            used_vram_mib: 3500,
+        }],
+    }
+}
+
+fn emergency_gpu_snapshot() -> GpuSnapshot {
+    GpuSnapshot {
+        total_vram_mib: 8192,
+        used_vram_mib: 7992,
+        free_vram_mib: 200,
+        gpu_util_pct: 90,
+        processes: vec![GpuProcessInfo {
+            pid: 9999,
+            pgid: Some(9999),
+            name: "unknown-game".to_owned(),
+            cmdline: None,
+            used_vram_mib: 5000,
+        }],
+    }
+}
+
+fn enqueue_vlm_job(state: &AppState, item_id: uuid::Uuid) {
+    let now = now_unix_secs();
+    let db = state.db.lock().expect("lock db");
+    enqueue_job(
+        db.conn(),
+        &EnqueueJob {
+            item_id,
+            kind: JobKind::GpuVlm,
+            priority: 0,
+            max_attempts: 5,
+            run_after: now,
+        },
+        now,
+    )
+    .expect("enqueue gpu_vlm");
+}
+
+async fn ingest_via_uds(sock_path: &Path, path: &Path) -> IngestResponse {
+    let payload = serde_json::to_vec(&IngestRequest {
+        path: path.to_string_lossy().into_owned(),
+        origin_url: None,
+        referrer_url: None,
+        suggested_filename: None,
+        tags: Vec::new(),
+        category_slug: None,
+        now: false,
+        dry_run: false,
+    })
+    .expect("serialize ingest");
+    let (status, body) = uds_request(
+        sock_path,
+        Method::POST,
+        "/v1/ingest",
+        Some(Bytes::from(payload)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    parse_json(&body)
+}
+
+#[tokio::test]
+async fn gpu_blocked_process_keeps_vlm_job_queued() {
+    let dir = TempDir::new().expect("tempdir");
+    let mut config = test_config(dir.path());
+    config.ai_gpu.enabled = true;
+    config.ai_gpu.poll_interval_ms = 200;
+    let sock_path = config.server.uds_path.clone();
+    let img_path = config.paths.downloads_dir.join("image.png");
+    write_solid_png(&img_path, [10, 120, 200]);
+
+    let (base, shutdown_tx) = test_state(config, None);
+    let state = base
+        .with_gpu_probe(Arc::new(MockGpuProbe::constant(blocked_gpu_snapshot())))
+        .with_vlm_backend_override(Arc::new(MockVlmBackend::constant(
+            r#"{"category":"documents-pdfs","suggested_stem":"ignored","summary":"ignored","tags":["test"],"confidence":0.95}"#,
+        )));
+    let (listener, _uds_guard) = bind_uds_exclusively(&sock_path).expect("bind uds");
+    let router = build_router(state.clone());
+    let mut serve_shutdown = state.shutdown_rx.clone();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, router)
+            .with_graceful_shutdown(async move {
+                let _ = serve_shutdown.wait_for(|v| *v).await;
+            })
+            .await;
+    });
+    let worker = spawn_gpu_vlm_worker(state.clone(), state.shutdown_rx.clone());
+
+    let item_id = ingest_via_uds(&sock_path, &img_path).await.item.item.id;
+    enqueue_vlm_job(&state, item_id);
+
+    let (status, body) = uds_request(&sock_path, Method::POST, "/v1/gpu/drain", None).await;
+    assert_eq!(status, StatusCode::OK);
+    let _: GpuActionResponse = parse_json(&body);
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        if state.snapshot_gpu_telemetry().state == GpuState::BusyExternal {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "GPU did not report BusyExternal"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let (status, body) = uds_request(&sock_path, Method::GET, "/v1/status", None).await;
+    assert_eq!(status, StatusCode::OK);
+    let status_resp: StatusResponse = parse_json(&body);
+    assert_eq!(status_resp.gpu.state, GpuState::BusyExternal);
+    assert_eq!(
+        status_resp.gpu.blocked_by_process.as_deref(),
+        Some("blender")
+    );
+
+    let job = {
+        let db = state.db.lock().expect("lock db");
+        get_by_item_and_kind(db.conn(), item_id, JobKind::GpuVlm)
+            .expect("query job")
+            .expect("job exists")
+    };
+    assert_eq!(job.status, JobStatus::Queued);
+    assert_eq!(job.attempts, 0);
+
+    let _ = shutdown_tx.send(true);
+    let _ = worker.await;
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn gpu_free_processes_high_and_low_confidence_vlm_plus_evict() {
+    let dir = TempDir::new().expect("tempdir");
+    let mut config = test_config(dir.path());
+    config.ai_gpu.enabled = true;
+    config.ai_gpu.poll_interval_ms = 200;
+    config.ai_cpu.ocr.enabled = false;
+    let sock_path = config.server.uds_path.clone();
+    let img_high = config.paths.downloads_dir.join("image.png");
+    let img_low = config.paths.downloads_dir.join("download.png");
+    write_solid_png(&img_high, [230, 30, 30]);
+    write_solid_png(&img_low, [30, 230, 30]);
+
+    let backend = Arc::new(MockVlmBackend::from_responses([
+        Ok(r#"{"category":"documents-pdfs","suggested_stem":"tax-receipt-2026","summary":"Annual receipt","tags":["Finance","Tax 2026"],"confidence":0.92}"#.to_owned()),
+        Ok(r#"{"category":"documents-pdfs","suggested_stem":"unclear-note","summary":"Blurry scan","tags":["Misc"],"confidence":0.40}"#.to_owned()),
+    ]));
+    let (base, shutdown_tx) = test_state(config, None);
+    let state = base
+        .with_gpu_probe(Arc::new(MockGpuProbe::constant(free_gpu_snapshot())))
+        .with_vlm_backend_override(backend);
+    let (listener, _uds_guard) = bind_uds_exclusively(&sock_path).expect("bind uds");
+    let router = build_router(state.clone());
+    let mut serve_shutdown = state.shutdown_rx.clone();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, router)
+            .with_graceful_shutdown(async move {
+                let _ = serve_shutdown.wait_for(|v| *v).await;
+            })
+            .await;
+    });
+    let worker = spawn_gpu_vlm_worker(state.clone(), state.shutdown_rx.clone());
+
+    let high_id = ingest_via_uds(&sock_path, &img_high).await.item.item.id;
+    let low_id = ingest_via_uds(&sock_path, &img_low).await.item.item.id;
+    enqueue_vlm_job(&state, high_id);
+    enqueue_vlm_job(&state, low_id);
+
+    let (status, _) = uds_request(&sock_path, Method::POST, "/v1/gpu/drain", None).await;
+    assert_eq!(status, StatusCode::OK);
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+    loop {
+        let done = {
+            let db = state.db.lock().expect("lock db");
+            let j1 = get_by_item_and_kind(db.conn(), high_id, JobKind::GpuVlm)
+                .expect("j1")
+                .expect("j1");
+            let j2 = get_by_item_and_kind(db.conn(), low_id, JobKind::GpuVlm)
+                .expect("j2")
+                .expect("j2");
+            j1.status == JobStatus::Done && j2.status == JobStatus::Done
+        };
+        if done {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "VLM jobs did not complete in time"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let (_, high_body) = uds_request(
+        &sock_path,
+        Method::GET,
+        &format!("/v1/items/{high_id}"),
+        None,
+    )
+    .await;
+    let high_detail: ItemDetail = parse_json(&high_body);
+    assert_eq!(high_detail.item.status, ItemStatus::Cooling);
+    assert_eq!(
+        high_detail.item.category_slug.as_deref(),
+        Some("documents-pdfs")
+    );
+    assert_eq!(high_detail.item.summary, "Annual receipt");
+    assert_eq!(
+        high_detail
+            .file
+            .as_ref()
+            .expect("file")
+            .suggested_filename
+            .as_deref(),
+        Some("tax-receipt-2026.png")
+    );
+    assert!(high_detail.tags.iter().any(|t| t.slug == "finance"));
+    assert!(high_detail.tags.iter().any(|t| t.slug == "tax-2026"));
+
+    let (_, low_body) = uds_request(
+        &sock_path,
+        Method::GET,
+        &format!("/v1/items/{low_id}"),
+        None,
+    )
+    .await;
+    let low_detail: ItemDetail = parse_json(&low_body);
+    assert_eq!(low_detail.item.status, ItemStatus::NeedsReview);
+
+    let (evict_status, evict_body) =
+        uds_request(&sock_path, Method::POST, "/v1/gpu/evict", None).await;
+    assert_eq!(evict_status, StatusCode::OK);
+    let evict_resp: GpuActionResponse = parse_json(&evict_body);
+    assert_eq!(evict_resp.state, GpuState::Idle);
+
+    let _ = shutdown_tx.send(true);
+    let _ = worker.await;
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn gpu_mid_batch_preemption_requeues_with_zero_net_attempts() {
+    let dir = TempDir::new().expect("tempdir");
+    let mut config = test_config(dir.path());
+    config.ai_gpu.enabled = true;
+    config.ai_gpu.poll_interval_ms = 200;
+    config.ai_gpu.preemption_backoff_secs = 10;
+    config.ai_cpu.ocr.enabled = false;
+    let img_path = config.paths.downloads_dir.join("scene.png");
+    write_solid_png(&img_path, [100, 100, 220]);
+
+    let probe = Arc::new(MockGpuProbe::from_snapshots([
+        free_gpu_snapshot(),
+        emergency_gpu_snapshot(),
+    ]));
+    let backend = Arc::new(
+        MockVlmBackend::constant(
+            r#"{"category":"documents-pdfs","suggested_stem":"late","summary":"too late","tags":[],"confidence":0.9}"#,
+        )
+        .with_delay(Duration::from_millis(600)),
+    );
+    let (base, shutdown_tx) = test_state(config, None);
+    let state = base
+        .with_gpu_probe(probe)
+        .with_vlm_backend_override(backend);
+    let (listener, _uds_guard) =
+        bind_uds_exclusively(&state.config.server.uds_path).expect("bind uds");
+    let sock_path = state.config.server.uds_path.clone();
+    let router = build_router(state.clone());
+    let mut serve_shutdown = state.shutdown_rx.clone();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, router)
+            .with_graceful_shutdown(async move {
+                let _ = serve_shutdown.wait_for(|v| *v).await;
+            })
+            .await;
+    });
+    let worker = spawn_gpu_vlm_worker(state.clone(), state.shutdown_rx.clone());
+
+    let item_id = ingest_via_uds(&sock_path, &img_path).await.item.item.id;
+    enqueue_vlm_job(&state, item_id);
+    state.gpu_drain_notify.notify_one();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        if state.snapshot_gpu_telemetry().preemptions >= 1 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "mid-batch preemption did not occur"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let job = {
+        let db = state.db.lock().expect("lock db");
+        get_by_item_and_kind(db.conn(), item_id, JobKind::GpuVlm)
+            .expect("query job")
+            .expect("job exists")
+    };
+    assert_eq!(job.status, JobStatus::Queued);
+    assert_eq!(job.attempts, 0, "preemption must leave 0 net attempts");
+
+    let (status, body) = uds_request(&sock_path, Method::GET, "/v1/status", None).await;
+    assert_eq!(status, StatusCode::OK);
+    let status_resp: StatusResponse = parse_json(&body);
+    assert!(status_resp.gpu.preemptions >= 1);
+
+    let _ = shutdown_tx.send(true);
+    let _ = worker.await;
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn move_records_feedback_embed_and_vlm_receives_few_shot_example() {
+    let dir = TempDir::new().expect("tempdir");
+    let mut config = test_config(dir.path());
+    config.ai_gpu.enabled = true;
+    config.ai_gpu.poll_interval_ms = 200;
+    config.ai_cpu.ocr.enabled = false;
+    let sock_path = config.server.uds_path.clone();
+
+    let pdf_path = config.paths.downloads_dir.join("finance-invoice.pdf");
+    fs::write(&pdf_path, b"%PDF-1.7\n1 0 obj<<>>endobj\n%%EOF\n").expect("write pdf");
+    let img_path = config.paths.downloads_dir.join("image.png");
+    write_solid_png(&img_path, [50, 90, 200]);
+
+    let backend = Arc::new(MockVlmBackend::constant(
+        r#"{"category":"documents-pdfs","suggested_stem":"invoice-copy","summary":"Invoice screenshot","tags":["invoice"],"confidence":0.91}"#,
+    ));
+    let mocks = Arc::new(LazyCpuAiManager::with_mocks(
+        Some(Arc::new(MockVisualEmbedder::new())),
+        Some(Arc::new(MockTextEmbedder::new())),
+    ));
+    let (base, shutdown_tx) = test_state(config, None);
+    let state = base
+        .with_cpu_ai(mocks)
+        .with_gpu_probe(Arc::new(MockGpuProbe::constant(free_gpu_snapshot())))
+        .with_vlm_backend_override(backend.clone());
+    let (listener, _uds_guard) = bind_uds_exclusively(&sock_path).expect("bind uds");
+    let router = build_router(state.clone());
+    let mut serve_shutdown = state.shutdown_rx.clone();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, router)
+            .with_graceful_shutdown(async move {
+                let _ = serve_shutdown.wait_for(|v| *v).await;
+            })
+            .await;
+    });
+
+    // Move item A -> records routing_feedback WITH embed_f16 from text_e5.
+    let pdf_id = ingest_via_uds(&sock_path, &pdf_path).await.item.item.id;
+    let move_body = serde_json::to_vec(&MoveRequest {
+        category_slug: "documents-pdfs".to_owned(),
+        new_filename: Some("finance-invoice-2026".to_owned()),
+        reason: Some("correct folder".to_owned()),
+    })
+    .expect("serialize move");
+    let (status, _) = uds_request(
+        &sock_path,
+        Method::POST,
+        &format!("/v1/items/{pdf_id}/move"),
+        Some(Bytes::from(move_body)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let embedded_rows = {
+        let db = state.db.lock().expect("lock db");
+        feedback_repo::list_with_embeddings(db.conn(), 10).expect("list feedback")
+    };
+    assert_eq!(embedded_rows.len(), 1);
+    assert!(embedded_rows[0].embed_f16.is_some());
+    assert_eq!(embedded_rows[0].chosen_category, "documents-pdfs");
+
+    // Ingest item B and run Tier 2 VLM worker -> few-shot example must appear in prompt!
+    let worker = spawn_gpu_vlm_worker(state.clone(), state.shutdown_rx.clone());
+    let img_id = ingest_via_uds(&sock_path, &img_path).await.item.item.id;
+    enqueue_vlm_job(&state, img_id);
+    let _ = drain_cpu_jobs(&state).await;
+    state.gpu_drain_notify.notify_one();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+    loop {
+        if backend.request_count() >= 1 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "VLM backend was not invoked"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let recorded = backend.recorded_requests();
+    let prompt_json = serde_json::to_string(&recorded[0].messages).expect("serialize messages");
+    assert!(
+        prompt_json.contains("finance-invoice.pdf") && prompt_json.contains("documents-pdfs"),
+        "expected few-shot feedback example in VLM prompt: {prompt_json}"
+    );
+
+    let _ = shutdown_tx.send(true);
+    let _ = worker.await;
+    let _ = server.await;
 }

@@ -3,25 +3,172 @@ use std::io::{ErrorKind, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, RwLock};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex, PoisonError, RwLock, mpsc};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use casier_core::CoreError;
 use casier_core::CoreResult;
 use casier_core::ai::{E5_DIMS, LazyCpuAiManager, SIGLIP2_DIMS};
 use casier_core::db::Database;
 use casier_core::extract::CpuExtractor;
 use casier_core::fs::guard::SelfWriteGuard;
+use casier_core::gpu::{GpuProbe, LlamaServerSupervisor, NvmlProbe, VlmBackend, VramGate};
 use casier_core::search::VectorArena;
-use casier_protocol::api::{CpuRuntimeStatus, SseEvent};
-use casier_protocol::config::CasierConfig;
-use casier_protocol::domain::VectorSpace;
-use tokio::sync::{broadcast, watch};
+use casier_protocol::api::{CpuRuntimeStatus, GpuTelemetry, SseEvent};
+use casier_protocol::config::{CasierConfig, VlmProfile};
+use casier_protocol::domain::{GpuState, VectorSpace};
+use tokio::sync::{Mutex as AsyncMutex, Notify, broadcast, oneshot, watch};
 use uuid::Uuid;
 
 use crate::error::DaemonError;
 
 /// Default capacity of the daemon's live SSE broadcast channel.
 pub const DEFAULT_EVENT_CHANNEL_CAPACITY: usize = 256;
+
+/// Handle to a [`LlamaServerSupervisor`] pinned to a dedicated long-lived OS
+/// thread so Linux `prctl(PR_SET_PDEATHSIG, SIGTERM)` is never triggered by
+/// Tokio reaping an idle `spawn_blocking` pool thread.
+pub struct OwnedLlamaSupervisor {
+    cmd_tx: mpsc::Sender<SupervisorCmd>,
+    join_handle: Option<std::thread::JoinHandle<()>>,
+    child_pid: u32,
+    child_pgid: u32,
+    base_url: String,
+}
+
+enum SupervisorCmd {
+    IsAlive(oneshot::Sender<bool>),
+    Shutdown(Duration, oneshot::Sender<CoreResult<()>>),
+}
+
+impl OwnedLlamaSupervisor {
+    /// Spawns `llama-server` and waits for `/health` on a dedicated owner thread.
+    pub async fn spawn(
+        bin_path: PathBuf,
+        profile: VlmProfile,
+        model_path: PathBuf,
+        mmproj_path: Option<PathBuf>,
+        bind_addr: String,
+        startup_timeout: Duration,
+        shutdown_grace: Duration,
+    ) -> CoreResult<Self> {
+        let (ready_tx, ready_rx) = oneshot::channel();
+        let (cmd_tx, cmd_rx) = mpsc::channel::<SupervisorCmd>();
+
+        let join_handle = std::thread::Builder::new()
+            .name("casier-llama-owner".to_owned())
+            .spawn(move || {
+                let spawned = LlamaServerSupervisor::spawn(
+                    &bin_path,
+                    &profile,
+                    &model_path,
+                    mmproj_path.as_deref(),
+                    &bind_addr,
+                )
+                .map(|sup| sup.with_shutdown_grace(shutdown_grace));
+
+                let mut sup = match spawned {
+                    Ok(sup) => sup,
+                    Err(err) => {
+                        let _ = ready_tx.send(Err(err));
+                        return;
+                    }
+                };
+                if let Err(err) = sup.wait_healthy(startup_timeout) {
+                    let _ = sup.shutdown(shutdown_grace);
+                    let _ = ready_tx.send(Err(err));
+                    return;
+                }
+
+                let meta = (sup.child_pid(), sup.child_pgid(), sup.base_url().to_owned());
+                if ready_tx.send(Ok(meta)).is_err() {
+                    let _ = sup.shutdown(shutdown_grace);
+                    return;
+                }
+
+                while let Ok(cmd) = cmd_rx.recv() {
+                    match cmd {
+                        SupervisorCmd::IsAlive(reply) => {
+                            let _ = reply.send(sup.is_alive());
+                        }
+                        SupervisorCmd::Shutdown(grace, reply) => {
+                            let _ = reply.send(sup.shutdown(grace));
+                            break;
+                        }
+                    }
+                }
+            })
+            .map_err(CoreError::Io)?;
+
+        match ready_rx.await {
+            Ok(Ok((child_pid, group_id, base_url))) => Ok(Self {
+                cmd_tx,
+                join_handle: Some(join_handle),
+                child_pid,
+                child_pgid: group_id,
+                base_url,
+            }),
+            Ok(Err(err)) => {
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = join_handle.join();
+                })
+                .await;
+                Err(err)
+            }
+            Err(_) => {
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = join_handle.join();
+                })
+                .await;
+                Err(CoreError::Io(std::io::Error::other(
+                    "llama-server owner thread terminated during startup",
+                )))
+            }
+        }
+    }
+
+    /// PID of the managed `llama-server` child process.
+    pub const fn child_pid(&self) -> u32 {
+        self.child_pid
+    }
+
+    /// Process group ID (PGID) of the managed `llama-server` child process.
+    pub const fn child_pgid(&self) -> u32 {
+        self.child_pgid
+    }
+
+    /// Loopback HTTP base URL served by `llama-server`.
+    pub fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
+    /// Queries liveness on the owner thread (`false` if exited or owner died).
+    pub async fn is_alive(&self) -> bool {
+        let (tx, rx) = oneshot::channel();
+        if self.cmd_tx.send(SupervisorCmd::IsAlive(tx)).is_err() {
+            return false;
+        }
+        rx.await.unwrap_or(false)
+    }
+
+    /// Gracefully shuts down `llama-server` and joins the dedicated owner thread.
+    pub async fn shutdown(mut self, grace: Duration) -> CoreResult<()> {
+        let (tx, rx) = oneshot::channel();
+        let send_ok = self.cmd_tx.send(SupervisorCmd::Shutdown(grace, tx)).is_ok();
+        let result = if send_ok {
+            rx.await.unwrap_or(Ok(()))
+        } else {
+            Ok(())
+        };
+        if let Some(handle) = self.join_handle.take() {
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = handle.join();
+            })
+            .await;
+        }
+        result
+    }
+}
 
 /// Shared runtime state passed to Axum route handlers and background workers.
 #[derive(Clone)]
@@ -50,11 +197,25 @@ pub struct AppState {
     pub cpu_ai: Arc<LazyCpuAiManager>,
     /// Shared semaphore-bounded Tier 1 CPU extractor coordinator.
     pub extractor: Arc<CpuExtractor>,
+    /// Hardware or mock GPU telemetry probe for the Tier 2 VRAM gate.
+    pub gpu_probe: Arc<dyn GpuProbe>,
+    /// Moving-average utilization and VRAM preemption gate.
+    pub vram_gate: Arc<Mutex<VramGate>>,
+    /// Latest published GPU telemetry snapshot returned by `GET /v1/status`.
+    pub gpu_telemetry: Arc<Mutex<GpuTelemetry>>,
+    /// Managed loopback `llama-server` subprocess pinned to a dedicated owner thread.
+    pub gpu_supervisor: Arc<AsyncMutex<Option<OwnedLlamaSupervisor>>>,
+    /// Optional offline VLM backend override used in tests (skips spawning `llama-server`).
+    pub vlm_backend_override: Option<Arc<dyn VlmBackend>>,
+    /// Signal waking the Tier 2 GPU worker immediately (`POST /v1/gpu/drain`).
+    pub gpu_drain_notify: Arc<Notify>,
+    /// Flag requesting immediate eviction of `llama-server` (`POST /v1/gpu/evict`).
+    pub gpu_evict_requested: Arc<AtomicBool>,
 }
 
 impl AppState {
     /// Constructs a new `AppState` with a fresh SSE broadcast channel, empty
-    /// vector arenas, lazy CPU AI manager, and config-sized CPU extractor.
+    /// vector arenas, lazy CPU AI manager, config-sized CPU extractor, and `NVML` probe.
     pub fn new(
         config: Arc<CasierConfig>,
         db: Arc<Mutex<Database>>,
@@ -65,6 +226,31 @@ impl AppState {
         let (_shutdown_tx, shutdown_rx) = watch::channel(false);
         let cpu_ai = Arc::new(LazyCpuAiManager::from_config(&config));
         let extractor = Arc::new(CpuExtractor::from_config(&config));
+        let gpu_probe: Arc<dyn GpuProbe> = if config.ai_gpu.enabled {
+            Arc::new(NvmlProbe::load())
+        } else {
+            Arc::new(casier_core::gpu::MockGpuProbe::unavailable())
+        };
+        let vram_gate = Arc::new(Mutex::new(VramGate::from_config(&config.ai_gpu)));
+        let initial_gpu_state = if config.ai_gpu.enabled {
+            GpuState::Unavailable
+        } else {
+            GpuState::Disabled
+        };
+        let gpu_telemetry = Arc::new(Mutex::new(GpuTelemetry {
+            state: initial_gpu_state,
+            device_name: None,
+            free_vram_mib: None,
+            total_vram_mib: None,
+            util_instant_pct: None,
+            util_avg_pct: None,
+            util_window_secs: config.ai_gpu.gpu_util_window_secs,
+            active_profile: config.ai_gpu.active_profile.clone(),
+            loaded_model: None,
+            blocked_by_process: None,
+            child_pid: None,
+            preemptions: 0,
+        }));
         Self {
             config,
             db,
@@ -78,6 +264,13 @@ impl AppState {
             text_arena: Arc::new(RwLock::new(VectorArena::new(E5_DIMS))),
             cpu_ai,
             extractor,
+            gpu_probe,
+            vram_gate,
+            gpu_telemetry,
+            gpu_supervisor: Arc::new(AsyncMutex::new(None)),
+            vlm_backend_override: None,
+            gpu_drain_notify: Arc::new(Notify::new()),
+            gpu_evict_requested: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -100,6 +293,76 @@ impl AppState {
     pub fn with_extractor(mut self, extractor: Arc<CpuExtractor>) -> Self {
         self.extractor = extractor;
         self
+    }
+
+    /// Replaces the GPU telemetry probe (used for offline `MockGpuProbe` tests).
+    #[must_use]
+    pub fn with_gpu_probe(mut self, gpu_probe: Arc<dyn GpuProbe>) -> Self {
+        self.gpu_probe = gpu_probe;
+        self
+    }
+
+    /// Replaces the VLM inference backend (used for offline `MockVlmBackend` tests).
+    #[must_use]
+    pub fn with_vlm_backend_override(mut self, backend: Arc<dyn VlmBackend>) -> Self {
+        self.vlm_backend_override = Some(backend);
+        self
+    }
+
+    /// Replaces the hysteresis VRAM gate.
+    #[must_use]
+    pub fn with_vram_gate(mut self, gate: VramGate) -> Self {
+        self.vram_gate = Arc::new(Mutex::new(gate));
+        self
+    }
+
+    /// Returns a cloned snapshot of the latest GPU telemetry.
+    pub fn snapshot_gpu_telemetry(&self) -> GpuTelemetry {
+        self.gpu_telemetry
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Mutates GPU telemetry and returns `(snapshot, state_changed)`.
+    pub fn update_gpu_telemetry<F: FnOnce(&mut GpuTelemetry)>(&self, f: F) -> (GpuTelemetry, bool) {
+        let mut guard = self
+            .gpu_telemetry
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let prev_state = guard.state;
+        let prev_blocked = guard.blocked_by_process.clone();
+        let prev_pid = guard.child_pid;
+        let prev_preemptions = guard.preemptions;
+        let prev_model = guard.loaded_model.clone();
+        f(&mut guard);
+        let changed = guard.state != prev_state
+            || guard.blocked_by_process != prev_blocked
+            || guard.child_pid != prev_pid
+            || guard.preemptions != prev_preemptions
+            || guard.loaded_model != prev_model;
+        (guard.clone(), changed)
+    }
+
+    /// Shuts down the managed `llama-server` subprocess (if any) and clears telemetry.
+    pub async fn shutdown_gpu_supervisor(&self, next_state: Option<GpuState>) {
+        let maybe_sup = self.gpu_supervisor.lock().await.take();
+        if let Some(sup) = maybe_sup {
+            let grace = Duration::from_secs(self.config.ai_gpu.shutdown_grace_secs);
+            if let Err(err) = sup.shutdown(grace).await {
+                tracing::warn!(error = %err, "error shutting down llama-server supervisor");
+            }
+        }
+        let (telemetry, changed) = self.update_gpu_telemetry(|tel| {
+            tel.child_pid = None;
+            tel.loaded_model = None;
+            if let Some(st) = next_state {
+                tel.state = st;
+            }
+        });
+        if changed {
+            self.publish_event(SseEvent::GpuStateChanged { telemetry });
+        }
     }
 
     /// Hydrates both visual and text `VectorArena`s from `item_vectors` in SQLite.

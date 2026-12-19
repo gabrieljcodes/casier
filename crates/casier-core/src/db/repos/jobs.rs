@@ -259,6 +259,45 @@ pub fn requeue_running_on_boot(conn: &Connection, now_unix: i64) -> CoreResult<u
     Ok(changed)
 }
 
+/// Re-queues a job interrupted by GPU preemption with **zero net `attempts` change**.
+///
+/// Because [`claim_next`] increments `attempts` eagerly when transitioning
+/// `queued -> running`, this decrements `attempts` by 1 (clamped at 0) when
+/// called on a `running` job, making repeated preemption cycles idempotent and
+/// preventing premature transition to [`JobStatus::Failed`].
+///
+/// # Errors
+/// Returns `CoreError::NotFound` if `job_id` does not exist, or `CoreError::Sqlite`.
+pub fn requeue_preempted(
+    conn: &Connection,
+    job_id: i64,
+    run_after: i64,
+    reason: &str,
+) -> CoreResult<Job> {
+    let now_unix = crate::db::migrations::now_unix_secs();
+    let changed = conn.execute(
+        "UPDATE jobs
+         SET status = ?2,
+             attempts = CASE WHEN status = ?3 THEN MAX(attempts - 1, 0) ELSE attempts END,
+             run_after = ?4,
+             last_error = ?5,
+             updated_at = ?6
+         WHERE id = ?1",
+        params![
+            job_id,
+            JobStatus::Queued.as_str(),
+            JobStatus::Running.as_str(),
+            run_after,
+            reason,
+            now_unix,
+        ],
+    )?;
+    if changed == 0 {
+        return Err(CoreError::NotFound(format!("job {job_id}")));
+    }
+    get(conn, job_id)?.ok_or_else(|| CoreError::NotFound(format!("job {job_id}")))
+}
+
 /// Cancels a non-completed job.
 ///
 /// # Errors

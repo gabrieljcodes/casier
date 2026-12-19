@@ -4,7 +4,7 @@ use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use casier_cli::cli::{Cli, Command, ConfigCommand, ModelsCommand, SimilarArgs};
+use casier_cli::cli::{Cli, Command, ConfigCommand, GpuCommand, ModelsCommand, SimilarArgs};
 use casier_cli::client::{CasierClient, CliError};
 use casier_cli::{config_cmd, format, resolve_ingest_path};
 use casier_core::models::{PullProgress, PullStatus, list_model_status, pull_models};
@@ -140,7 +140,29 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             emit(&resp, cli.json, format::format_undo)
         }
         Command::WatchEvents => run_watch_events(&client, cli.json).await,
+        Command::Gpu(gpu_args) => run_gpu_command(&client, &gpu_args.command, cli.json).await,
         Command::Config(_) | Command::Models(_) => unreachable!("handled above"),
+    }
+}
+
+async fn run_gpu_command(
+    client: &CasierClient,
+    command: &GpuCommand,
+    json_output: bool,
+) -> Result<(), CliError> {
+    match *command {
+        GpuCommand::Status => {
+            let status = client.status().await?;
+            emit(&status.gpu, json_output, format::format_gpu_status)
+        }
+        GpuCommand::Drain => {
+            let resp = client.gpu_drain().await?;
+            emit(&resp, json_output, format::format_gpu_action)
+        }
+        GpuCommand::Evict => {
+            let resp = client.gpu_evict().await?;
+            emit(&resp, json_output, format::format_gpu_action)
+        }
     }
 }
 

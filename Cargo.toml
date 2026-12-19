@@ -62,6 +62,10 @@ flate2 = "1"
 sha2 = "0.10"
 ureq = { version = ">=3.5, <3.6", default-features = false, features = ["rustls"] }
 
+# Marco 3: NVML dynamic loading and VLM image data-URL encoding
+libloading = "0.8"
+base64 = "0.22"
+
 [workspace.lints.clippy]
 pedantic = { level = "warn", priority = -1 }
 missing_errors_doc = "allow"

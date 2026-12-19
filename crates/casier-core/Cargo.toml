@@ -8,6 +8,7 @@ authors.workspace = true
 description = "SQLite WAL storage, FTS5 search, migrations, and transactional repositories for casier."
 
 [dependencies]
+base64.workspace = true
 blake3.workspace = true
 casier-protocol.workspace = true
 flate2.workspace = true
@@ -16,6 +17,7 @@ half.workspace = true
 image.workspace = true
 infer.workspace = true
 libc.workspace = true
+libloading.workspace = true
 ndarray.workspace = true
 notify.workspace = true
 ort.workspace = true

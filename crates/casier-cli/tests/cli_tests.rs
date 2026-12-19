@@ -2,13 +2,15 @@
 
 use std::path::PathBuf;
 
-use casier_cli::cli::{Cli, Command, ConfigCommand, ModelsCommand, SearchModeArg, SimilarModeArg};
+use casier_cli::cli::{
+    Cli, Command, ConfigCommand, GpuCommand, ModelsCommand, SearchModeArg, SimilarModeArg,
+};
 use casier_cli::client::{CliError, SseFrame, SseParser, decode_sse_event, encode_query_component};
 use casier_cli::{config_cmd, format, resolve_ingest_path};
 use casier_protocol::{
-    CasierConfig, CpuRuntimeStatus, DryRunAction, DryRunResponse, FileEntry, GpuState,
-    GpuTelemetry, IngestResponse, Item, ItemDetail, ItemKind, ItemStatus, ItemSummary, LedgerOp,
-    LedgerOpKind, ListItemsResponse, ModelKind, ModelStatusEntry, ModelStatusResponse,
+    CasierConfig, CpuRuntimeStatus, DryRunAction, DryRunResponse, FileEntry, GpuActionResponse,
+    GpuState, GpuTelemetry, IngestResponse, Item, ItemDetail, ItemKind, ItemStatus, ItemSummary,
+    LedgerOp, LedgerOpKind, ListItemsResponse, ModelKind, ModelStatusEntry, ModelStatusResponse,
     MoveResponse, PinResponse, SearchHit, SearchMatchSource, SearchMode, SearchResponse, SseEvent,
     StatusResponse, TagAssignment, TagSource, UndoResponse,
 };
@@ -262,6 +264,61 @@ fn cli_parses_similar_and_models_subcommands() {
 }
 
 #[test]
+fn cli_parses_gpu_subcommands() {
+    for (arg, expected) in [
+        ("status", GpuCommand::Status),
+        ("drain", GpuCommand::Drain),
+        ("evict", GpuCommand::Evict),
+    ] {
+        let parsed = Cli::try_parse_from(["casier", "gpu", arg]).expect("gpu subcommand");
+        match parsed.command {
+            Command::Gpu(args) => {
+                assert_eq!(
+                    std::mem::discriminant(&args.command),
+                    std::mem::discriminant(&expected)
+                );
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn format_gpu_status_and_action_render_cleanly() {
+    let gpu = GpuTelemetry {
+        state: GpuState::ModelLoaded,
+        device_name: Some("RTX 4060".to_owned()),
+        free_vram_mib: Some(2800),
+        total_vram_mib: Some(8188),
+        util_instant_pct: Some(62),
+        util_avg_pct: Some(41.5),
+        util_window_secs: 8,
+        active_profile: "quality".to_owned(),
+        loaded_model: Some("Qwen3-VL-8B".to_owned()),
+        blocked_by_process: Some("blender".to_owned()),
+        child_pid: Some(4242),
+        preemptions: 3,
+    };
+    let text = format::format_gpu_status(&gpu);
+    assert!(text.contains("model_loaded"));
+    assert!(text.contains("profile=quality"));
+    assert!(text.contains("2800/8188 MiB free"));
+    assert!(text.contains("41.5% avg (8s)"));
+    assert!(text.contains("preemptions=3"));
+    assert!(text.contains("pid      4242"));
+    assert!(text.contains("blocked  blender"));
+
+    let action = GpuActionResponse {
+        state: GpuState::CoolingDown,
+        message: "evicted llama-server".to_owned(),
+    };
+    assert_eq!(
+        format::format_gpu_action(&action),
+        "gpu      cooling_down  evicted llama-server"
+    );
+}
+
+#[test]
 fn formatters_core_views_produce_clean_output_and_valid_json() {
     let id = Uuid::from_u128(0x0190_0000_0000_7000_8000_0000_0000_0010);
 
@@ -280,6 +337,8 @@ fn formatters_core_views_produce_clean_output_and_valid_json() {
             active_profile: "fast".to_owned(),
             loaded_model: None,
             blocked_by_process: None,
+            child_pid: None,
+            preemptions: 2,
         },
         queued_jobs: 2,
         running_jobs: 1,
@@ -300,6 +359,7 @@ fn formatters_core_views_produce_clean_output_and_valid_json() {
     assert!(status_text.contains("watcher  active"));
     assert!(status_text.contains("cpu_ai   visual=loaded (18 vec)  text=unloaded (42 vec)"));
     assert!(status_text.contains("7100/8188 MiB free"));
+    assert!(status_text.contains("preemptions=2"));
     assert!(serde_json::to_string(&status).is_ok());
 
     let detail = sample_detail(id);

@@ -6,15 +6,15 @@ use std::str::FromStr;
 
 use casier_protocol::{
     ApiError, CasierConfig, CpuRuntimeStatus, DryRunAction, DryRunResponse, ErrorCode, EventEntry,
-    EventInput, FileEntry, GpuState, GpuTelemetry, InboxRequest, IngestRequest, IngestResponse,
-    Item, ItemDetail, ItemKind, ItemRelation, ItemStatus, ItemSummary, ItemTag, ItemVectorMeta,
-    Job, JobKind, JobStatus, LedgerOp, LedgerOpKind, ListItemsQuery, ListItemsResponse, ModelKind,
-    ModelStatusEntry, ModelStatusResponse, MoveRequest, MoveResponse, NotesMirrorMode, PinRequest,
-    PinResponse, ProtocolError, RelationKind, RoutingFeedback, SearchHit, SearchMatchSource,
-    SearchMode, SearchQuery, SearchResponse, SimilarFileRequest, SimilarQuery, SseEvent,
-    StatusResponse, Tag, TagAssignment, TagSource, UndoRequest, UndoResponse, VectorRecord,
-    VectorSpace, default_config_path_with_lookup, default_uds_path_with_lookup,
-    expand_path_with_lookup,
+    EventInput, FileEntry, GpuActionResponse, GpuState, GpuTelemetry, InboxRequest, IngestRequest,
+    IngestResponse, Item, ItemDetail, ItemKind, ItemRelation, ItemStatus, ItemSummary, ItemTag,
+    ItemVectorMeta, Job, JobKind, JobStatus, LedgerOp, LedgerOpKind, ListItemsQuery,
+    ListItemsResponse, ModelKind, ModelStatusEntry, ModelStatusResponse, MoveRequest, MoveResponse,
+    NotesMirrorMode, PinRequest, PinResponse, ProtocolError, RelationKind, RoutingFeedback,
+    SearchHit, SearchMatchSource, SearchMode, SearchQuery, SearchResponse, SimilarFileRequest,
+    SimilarQuery, SseEvent, StatusResponse, Tag, TagAssignment, TagSource, UndoRequest,
+    UndoResponse, VectorRecord, VectorSpace, default_config_path_with_lookup,
+    default_uds_path_with_lookup, expand_path_with_lookup,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -388,6 +388,8 @@ fn sample_telemetry() -> GpuTelemetry {
         active_profile: "fast".to_owned(),
         loaded_model: None,
         blocked_by_process: None,
+        child_pid: Some(4242),
+        preemptions: 1,
     }
 }
 
@@ -774,5 +776,107 @@ intra_op_threads = 2
             size_bytes: None,
             size_hint_mib: Some(350),
         }],
+    });
+}
+
+#[test]
+fn marco3_config_validation_and_dtos_roundtrip() {
+    let legacy_m2_toml = r#"
+[ai_gpu]
+active_profile = "fast"
+
+[ai_gpu.profiles.fast]
+model_id = "Qwen3-VL-4B"
+quantization = "Q4_K_M"
+mmproj_quantization = "Q8_0"
+required_free_vram_mib = 4200
+ctx_size = 4096
+flash_attn = true
+cache_type_k = "q8_0"
+cache_type_v = "q8_0"
+parallel = 1
+"#;
+    let cfg = CasierConfig::from_toml_str(legacy_m2_toml).expect("M2 TOML must load");
+    assert_eq!(cfg.ai_gpu.external_vram_spike_mib, 1024);
+    assert_eq!(cfg.ai_gpu.max_untrusted_text_chars, 2400);
+    assert_eq!(cfg.ai_gpu.max_canonical_tags, 64);
+    assert_eq!(cfg.ai_gpu.few_shot_examples, 4);
+    assert_eq!(cfg.ai_gpu.poll_interval_ms, 2000);
+    assert_eq!(cfg.ai_gpu.preemption_backoff_secs, 15);
+    assert_eq!(cfg.ai_gpu.shutdown_grace_secs, 5);
+    let fast = &cfg.ai_gpu.profiles["fast"];
+    assert_eq!(fast.reasoning_mode.as_deref(), Some("off"));
+    assert_eq!(fast.image_max_tokens, Some(1024));
+    assert_eq!(fast.startup_timeout_secs, 90);
+    assert_eq!(fast.request_timeout_secs, 60);
+
+    let mut bad = CasierConfig::default();
+    bad.ai_gpu.profiles.get_mut("fast").unwrap().reasoning_mode = Some("invalid".to_owned());
+    assert!(bad.validate().is_err());
+
+    let mut bad = CasierConfig::default();
+    bad.ai_gpu
+        .profiles
+        .get_mut("fast")
+        .unwrap()
+        .image_max_tokens = Some(32);
+    assert!(bad.validate().is_err());
+
+    let mut bad = CasierConfig::default();
+    bad.ai_gpu
+        .profiles
+        .get_mut("fast")
+        .unwrap()
+        .startup_timeout_secs = 4;
+    assert!(bad.validate().is_err());
+
+    let mut bad = CasierConfig::default();
+    bad.ai_gpu
+        .profiles
+        .get_mut("fast")
+        .unwrap()
+        .request_timeout_secs = 4;
+    assert!(bad.validate().is_err());
+
+    let mut bad = CasierConfig::default();
+    bad.ai_gpu.external_vram_spike_mib = 32;
+    assert!(bad.validate().is_err());
+
+    let mut bad = CasierConfig::default();
+    bad.ai_gpu.max_untrusted_text_chars = 128;
+    assert!(bad.validate().is_err());
+
+    let mut bad = CasierConfig::default();
+    bad.ai_gpu.max_canonical_tags = 0;
+    assert!(bad.validate().is_err());
+
+    let mut bad = CasierConfig::default();
+    bad.ai_gpu.few_shot_examples = 17;
+    assert!(bad.validate().is_err());
+
+    let mut bad = CasierConfig::default();
+    bad.ai_gpu.poll_interval_ms = 100;
+    assert!(bad.validate().is_err());
+
+    let mut bad = CasierConfig::default();
+    bad.ai_gpu.preemption_backoff_secs = 0;
+    assert!(bad.validate().is_err());
+
+    let mut bad = CasierConfig::default();
+    bad.ai_gpu.shutdown_grace_secs = 0;
+    assert!(bad.validate().is_err());
+
+    // Ensure legacy M1/M2 GpuTelemetry JSON without child_pid/preemptions still deserializes.
+    let legacy_telemetry: GpuTelemetry = serde_json::from_str(
+        r#"{"state":"idle","device_name":null,"free_vram_mib":7000,"total_vram_mib":8188,"util_instant_pct":5,"util_avg_pct":6.5,"util_window_secs":8,"active_profile":"fast","loaded_model":null,"blocked_by_process":null}"#,
+    )
+    .unwrap();
+    assert!(legacy_telemetry.child_pid.is_none());
+    assert_eq!(legacy_telemetry.preemptions, 0);
+
+    assert_json_roundtrip(&sample_telemetry());
+    assert_json_roundtrip(&GpuActionResponse {
+        state: GpuState::Idle,
+        message: "evicted llama-server".to_owned(),
     });
 }

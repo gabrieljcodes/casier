@@ -578,6 +578,36 @@ pub struct VlmProfile {
     /// Optional local `mmproj` GGUF path overriding `casier models pull`.
     #[serde(default)]
     pub mmproj_path_override: Option<PathBuf>,
+    /// Reasoning mode passed to `--reasoning` (`"off"`, `"on"`, or `"auto"`).
+    #[serde(default = "default_reasoning_mode")]
+    pub reasoning_mode: Option<String>,
+    /// Optional multimodal token budget passed to `--image-max-tokens`.
+    #[serde(default = "default_image_max_tokens")]
+    pub image_max_tokens: Option<u32>,
+    /// Seconds to wait for `llama-server` `/health` to report ready.
+    #[serde(default = "default_startup_timeout_secs")]
+    pub startup_timeout_secs: u64,
+    /// Seconds to wait for a single VLM chat completion request.
+    #[serde(default = "default_request_timeout_secs")]
+    pub request_timeout_secs: u64,
+}
+
+#[allow(clippy::unnecessary_wraps)]
+fn default_reasoning_mode() -> Option<String> {
+    Some("off".to_owned())
+}
+
+#[allow(clippy::unnecessary_wraps)]
+const fn default_image_max_tokens() -> Option<u32> {
+    Some(1024)
+}
+
+const fn default_startup_timeout_secs() -> u64 {
+    90
+}
+
+const fn default_request_timeout_secs() -> u64 {
+    60
 }
 
 /// Returns the default VLM profiles tuned for an 8 GiB RTX 4060.
@@ -599,6 +629,10 @@ pub fn default_vlm_profiles() -> BTreeMap<String, VlmProfile> {
             parallel: 1,
             model_path_override: None,
             mmproj_path_override: None,
+            reasoning_mode: default_reasoning_mode(),
+            image_max_tokens: default_image_max_tokens(),
+            startup_timeout_secs: default_startup_timeout_secs(),
+            request_timeout_secs: default_request_timeout_secs(),
         },
     );
     // Quality profile: Qwen3-VL-8B (or Qwen3.5-9B override) + Q8_0 mmproj.
@@ -616,6 +650,10 @@ pub fn default_vlm_profiles() -> BTreeMap<String, VlmProfile> {
             parallel: 1,
             model_path_override: None,
             mmproj_path_override: None,
+            reasoning_mode: default_reasoning_mode(),
+            image_max_tokens: default_image_max_tokens(),
+            startup_timeout_secs: default_startup_timeout_secs(),
+            request_timeout_secs: default_request_timeout_secs(),
         },
     );
     profiles
@@ -647,6 +685,20 @@ pub struct AiGpuConfig {
     pub max_image_edge_px: u32,
     /// Process substrings whose presence immediately yields the GPU.
     pub blocked_gpu_processes: Vec<String>,
+    /// External VRAM growth spike (MiB) above baseline triggering mid-batch preemption.
+    pub external_vram_spike_mib: u64,
+    /// Hard UTF-8 character budget for untrusted extracted/OCR text in VLM prompts.
+    pub max_untrusted_text_chars: usize,
+    /// Maximum canonical English tags injected into VLM prompts.
+    pub max_canonical_tags: usize,
+    /// Maximum few-shot routing corrections injected into VLM prompts.
+    pub few_shot_examples: usize,
+    /// NVML sampling and scheduler poll interval in milliseconds.
+    pub poll_interval_ms: u64,
+    /// Backoff seconds before retrying a preempted GPU job.
+    pub preemption_backoff_secs: u64,
+    /// Grace period in seconds between `SIGTERM` and `SIGKILL` when stopping `llama-server`.
+    pub shutdown_grace_secs: u64,
     /// Named VLM profiles ready for selection.
     pub profiles: BTreeMap<String, VlmProfile>,
 }
@@ -672,6 +724,13 @@ impl Default for AiGpuConfig {
                 "gamescope",
                 "wine64-preloader",
             ]),
+            external_vram_spike_mib: 1024,
+            max_untrusted_text_chars: 2400,
+            max_canonical_tags: 64,
+            few_shot_examples: 4,
+            poll_interval_ms: 2000,
+            preemption_backoff_secs: 15,
+            shutdown_grace_secs: 5,
             profiles: default_vlm_profiles(),
         }
     }
@@ -737,6 +796,7 @@ impl AiGpuConfig {
                 "must exceed emergency_floor_vram_mib",
             ));
         }
+        self.validate_scheduler_limits()?;
         if self.profiles.is_empty() {
             return Err(ProtocolError::validation(
                 "ai_gpu.profiles",
@@ -744,42 +804,121 @@ impl AiGpuConfig {
             ));
         }
         for (name, profile) in &self.profiles {
-            let prefix = format!("ai_gpu.profiles.{name}");
-            validate_slug(&prefix, name)?;
-            require_non_empty(&format!("{prefix}.model_id"), &profile.model_id)?;
-            require_non_empty(&format!("{prefix}.quantization"), &profile.quantization)?;
-            require_non_empty(
-                &format!("{prefix}.mmproj_quantization"),
-                &profile.mmproj_quantization,
-            )?;
-            require_non_empty(&format!("{prefix}.cache_type_k"), &profile.cache_type_k)?;
-            require_non_empty(&format!("{prefix}.cache_type_v"), &profile.cache_type_v)?;
-            if profile.ctx_size < 256 {
-                return Err(ProtocolError::validation(
-                    format!("{prefix}.ctx_size"),
-                    "must be at least 256",
-                ));
-            }
-            if profile.parallel == 0 {
-                return Err(ProtocolError::validation(
-                    format!("{prefix}.parallel"),
-                    "must be at least 1",
-                ));
-            }
-            if profile.required_free_vram_mib <= self.emergency_floor_vram_mib {
-                return Err(ProtocolError::validation(
-                    format!("{prefix}.required_free_vram_mib"),
-                    "must exceed ai_gpu.emergency_floor_vram_mib",
-                ));
-            }
-            if let Some(path) = &profile.model_path_override {
-                require_non_empty_path(&format!("{prefix}.model_path_override"), path)?;
-            }
-            if let Some(path) = &profile.mmproj_path_override {
-                require_non_empty_path(&format!("{prefix}.mmproj_path_override"), path)?;
-            }
+            self.validate_profile(name, profile)?;
         }
         let _active = self.active_vlm_profile()?;
+        Ok(())
+    }
+
+    fn validate_scheduler_limits(&self) -> Result<(), ProtocolError> {
+        if self.external_vram_spike_mib < 64 {
+            return Err(ProtocolError::validation(
+                "ai_gpu.external_vram_spike_mib",
+                "must be at least 64",
+            ));
+        }
+        if self.max_untrusted_text_chars < 256 {
+            return Err(ProtocolError::validation(
+                "ai_gpu.max_untrusted_text_chars",
+                "must be at least 256",
+            ));
+        }
+        if self.max_canonical_tags == 0 {
+            return Err(ProtocolError::validation(
+                "ai_gpu.max_canonical_tags",
+                "must be at least 1",
+            ));
+        }
+        if self.few_shot_examples > 16 {
+            return Err(ProtocolError::validation(
+                "ai_gpu.few_shot_examples",
+                "must be at most 16",
+            ));
+        }
+        if self.poll_interval_ms < 200 {
+            return Err(ProtocolError::validation(
+                "ai_gpu.poll_interval_ms",
+                "must be at least 200",
+            ));
+        }
+        if self.preemption_backoff_secs == 0 {
+            return Err(ProtocolError::validation(
+                "ai_gpu.preemption_backoff_secs",
+                "must be at least 1",
+            ));
+        }
+        if self.shutdown_grace_secs == 0 {
+            return Err(ProtocolError::validation(
+                "ai_gpu.shutdown_grace_secs",
+                "must be at least 1",
+            ));
+        }
+        Ok(())
+    }
+
+    fn validate_profile(&self, name: &str, profile: &VlmProfile) -> Result<(), ProtocolError> {
+        let prefix = format!("ai_gpu.profiles.{name}");
+        validate_slug(&prefix, name)?;
+        require_non_empty(&format!("{prefix}.model_id"), &profile.model_id)?;
+        require_non_empty(&format!("{prefix}.quantization"), &profile.quantization)?;
+        require_non_empty(
+            &format!("{prefix}.mmproj_quantization"),
+            &profile.mmproj_quantization,
+        )?;
+        require_non_empty(&format!("{prefix}.cache_type_k"), &profile.cache_type_k)?;
+        require_non_empty(&format!("{prefix}.cache_type_v"), &profile.cache_type_v)?;
+        if profile.ctx_size < 256 {
+            return Err(ProtocolError::validation(
+                format!("{prefix}.ctx_size"),
+                "must be at least 256",
+            ));
+        }
+        if profile.parallel == 0 {
+            return Err(ProtocolError::validation(
+                format!("{prefix}.parallel"),
+                "must be at least 1",
+            ));
+        }
+        if profile.required_free_vram_mib <= self.emergency_floor_vram_mib {
+            return Err(ProtocolError::validation(
+                format!("{prefix}.required_free_vram_mib"),
+                "must exceed ai_gpu.emergency_floor_vram_mib",
+            ));
+        }
+        if let Some(mode) = &profile.reasoning_mode
+            && !matches!(mode.as_str(), "off" | "on" | "auto")
+        {
+            return Err(ProtocolError::validation(
+                format!("{prefix}.reasoning_mode"),
+                "must be one of `off`, `on`, or `auto`",
+            ));
+        }
+        if let Some(max_tokens) = profile.image_max_tokens
+            && max_tokens < 64
+        {
+            return Err(ProtocolError::validation(
+                format!("{prefix}.image_max_tokens"),
+                "must be at least 64",
+            ));
+        }
+        if profile.startup_timeout_secs < 5 {
+            return Err(ProtocolError::validation(
+                format!("{prefix}.startup_timeout_secs"),
+                "must be at least 5",
+            ));
+        }
+        if profile.request_timeout_secs < 5 {
+            return Err(ProtocolError::validation(
+                format!("{prefix}.request_timeout_secs"),
+                "must be at least 5",
+            ));
+        }
+        if let Some(path) = &profile.model_path_override {
+            require_non_empty_path(&format!("{prefix}.model_path_override"), path)?;
+        }
+        if let Some(path) = &profile.mmproj_path_override {
+            require_non_empty_path(&format!("{prefix}.mmproj_path_override"), path)?;
+        }
         Ok(())
     }
 }

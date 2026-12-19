@@ -3,9 +3,9 @@
 use std::fmt::Write as _;
 
 use casier_protocol::{
-    DryRunResponse, IngestResponse, ItemDetail, ItemSummary, ListItemsResponse,
-    ModelStatusResponse, MoveResponse, PinResponse, SearchResponse, SseEvent, StatusResponse,
-    UndoResponse,
+    DryRunResponse, GpuActionResponse, GpuTelemetry, IngestResponse, ItemDetail, ItemSummary,
+    ListItemsResponse, ModelStatusResponse, MoveResponse, PinResponse, SearchResponse, SseEvent,
+    StatusResponse, UndoResponse,
 };
 use uuid::Uuid;
 
@@ -51,7 +51,13 @@ pub fn format_status(status: &StatusResponse) -> String {
         );
     }
 
-    let gpu = &status.gpu;
+    out.push_str(&format_gpu_status(&status.gpu));
+    out
+}
+
+/// Formats detailed GPU and NVML telemetry for `casier gpu status` and `casier status`.
+pub fn format_gpu_status(gpu: &GpuTelemetry) -> String {
+    let mut out = String::new();
     let vram = match (gpu.free_vram_mib, gpu.total_vram_mib) {
         (Some(free), Some(total)) => format!("{free}/{total} MiB free"),
         (Some(free), None) => format!("{free} MiB free"),
@@ -67,8 +73,8 @@ pub fn format_status(status: &StatusResponse) -> String {
     };
     let _ = writeln!(
         out,
-        "gpu      {}  profile={}  vram={}  util={}",
-        gpu.state, gpu.active_profile, vram, util
+        "gpu      {}  profile={}  vram={}  util={}  preemptions={}",
+        gpu.state, gpu.active_profile, vram, util, gpu.preemptions
     );
     if let Some(ref device) = gpu.device_name {
         let _ = writeln!(out, "device   {device}");
@@ -76,10 +82,18 @@ pub fn format_status(status: &StatusResponse) -> String {
     if let Some(ref model) = gpu.loaded_model {
         let _ = writeln!(out, "model    {model}");
     }
+    if let Some(pid) = gpu.child_pid {
+        let _ = writeln!(out, "pid      {pid}");
+    }
     if let Some(ref blocker) = gpu.blocked_by_process {
         let _ = writeln!(out, "blocked  {blocker}");
     }
     out.trim_end().to_owned()
+}
+
+/// Formats `POST /v1/gpu/drain` and `POST /v1/gpu/evict` responses.
+pub fn format_gpu_action(action: &GpuActionResponse) -> String {
+    format!("gpu      {}  {}", action.state, action.message)
 }
 
 /// Formats `GET /v1/search` hits as an aligned monospace table.

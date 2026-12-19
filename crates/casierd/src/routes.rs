@@ -2,6 +2,7 @@ use std::convert::Infallible;
 use std::io::ErrorKind;
 use std::path::Path;
 use std::sync::PoisonError;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use axum::extract::rejection::{JsonRejection, QueryRejection};
@@ -12,6 +13,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use casier_core::CoreError;
+use casier_core::ai::f32_to_f16_le_bytes;
 use casier_core::db::repos::items::{ItemCursor, ItemListFilter};
 use casier_core::db::repos::{files, items, tags};
 use casier_core::extract::thumb::load_bounded_image;
@@ -21,10 +23,10 @@ use casier_core::search::rrf::{
     SimilarFilter, find_similar_to_image, find_similar_with_filters, hybrid_search,
 };
 use casier_protocol::api::{
-    ApiError, DryRunResponse, ErrorCode, GpuTelemetry, IngestRequest, IngestResponse, ItemDetail,
-    ItemSummary, ListItemsQuery, ListItemsResponse, ModelStatusResponse, MoveRequest, MoveResponse,
-    PinRequest, PinResponse, SearchQuery, SearchResponse, SimilarFileRequest, SimilarQuery,
-    SseEvent, StatusResponse, UndoRequest, UndoResponse,
+    ApiError, DryRunResponse, ErrorCode, GpuActionResponse, IngestRequest, IngestResponse,
+    ItemDetail, ItemSummary, ListItemsQuery, ListItemsResponse, ModelStatusResponse, MoveRequest,
+    MoveResponse, PinRequest, PinResponse, SearchQuery, SearchResponse, SimilarFileRequest,
+    SimilarQuery, SseEvent, StatusResponse, UndoRequest, UndoResponse,
 };
 use casier_protocol::domain::{GpuState, ItemKind, ItemStatus, JobStatus, SearchMode};
 use futures_util::stream::{self, Stream, StreamExt};
@@ -47,6 +49,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/search", get(search_items))
         .route("/v1/search/similar/{id}", post(search_similar_item))
         .route("/v1/search/similar-file", post(search_similar_file))
+        .route("/v1/gpu/drain", post(gpu_drain))
+        .route("/v1/gpu/evict", post(gpu_evict))
         .route("/v1/models", get(get_models))
         .route("/v1/items", get(list_items))
         .route("/v1/items/{id}", get(get_item))
@@ -291,22 +295,7 @@ async fn get_status(State(state): State<AppState>) -> Result<Json<StatusResponse
         })
         .await?;
 
-    let gpu = GpuTelemetry {
-        state: if state.config.ai_gpu.enabled {
-            GpuState::Unavailable
-        } else {
-            GpuState::Disabled
-        },
-        device_name: None,
-        free_vram_mib: None,
-        total_vram_mib: None,
-        util_instant_pct: None,
-        util_avg_pct: None,
-        util_window_secs: state.config.ai_gpu.gpu_util_window_secs,
-        active_profile: state.config.ai_gpu.active_profile.clone(),
-        loaded_model: None,
-        blocked_by_process: None,
-    };
+    let gpu = state.snapshot_gpu_telemetry();
 
     Ok(Json(StatusResponse {
         version: env!("CARGO_PKG_VERSION").to_owned(),
@@ -480,6 +469,32 @@ async fn get_models(
     Ok(Json(ModelStatusResponse { models }))
 }
 
+async fn gpu_drain(State(state): State<AppState>) -> Json<GpuActionResponse> {
+    state.gpu_evict_requested.store(false, Ordering::Release);
+    state.gpu_drain_notify.notify_one();
+    let current = state.snapshot_gpu_telemetry().state;
+    Json(GpuActionResponse {
+        state: current,
+        message: "signaled GPU VLM worker to drain queued jobs".to_owned(),
+    })
+}
+
+async fn gpu_evict(State(state): State<AppState>) -> Json<GpuActionResponse> {
+    state.gpu_evict_requested.store(true, Ordering::Release);
+    state.gpu_drain_notify.notify_one();
+    let next_state = if state.config.ai_gpu.enabled {
+        Some(GpuState::Idle)
+    } else {
+        Some(GpuState::Disabled)
+    };
+    state.shutdown_gpu_supervisor(next_state).await;
+    let current = state.snapshot_gpu_telemetry().state;
+    Json(GpuActionResponse {
+        state: current,
+        message: "evicted GPU VLM subprocess to free VRAM".to_owned(),
+    })
+}
+
 async fn list_items(
     State(state): State<AppState>,
     query_res: Result<Query<ListItemsQuery>, QueryRejection>,
@@ -634,10 +649,11 @@ async fn move_item(
         return Err(HttpApiError::bad_request("category_slug cannot be empty"));
     }
 
+    let feedback_embed_f16 = compute_move_feedback_embedding(&state, id).await;
     let config = state.config.clone();
     let guard = state.guard.clone();
     let resp = run_db(&state, move |db| {
-        OrganizerService::move_item(
+        OrganizerService::move_item_with_feedback_embed(
             db,
             &config,
             &guard,
@@ -645,6 +661,7 @@ async fn move_item(
             &req.category_slug,
             req.new_filename.as_deref(),
             true,
+            feedback_embed_f16,
         )
     })
     .await?;
@@ -779,5 +796,68 @@ const fn sse_event_name(ev: &SseEvent) -> &'static str {
         SseEvent::LedgerExecuted { .. } => "ledger_executed",
         SseEvent::LedgerUndone { .. } => "ledger_undone",
         SseEvent::Heartbeat { .. } => "heartbeat",
+    }
+}
+
+async fn compute_move_feedback_embedding(state: &AppState, item_id: Uuid) -> Option<Vec<u8>> {
+    if !state.cpu_ai.text_available() {
+        return None;
+    }
+
+    let text = run_db(state, move |db| {
+        let Some(item) = items::get(db.conn(), item_id)? else {
+            return Ok(None);
+        };
+        let file = files::get(db.conn(), item_id)?;
+        let mut parts = Vec::new();
+        if let Some(ref f) = file
+            && !f.original_filename.trim().is_empty()
+        {
+            parts.push(f.original_filename.trim().to_owned());
+        } else if !item.title.trim().is_empty() {
+            parts.push(item.title.trim().to_owned());
+        }
+        if !item.summary.trim().is_empty() {
+            parts.push(item.summary.trim().to_owned());
+        }
+        if let Some(ref domain) = item.origin_domain
+            && !domain.trim().is_empty()
+        {
+            parts.push(domain.trim().to_owned());
+        }
+        if parts.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(parts.join("\n")))
+        }
+    })
+    .await
+    .ok()
+    .flatten()?;
+
+    let permit = state
+        .cpu_ai
+        .inference_semaphore()
+        .acquire_owned()
+        .await
+        .ok()?;
+    let cpu_ai = state.cpu_ai.clone();
+    match tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let embedder = cpu_ai.text_embedder()?;
+        let vec = embedder.embed_passage(&text)?;
+        Ok::<_, CoreError>(f32_to_f16_le_bytes(&vec))
+    })
+    .await
+    {
+        Ok(Ok(bytes)) => Some(bytes),
+        Ok(Err(err)) => {
+            tracing::warn!(item_id = %item_id, error = %err, "failed to embed move feedback");
+            None
+        }
+        Err(join_err) => {
+            tracing::warn!(item_id = %item_id, error = %join_err, "move feedback embed task panicked");
+            None
+        }
     }
 }

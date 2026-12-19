@@ -3,6 +3,7 @@
 //! filesystem/maintenance background workers.
 
 pub mod error;
+pub mod gpu_worker;
 pub mod routes;
 pub mod state;
 pub mod uds;
@@ -186,6 +187,7 @@ pub async fn run_daemon_with_shutdown(
     for handle in worker_handles {
         let _ = handle.await;
     }
+    state.shutdown_gpu_supervisor(None).await;
     if let Some(http_handle) = http_server {
         let _ = http_handle.await;
     }
