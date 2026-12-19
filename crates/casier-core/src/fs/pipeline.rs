@@ -1,0 +1,1302 @@
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+
+use casier_protocol::api::{
+    DryRunAction, DryRunResponse, IngestResponse, ItemDetail, MoveResponse, UndoRequest,
+    UndoResponse,
+};
+use casier_protocol::config::{CasierConfig, CategoryConfig};
+use casier_protocol::domain::{
+    FileEntry, Item, ItemKind, ItemStatus, JobKind, LedgerOp, LedgerOpKind, TagSource, VectorSpace,
+};
+use globset::{Glob, GlobSet, GlobSetBuilder};
+use rusqlite::Connection;
+use serde_json::json;
+use uuid::Uuid;
+
+use crate::db::Database;
+use crate::db::migrations::now_unix_secs;
+use crate::db::repos::feedback::NewRoutingFeedback;
+use crate::db::repos::items::ItemListFilter;
+use crate::db::repos::jobs::EnqueueJob;
+use crate::db::repos::ledger::NewLedgerOp;
+use crate::db::repos::{events, feedback, files, items, jobs, ledger, relations, tags, vectors};
+use crate::error::{CoreError, CoreResult};
+use crate::fs::guard::SelfWriteGuard;
+use crate::fs::inspect::{
+    FileInspection, extract_origin_domain, hash_file_blake3, inspect_file, redact_url,
+};
+use crate::fs::mover::{atomic_move_no_replace, resolve_non_colliding_path};
+use crate::fs::naming::is_generic_filename;
+use crate::fs::sidecar::{find_primary_for_sidecar, group_sidecars_in_dir, is_sidecar_path};
+use crate::fs::symlinks::{create_or_retarget_recent_symlink, remove_recent_symlink_if_matches};
+
+/// Optional metadata overrides supplied when manually ingesting a file.
+#[derive(Debug, Clone, Default)]
+pub struct IngestOptions {
+    /// Override origin URL (redacted before storage).
+    pub origin_url: Option<String>,
+    /// Override referrer URL (redacted before storage).
+    pub referrer_url: Option<String>,
+    /// Optional suggested canonical filename stem or full name.
+    pub suggested_filename: Option<String>,
+    /// Optional initial tags to attach.
+    pub tags: Vec<String>,
+    /// Optional explicit category slug override.
+    pub category_slug: Option<String>,
+}
+
+/// Stateless organizer pipeline orchestrating inspection, deduplication,
+/// cooling transitions, atomic moves, quarantine, sidecars, and undo.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct OrganizerService;
+
+impl OrganizerService {
+    /// Returns `true` if `path` should be ignored according to `config`.
+    #[must_use]
+    pub fn is_ignored_path(path: &Path, config: &CasierConfig) -> bool {
+        is_ignored_path(path, config)
+    }
+
+    /// Inspects and ingests `path` into SQLite, handling sidecars and exact `BLAKE3` deduplication.
+    ///
+    /// When `now` is `true` and the item is eligible (`Cooling` — deterministic category or
+    /// duplicate), it is immediately moved/quarantined unless `dry_run` or `config.general.dry_run`
+    /// is enabled.
+    pub fn ingest_path(
+        db: &mut Database,
+        config: &CasierConfig,
+        guard: &SelfWriteGuard,
+        path: &Path,
+        now: bool,
+        dry_run: bool,
+    ) -> CoreResult<IngestResponse> {
+        Self::ingest_path_with_opts(
+            db,
+            config,
+            guard,
+            path,
+            now,
+            dry_run,
+            &IngestOptions::default(),
+        )
+    }
+
+    /// Variant of [`Self::ingest_path`] accepting explicit metadata overrides from `/v1/ingest`.
+    pub fn ingest_path_with_opts(
+        db: &mut Database,
+        config: &CasierConfig,
+        guard: &SelfWriteGuard,
+        path: &Path,
+        now: bool,
+        dry_run: bool,
+        opts: &IngestOptions,
+    ) -> CoreResult<IngestResponse> {
+        let effective_dry_run = dry_run || config.general.dry_run;
+        let now_secs = now_unix_secs();
+        let path_str = path.to_string_lossy().into_owned();
+
+        if let Some(existing) = files::find_by_current_path(db.conn(), &path_str)? {
+            let duplicate_of = items::get(db.conn(), existing.item_id)?
+                .and_then(|item| duplicate_of_from_metadata(&item));
+            if now && !effective_dry_run {
+                let _ = Self::process_single_cooling_item(
+                    db,
+                    config,
+                    guard,
+                    existing.item_id,
+                    now_secs,
+                )?;
+            }
+            let detail = build_item_detail(db.conn(), existing.item_id)?
+                .ok_or_else(|| CoreError::NotFound(format!("item {}", existing.item_id)))?;
+            return Ok(IngestResponse {
+                item: detail,
+                duplicate_of,
+                dry_run: effective_dry_run,
+            });
+        }
+
+        let prepared = prepare_ingest(db.conn(), config, path, &path_str, now, opts, now_secs)?;
+
+        if effective_dry_run {
+            let detail = ItemDetail {
+                item: prepared.item,
+                file: Some(prepared.file_entry),
+                event: None,
+                tags: Vec::new(),
+                vectors: Vec::new(),
+                relations: Vec::new(),
+                ledger_ops: Vec::new(),
+            };
+            return Ok(IngestResponse {
+                item: detail,
+                duplicate_of: prepared.duplicate_of,
+                dry_run: true,
+            });
+        }
+
+        let job_kind = if prepared.item.status == ItemStatus::QueuedVlm {
+            JobKind::GpuVlm
+        } else {
+            JobKind::CpuExtract
+        };
+        let sidecar_inspections = inspect_untracked_sidecars(db.conn(), &prepared.sidecar_paths)?;
+        let item_id = prepared.item.id;
+        let should_process_now =
+            now && prepared.item.status == ItemStatus::Cooling && prepared.is_sidecar_of.is_none();
+
+        db.with_transaction(|tx| {
+            items::insert(tx, &prepared.item)?;
+            files::upsert(tx, &prepared.file_entry)?;
+            for raw_tag in &opts.tags {
+                tags::attach(tx, item_id, raw_tag, TagSource::User)?;
+            }
+            jobs::enqueue(
+                tx,
+                &EnqueueJob {
+                    item_id,
+                    kind: job_kind,
+                    priority: 0,
+                    max_attempts: 5,
+                    run_after: now_secs,
+                },
+                now_secs,
+            )?;
+            if let Some(gid) = prepared.group_id {
+                for sc in &sidecar_inspections {
+                    insert_sidecar_record(
+                        tx,
+                        item_id,
+                        gid,
+                        sc,
+                        prepared.item.category_slug.as_deref(),
+                        now_secs,
+                    )?;
+                }
+            }
+            Ok(())
+        })?;
+
+        if should_process_now {
+            let _ = Self::process_single_cooling_item(db, config, guard, item_id, now_secs)?;
+        }
+
+        let detail = build_item_detail(db.conn(), item_id)?
+            .ok_or_else(|| CoreError::NotFound(format!("item {item_id}")))?;
+        Ok(IngestResponse {
+            item: detail,
+            duplicate_of: prepared.duplicate_of,
+            dry_run: false,
+        })
+    }
+
+    /// Processes all eligible cooling items whose `cooling_until <= now_secs`.
+    pub fn process_cooling_due(
+        db: &mut Database,
+        config: &CasierConfig,
+        guard: &SelfWriteGuard,
+        now_secs: i64,
+    ) -> CoreResult<Vec<MoveResponse>> {
+        if config.general.dry_run {
+            return Ok(Vec::new());
+        }
+
+        let due = files::list_cooling_ready(db.conn(), now_secs)?;
+        let mut results = Vec::new();
+        for entry in due {
+            if entry.is_sidecar_of.is_some() {
+                continue;
+            }
+            let Some(item) = items::get(db.conn(), entry.item_id)? else {
+                continue;
+            };
+            if item.pinned {
+                continue;
+            }
+            if let Some(moved) =
+                Self::process_single_cooling_item(db, config, guard, entry.item_id, now_secs)?
+            {
+                results.push(moved);
+            }
+        }
+        Ok(results)
+    }
+
+    /// Computes planned moves and quarantines for cooling items without touching disk.
+    pub fn plan_dry_run(db: &Database, config: &CasierConfig) -> CoreResult<DryRunResponse> {
+        let (cooling_items, _) = items::list(
+            db.conn(),
+            &ItemListFilter {
+                kind: Some(ItemKind::File),
+                status: Some(ItemStatus::Cooling),
+                pinned: Some(false),
+                limit: 1_000,
+                ..Default::default()
+            },
+        )?;
+
+        let mut actions = Vec::new();
+        for item in cooling_items {
+            let Some(file) = files::get(db.conn(), item.id)? else {
+                continue;
+            };
+            if file.is_sidecar_of.is_some() {
+                continue;
+            }
+            let src_path = PathBuf::from(&file.current_path);
+            let blake3 = file.blake3.as_deref().unwrap_or("00000000");
+
+            if let Some(canon_id) = duplicate_of_from_metadata(&item).or_else(|| {
+                files::find_canonical_by_blake3(db.conn(), blake3, Some(item.id))
+                    .ok()
+                    .flatten()
+                    .map(|f| f.item_id)
+            }) {
+                let dst_path = quarantine_dest_path(
+                    &config.paths.quarantine_dir,
+                    blake3,
+                    &file.original_filename,
+                );
+                actions.push(DryRunAction {
+                    item_id: Some(item.id),
+                    src_path,
+                    dst_path,
+                    action: LedgerOpKind::QuarantineMove,
+                    reason: format!("exact BLAKE3 duplicate of {canon_id}"),
+                    sidecars: Vec::new(),
+                });
+                continue;
+            }
+
+            let Some(cat_slug) = item.category_slug.as_deref() else {
+                continue;
+            };
+            let Some(cat) = find_category(config, cat_slug) else {
+                continue;
+            };
+            let dest_dir = cat.resolved_dir(&config.paths.library_dir);
+            let stem = chosen_stem(&file, None, config.organizer.rename_generic_only);
+            let dst_path =
+                resolve_non_colliding_path(&dest_dir, &stem, file.ext.as_deref(), blake3);
+            let sidecars = collect_sidecar_paths(db.conn(), &file, &src_path)?;
+            actions.push(DryRunAction {
+                item_id: Some(item.id),
+                src_path,
+                dst_path,
+                action: LedgerOpKind::MoveRename,
+                reason: format!("deterministic route to category `{cat_slug}`"),
+                sidecars,
+            });
+        }
+
+        Ok(DryRunResponse { actions })
+    }
+
+    /// Moves an item (and any associated sidecars) to `category_slug`, updates its
+    /// `Recentes` symlink, records `ledger_ops`, and optionally logs `routing_feedback`.
+    pub fn move_item(
+        db: &mut Database,
+        config: &CasierConfig,
+        guard: &SelfWriteGuard,
+        item_id: Uuid,
+        category_slug: &str,
+        new_stem: Option<&str>,
+        record_feedback: bool,
+    ) -> CoreResult<MoveResponse> {
+        let op_kind = if record_feedback {
+            LedgerOpKind::UserOverride
+        } else {
+            LedgerOpKind::MoveRename
+        };
+        Self::move_item_inner(
+            db,
+            config,
+            guard,
+            item_id,
+            category_slug,
+            new_stem,
+            op_kind,
+            record_feedback,
+            now_unix_secs(),
+        )
+    }
+
+    /// Reverts a ledger batch (`batch_id`, latest active batch for `item_id`, or global `"last"`).
+    pub fn undo(
+        db: &mut Database,
+        config: &CasierConfig,
+        guard: &SelfWriteGuard,
+        req: &UndoRequest,
+    ) -> CoreResult<UndoResponse> {
+        let batch_id = resolve_undo_batch(db.conn(), req)?;
+        let mut ops = ledger::list_by_batch(db.conn(), batch_id)?;
+        ops.retain(|op| op.undone_at.is_none());
+        if ops.is_empty() {
+            return Err(CoreError::NotFound(format!(
+                "no active operations remaining in batch {batch_id}"
+            )));
+        }
+
+        ops.reverse();
+        let now_secs = now_unix_secs();
+        let mut reverted_ops = 0_usize;
+        let mut affected_items = BTreeSet::new();
+
+        for op in &ops {
+            match op.op_kind {
+                LedgerOpKind::SymlinkCreate => {
+                    if let Some(ref sym_str) = op.symlink_path {
+                        let sym_path = Path::new(sym_str);
+                        let expected_target = op.dst_path.as_deref().map(Path::new);
+                        let _ = remove_recent_symlink_if_matches(sym_path, expected_target, guard)?;
+                        let _ = db.with_transaction(|tx| {
+                            if files::get(tx, op.item_id)?.is_some() {
+                                files::update_recent_symlink(tx, op.item_id, None)?;
+                            }
+                            Ok(())
+                        });
+                        affected_items.insert(op.item_id);
+                        reverted_ops += 1;
+                    }
+                }
+                LedgerOpKind::MoveRename
+                | LedgerOpKind::QuarantineMove
+                | LedgerOpKind::UserOverride => {
+                    let (Some(src_str), Some(dst_str)) = (&op.src_path, &op.dst_path) else {
+                        continue;
+                    };
+                    let current = Path::new(dst_str);
+                    let restore_to = Path::new(src_str);
+                    if !current.exists() {
+                        return Err(CoreError::NotFound(format!(
+                            "cannot undo op {}: missing current file {}",
+                            op.id,
+                            current.display()
+                        )));
+                    }
+                    if let Some(ref expected) = op.blake3_verified {
+                        let actual = hash_file_blake3(current)?;
+                        if !actual.eq_ignore_ascii_case(expected) {
+                            return Err(CoreError::Validation(format!(
+                                "blake3 mismatch undoing op {}: expected {expected}, got {actual}",
+                                op.id
+                            )));
+                        }
+                    }
+                    let allowed_root = restore_to.parent().ok_or_else(|| {
+                        CoreError::SecurityViolation(format!(
+                            "restore target has no parent directory: {}",
+                            restore_to.display()
+                        ))
+                    })?;
+                    let moved = atomic_move_no_replace(
+                        current,
+                        restore_to,
+                        allowed_root,
+                        op.blake3_verified.as_deref(),
+                        guard,
+                    )?;
+                    db.with_transaction(|tx| {
+                        if let Some(mut entry) = files::get(tx, op.item_id)? {
+                            entry.current_path = moved.dst_path.to_string_lossy().into_owned();
+                            entry.dev_id = i64::try_from(moved.dev_id).ok();
+                            entry.inode = i64::try_from(moved.inode).ok();
+                            entry.archived_at = None;
+                            entry.cooling_until = None;
+                            files::upsert(tx, &entry)?;
+                        }
+                        if items::get(tx, op.item_id)?.is_some() {
+                            items::set_status(tx, op.item_id, ItemStatus::NeedsReview, now_secs)?;
+                        }
+                        Ok(())
+                    })?;
+                    affected_items.insert(op.item_id);
+                    reverted_ops += 1;
+                }
+            }
+        }
+
+        // Clear undo timestamp on the whole batch.
+        let _ = config;
+        db.with_transaction(|tx| {
+            ledger::mark_batch_undone(tx, batch_id, now_secs)?;
+            Ok(())
+        })?;
+
+        Ok(UndoResponse {
+            batch_id,
+            reverted_ops,
+            affected_items: affected_items.into_iter().collect(),
+        })
+    }
+
+    fn process_single_cooling_item(
+        db: &mut Database,
+        config: &CasierConfig,
+        guard: &SelfWriteGuard,
+        item_id: Uuid,
+        now_secs: i64,
+    ) -> CoreResult<Option<MoveResponse>> {
+        let Some(item) = items::get(db.conn(), item_id)? else {
+            return Ok(None);
+        };
+        let Some(file) = files::get(db.conn(), item_id)? else {
+            return Ok(None);
+        };
+        let blake3 = file.blake3.as_deref().unwrap_or_default();
+        let canonical_id = duplicate_of_from_metadata(&item).or_else(|| {
+            if blake3.is_empty() {
+                None
+            } else {
+                files::find_canonical_by_blake3(db.conn(), blake3, Some(item.id))
+                    .ok()
+                    .flatten()
+                    .map(|f| f.item_id)
+            }
+        });
+
+        if let Some(canon_id) = canonical_id {
+            let moved = Self::quarantine_item(db, config, guard, item_id, canon_id, now_secs)?;
+            return Ok(Some(moved));
+        }
+        let Some(cat_slug) = item.category_slug else {
+            return Ok(None);
+        };
+        if find_category(config, &cat_slug).is_none() {
+            return Ok(None);
+        }
+        let moved = Self::move_item_inner(
+            db,
+            config,
+            guard,
+            item_id,
+            &cat_slug,
+            None,
+            LedgerOpKind::MoveRename,
+            false,
+            now_secs,
+        )?;
+        Ok(Some(moved))
+    }
+
+    fn quarantine_item(
+        db: &mut Database,
+        config: &CasierConfig,
+        guard: &SelfWriteGuard,
+        item_id: Uuid,
+        canonical_id: Uuid,
+        now_secs: i64,
+    ) -> CoreResult<MoveResponse> {
+        let file = files::get(db.conn(), item_id)?
+            .ok_or_else(|| CoreError::NotFound(format!("file_entry {item_id}")))?;
+        let canonical_file = files::get(db.conn(), canonical_id)?
+            .ok_or_else(|| CoreError::NotFound(format!("canonical file_entry {canonical_id}")))?;
+        let src_path = PathBuf::from(&file.current_path);
+        let blake3 = match file.blake3 {
+            Some(ref h) => h.clone(),
+            None => hash_file_blake3(&src_path)?,
+        };
+        let dst_path = quarantine_dest_path(
+            &config.paths.quarantine_dir,
+            &blake3,
+            &file.original_filename,
+        );
+        let move_res = atomic_move_no_replace(
+            &src_path,
+            &dst_path,
+            &config.paths.quarantine_dir,
+            Some(&blake3),
+            guard,
+        )?;
+
+        let canonical_target = PathBuf::from(&canonical_file.current_path);
+        let sym_outcome = if canonical_target.exists() {
+            Some(create_or_retarget_recent_symlink(
+                &config.paths.recent_symlinks_dir,
+                &canonical_target,
+                &file.original_filename,
+                &blake3,
+                guard,
+            )?)
+        } else {
+            None
+        };
+
+        let batch_id = Uuid::now_v7();
+        let moved_ops: Vec<LedgerOp> = db.with_transaction(|tx| {
+            let mut updated_entry = file.clone();
+            updated_entry.current_path = move_res.dst_path.to_string_lossy().into_owned();
+            updated_entry.blake3 = Some(move_res.blake3_verified.clone());
+            updated_entry.dev_id = i64::try_from(move_res.dev_id).ok();
+            updated_entry.inode = i64::try_from(move_res.inode).ok();
+            updated_entry.cooling_until = None;
+            updated_entry.archived_at = Some(now_secs);
+            updated_entry.recent_symlink_path = sym_outcome
+                .as_ref()
+                .map(|s| s.symlink_path.to_string_lossy().into_owned());
+            files::upsert(tx, &updated_entry)?;
+            items::set_status(tx, item_id, ItemStatus::Duplicate, now_secs)?;
+
+            let mut ops = vec![NewLedgerOp {
+                batch_id,
+                item_id,
+                op_kind: LedgerOpKind::QuarantineMove,
+                src_path: Some(move_res.src_path.to_string_lossy().into_owned()),
+                dst_path: Some(move_res.dst_path.to_string_lossy().into_owned()),
+                symlink_path: None,
+                blake3_verified: Some(move_res.blake3_verified.clone()),
+                created_at: now_secs,
+            }];
+            if let Some(ref sym) = sym_outcome {
+                if !sym.reused {
+                    ops.push(NewLedgerOp {
+                        batch_id,
+                        item_id,
+                        op_kind: LedgerOpKind::SymlinkCreate,
+                        src_path: None,
+                        dst_path: Some(sym.target_path.to_string_lossy().into_owned()),
+                        symlink_path: Some(sym.symlink_path.to_string_lossy().into_owned()),
+                        blake3_verified: None,
+                        created_at: now_secs,
+                    });
+                }
+            }
+            ledger::record_batch(tx, &ops)
+        })?;
+
+        let detail = build_item_detail(db.conn(), item_id)?
+            .ok_or_else(|| CoreError::NotFound(format!("item {item_id}")))?;
+        Ok(MoveResponse {
+            batch_id: batch_id.to_string(),
+            moved: moved_ops,
+            item: detail,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn move_item_inner(
+        db: &mut Database,
+        config: &CasierConfig,
+        guard: &SelfWriteGuard,
+        item_id: Uuid,
+        category_slug: &str,
+        new_stem: Option<&str>,
+        op_kind: LedgerOpKind,
+        record_feedback: bool,
+        now_secs: i64,
+    ) -> CoreResult<MoveResponse> {
+        let cat = find_category(config, category_slug).ok_or_else(|| {
+            CoreError::Validation(format!("unknown category slug: {category_slug}"))
+        })?;
+        let item = items::get(db.conn(), item_id)?
+            .ok_or_else(|| CoreError::NotFound(format!("item {item_id}")))?;
+        let file = files::get(db.conn(), item_id)?
+            .ok_or_else(|| CoreError::NotFound(format!("file_entry {item_id}")))?;
+
+        let dest_dir = cat.resolved_dir(&config.paths.library_dir);
+        let allowed_root = if cat.path_override.is_some() {
+            dest_dir.as_path()
+        } else {
+            config.paths.library_dir.as_path()
+        };
+
+        let src_path = PathBuf::from(&file.current_path);
+        let blake3 = match file.blake3 {
+            Some(ref h) => h.clone(),
+            None => hash_file_blake3(&src_path)?,
+        };
+        let stem = chosen_stem(&file, new_stem, config.organizer.rename_generic_only);
+        let dst_path = resolve_non_colliding_path(&dest_dir, &stem, file.ext.as_deref(), &blake3);
+        let primary_stem_final = dst_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&stem)
+            .to_owned();
+        let primary_name_final = dst_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("unnamed")
+            .to_owned();
+
+        let sidecar_entries = collect_sidecar_entries(db.conn(), &file, &src_path)?;
+        let primary_move =
+            atomic_move_no_replace(&src_path, &dst_path, allowed_root, Some(&blake3), guard)?;
+        let sidecar_moves = move_sidecars_or_rollback(
+            sidecar_entries,
+            &primary_move,
+            &dest_dir,
+            &src_path,
+            allowed_root,
+            &primary_stem_final,
+            &primary_name_final,
+            &blake3,
+            guard,
+        )?;
+
+        let sym_outcome = create_or_retarget_recent_symlink(
+            &config.paths.recent_symlinks_dir,
+            &primary_move.dst_path,
+            &primary_name_final,
+            &primary_move.blake3_verified,
+            guard,
+        )?;
+
+        let batch_id = Uuid::now_v7();
+        let moved_ops = persist_move_transaction(
+            db,
+            &PersistMoveCtx {
+                batch_id,
+                item: &item,
+                file: &file,
+                primary_move: &primary_move,
+                sidecar_moves: &sidecar_moves,
+                sym_outcome: &sym_outcome,
+                category_slug,
+                primary_name_final: &primary_name_final,
+                op_kind,
+                record_feedback,
+                has_explicit_stem: new_stem.is_some(),
+                now_secs,
+            },
+        )?;
+
+        let detail = build_item_detail(db.conn(), item_id)?
+            .ok_or_else(|| CoreError::NotFound(format!("item {item_id}")))?;
+        Ok(MoveResponse {
+            batch_id: batch_id.to_string(),
+            moved: moved_ops,
+            item: detail,
+        })
+    }
+}
+
+/// Returns `true` if `path` is ignored by `ignore_globs`, internal temp prefix,
+/// `recent_symlinks_dir`, or resides inside a subdirectory of `downloads_dir`.
+#[must_use]
+pub fn is_ignored_path(path: &Path, config: &CasierConfig) -> bool {
+    if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+        if name.starts_with(".casier-tmp-") || name.starts_with(".casier-lnk-") {
+            return true;
+        }
+        if let Some(globset) = compile_ignore_globs(&config.organizer.ignore_globs) {
+            if globset.is_match(name) {
+                return true;
+            }
+        }
+    }
+
+    if path.starts_with(&config.paths.recent_symlinks_dir) {
+        return true;
+    }
+
+    if let Ok(rel) = path.strip_prefix(&config.paths.downloads_dir) {
+        if rel.components().count() > 1 {
+            return true;
+        }
+    }
+
+    false
+}
+
+/// Assembles a full [`ItemDetail`] view from SQLite repositories.
+pub fn build_item_detail(conn: &Connection, item_id: Uuid) -> CoreResult<Option<ItemDetail>> {
+    let Some(item) = items::get(conn, item_id)? else {
+        return Ok(None);
+    };
+    let file = files::get(conn, item_id)?;
+    let event = events::get(conn, item_id)?;
+    let tag_assignments = tags::list_for_item(conn, item_id)?;
+    let mut vec_meta = Vec::new();
+    for rec in vectors::get_by_item_space(conn, item_id, VectorSpace::VisualSiglip2)? {
+        vec_meta.push(rec.meta());
+    }
+    for rec in vectors::get_by_item_space(conn, item_id, VectorSpace::TextE5)? {
+        vec_meta.push(rec.meta());
+    }
+    let rels = relations::list_for_item(conn, item_id)?;
+    let ops = ledger::list_by_item(conn, item_id)?;
+
+    Ok(Some(ItemDetail {
+        item,
+        file,
+        event,
+        tags: tag_assignments,
+        vectors: vec_meta,
+        relations: rels,
+        ledger_ops: ops,
+    }))
+}
+
+fn compile_ignore_globs(patterns: &[String]) -> Option<GlobSet> {
+    let mut builder = GlobSetBuilder::new();
+    for pat in patterns {
+        if let Ok(glob) = Glob::new(pat) {
+            builder.add(glob);
+        }
+    }
+    builder.build().ok()
+}
+
+fn find_category<'a>(config: &'a CasierConfig, slug: &str) -> Option<&'a CategoryConfig> {
+    config.categories.iter().find(|c| c.slug == slug)
+}
+
+fn classify_deterministic_category<'a>(
+    ext: Option<&str>,
+    config: &'a CasierConfig,
+) -> Option<&'a CategoryConfig> {
+    let ext = ext?.to_ascii_lowercase();
+    config
+        .categories
+        .iter()
+        .find(|cat| cat.deterministic_exts.iter().any(|e| e == &ext))
+}
+
+fn duplicate_of_from_metadata(item: &Item) -> Option<Uuid> {
+    item.metadata_json
+        .get("duplicate_of")
+        .and_then(serde_json::Value::as_str)
+        .and_then(|raw| Uuid::parse_str(raw).ok())
+}
+
+fn quarantine_dest_path(quarantine_dir: &Path, blake3: &str, filename: &str) -> PathBuf {
+    let shard: String = blake3.chars().take(2).collect();
+    let shard_dir = if shard.is_empty() { "00" } else { &shard };
+    let bucket_dir = quarantine_dir.join(shard_dir).join(blake3);
+    let p = Path::new(filename);
+    let stem = p
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("duplicate");
+    let ext = p.extension().and_then(|e| e.to_str());
+    resolve_non_colliding_path(&bucket_dir, stem, ext, blake3)
+}
+
+fn chosen_stem(file: &FileEntry, explicit_stem: Option<&str>, rename_generic_only: bool) -> String {
+    if let Some(stem) = explicit_stem {
+        return stem.to_owned();
+    }
+    if let Some(ref suggested) = file.suggested_filename {
+        if !rename_generic_only || is_generic_filename(&file.original_filename) {
+            return Path::new(suggested)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or(suggested)
+                .to_owned();
+        }
+    }
+    Path::new(&file.original_filename)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("unnamed")
+        .to_owned()
+}
+
+fn resolve_sidecar_links(
+    conn: &Connection,
+    path: &Path,
+) -> CoreResult<(Option<Uuid>, Option<Uuid>, Vec<PathBuf>)> {
+    if is_sidecar_path(path) {
+        if let Some(primary_path) = find_primary_for_sidecar(path)? {
+            let primary_str = primary_path.to_string_lossy().into_owned();
+            if let Some(primary_entry) = files::find_by_current_path(conn, &primary_str)? {
+                let gid = primary_entry.group_id.unwrap_or_else(Uuid::now_v7);
+                return Ok((Some(gid), Some(primary_entry.item_id), Vec::new()));
+            }
+        }
+        return Ok((None, None, Vec::new()));
+    }
+
+    let sidecars = group_sidecars_in_dir(path)?;
+    if sidecars.is_empty() {
+        Ok((None, None, Vec::new()))
+    } else {
+        Ok((Some(Uuid::now_v7()), None, sidecars))
+    }
+}
+
+fn inspect_untracked_sidecars(
+    conn: &Connection,
+    paths: &[PathBuf],
+) -> CoreResult<Vec<FileInspection>> {
+    let mut out = Vec::new();
+    for sc in paths {
+        let sc_str = sc.to_string_lossy().into_owned();
+        if files::find_by_current_path(conn, &sc_str)?.is_some() {
+            continue;
+        }
+        if let Ok(insp) = inspect_file(sc) {
+            out.push(insp);
+        }
+    }
+    Ok(out)
+}
+
+fn insert_sidecar_record(
+    conn: &Connection,
+    primary_id: Uuid,
+    group_id: Uuid,
+    sc: &FileInspection,
+    category_slug: Option<&str>,
+    now_secs: i64,
+) -> CoreResult<()> {
+    let item = Item {
+        id: Uuid::now_v7(),
+        kind: ItemKind::File,
+        status: ItemStatus::Cooling,
+        title: sc.original_filename.clone(),
+        summary: String::new(),
+        body_text: String::new(),
+        origin_url: sc.origin_url.clone(),
+        referrer_url: sc.referrer_url.clone(),
+        origin_domain: sc.origin_domain.clone(),
+        category_slug: category_slug.map(str::to_owned),
+        ai_confidence: None,
+        pinned: false,
+        metadata_json: json!({ "sidecar_of": primary_id.to_string() }),
+        created_at: now_secs,
+        updated_at: now_secs,
+    };
+    let entry = FileEntry {
+        item_id: item.id,
+        group_id: Some(group_id),
+        is_sidecar_of: Some(primary_id),
+        original_filename: sc.original_filename.clone(),
+        suggested_filename: None,
+        current_path: sc.path.to_string_lossy().into_owned(),
+        recent_symlink_path: None,
+        mirror_md_path: None,
+        mime_type: sc.mime_type.clone(),
+        ext: sc.ext.clone(),
+        size_bytes: i64::try_from(sc.size_bytes).unwrap_or(i64::MAX),
+        blake3: Some(sc.blake3.clone()),
+        phash: None,
+        dev_id: i64::try_from(sc.dev_id).ok(),
+        inode: i64::try_from(sc.inode).ok(),
+        thumb_key: None,
+        cooling_until: None,
+        archived_at: None,
+    };
+    items::insert(conn, &item)?;
+    files::upsert(conn, &entry)?;
+    Ok(())
+}
+
+struct PreparedIngest {
+    item: Item,
+    file_entry: FileEntry,
+    duplicate_of: Option<Uuid>,
+    group_id: Option<Uuid>,
+    is_sidecar_of: Option<Uuid>,
+    sidecar_paths: Vec<PathBuf>,
+}
+
+struct SidecarCandidate {
+    item_id: Option<Uuid>,
+    path: PathBuf,
+    expected_blake3: Option<String>,
+}
+
+struct PersistMoveCtx<'a> {
+    batch_id: Uuid,
+    item: &'a Item,
+    file: &'a FileEntry,
+    primary_move: &'a crate::fs::mover::MoveResult,
+    sidecar_moves: &'a [(Option<Uuid>, crate::fs::mover::MoveResult)],
+    sym_outcome: &'a crate::fs::symlinks::SymlinkOutcome,
+    category_slug: &'a str,
+    primary_name_final: &'a str,
+    op_kind: LedgerOpKind,
+    record_feedback: bool,
+    has_explicit_stem: bool,
+    now_secs: i64,
+}
+
+fn prepare_ingest(
+    conn: &Connection,
+    config: &CasierConfig,
+    path: &Path,
+    path_str: &str,
+    now: bool,
+    opts: &IngestOptions,
+    now_secs: i64,
+) -> CoreResult<PreparedIngest> {
+    let inspection = inspect_file(path)?;
+    let origin_url = opts
+        .origin_url
+        .as_deref()
+        .and_then(redact_url)
+        .or_else(|| inspection.origin_url.clone());
+    let referrer_url = opts
+        .referrer_url
+        .as_deref()
+        .and_then(redact_url)
+        .or_else(|| inspection.referrer_url.clone());
+    let origin_domain = origin_url
+        .as_deref()
+        .and_then(extract_origin_domain)
+        .or_else(|| referrer_url.as_deref().and_then(extract_origin_domain))
+        .or_else(|| inspection.origin_domain.clone());
+
+    let (group_id, is_sidecar_of, sidecar_paths) = resolve_sidecar_links(conn, path)?;
+    let canonical = if is_sidecar_of.is_some() {
+        None
+    } else {
+        files::find_canonical_by_blake3(conn, &inspection.blake3, None)?
+    };
+    let duplicate_of = canonical.as_ref().map(|entry| entry.item_id);
+
+    let category_slug = if let Some(ref canon) = canonical {
+        items::get(conn, canon.item_id)?.and_then(|i| i.category_slug)
+    } else if let Some(ref explicit) = opts.category_slug {
+        if find_category(config, explicit).is_none() {
+            return Err(CoreError::Validation(format!(
+                "unknown category slug: {explicit}"
+            )));
+        }
+        Some(explicit.clone())
+    } else {
+        classify_deterministic_category(inspection.ext.as_deref(), config)
+            .map(|cat| cat.slug.clone())
+    };
+
+    let status = if duplicate_of.is_some() || category_slug.is_some() {
+        ItemStatus::Cooling
+    } else {
+        ItemStatus::QueuedVlm
+    };
+    let cooling_until = if status == ItemStatus::Cooling && is_sidecar_of.is_none() {
+        let delay = if now {
+            0
+        } else {
+            i64::try_from(config.organizer.cooling_period_secs).unwrap_or(i64::MAX)
+        };
+        Some(now_secs.saturating_add(delay))
+    } else {
+        None
+    };
+    let metadata_json = match duplicate_of {
+        Some(canon_id) => json!({ "duplicate_of": canon_id.to_string() }),
+        None => json!({}),
+    };
+
+    let item = Item {
+        id: Uuid::now_v7(),
+        kind: ItemKind::File,
+        status,
+        title: inspection.original_filename.clone(),
+        summary: String::new(),
+        body_text: String::new(),
+        origin_url,
+        referrer_url,
+        origin_domain,
+        category_slug,
+        ai_confidence: duplicate_of.map(|_| 1.0_f32),
+        pinned: false,
+        metadata_json,
+        created_at: now_secs,
+        updated_at: now_secs,
+    };
+    let file_entry = FileEntry {
+        item_id: item.id,
+        group_id,
+        is_sidecar_of,
+        original_filename: inspection.original_filename,
+        suggested_filename: opts.suggested_filename.clone(),
+        current_path: path_str.to_owned(),
+        recent_symlink_path: None,
+        mirror_md_path: None,
+        mime_type: inspection.mime_type,
+        ext: inspection.ext,
+        size_bytes: i64::try_from(inspection.size_bytes).unwrap_or(i64::MAX),
+        blake3: Some(inspection.blake3),
+        phash: None,
+        dev_id: i64::try_from(inspection.dev_id).ok(),
+        inode: i64::try_from(inspection.inode).ok(),
+        thumb_key: None,
+        cooling_until,
+        archived_at: None,
+    };
+
+    Ok(PreparedIngest {
+        item,
+        file_entry,
+        duplicate_of,
+        group_id,
+        is_sidecar_of,
+        sidecar_paths,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn move_sidecars_or_rollback(
+    sidecar_entries: Vec<SidecarCandidate>,
+    primary_move: &crate::fs::mover::MoveResult,
+    dest_dir: &Path,
+    src_path: &Path,
+    allowed_root: &Path,
+    primary_stem_final: &str,
+    primary_name_final: &str,
+    fallback_blake3: &str,
+    guard: &SelfWriteGuard,
+) -> CoreResult<Vec<(Option<Uuid>, crate::fs::mover::MoveResult)>> {
+    let mut sidecar_moves: Vec<(Option<Uuid>, crate::fs::mover::MoveResult)> = Vec::new();
+    for sc in sidecar_entries {
+        let sc_dst = build_sidecar_destination(
+            dest_dir,
+            src_path,
+            &sc.path,
+            primary_stem_final,
+            primary_name_final,
+            sc.expected_blake3.as_deref().unwrap_or(fallback_blake3),
+        );
+        match atomic_move_no_replace(
+            &sc.path,
+            &sc_dst,
+            allowed_root,
+            sc.expected_blake3.as_deref(),
+            guard,
+        ) {
+            Ok(res) => sidecar_moves.push((sc.item_id, res)),
+            Err(err) => {
+                // Best-effort rollback on partial sidecar failure.
+                for (_, prev) in sidecar_moves.into_iter().rev() {
+                    if let Some(p) = prev.src_path.parent() {
+                        let _ = atomic_move_no_replace(
+                            &prev.dst_path,
+                            &prev.src_path,
+                            p,
+                            Some(&prev.blake3_verified),
+                            guard,
+                        );
+                    }
+                }
+                if let Some(p) = primary_move.src_path.parent() {
+                    let _ = atomic_move_no_replace(
+                        &primary_move.dst_path,
+                        &primary_move.src_path,
+                        p,
+                        Some(&primary_move.blake3_verified),
+                        guard,
+                    );
+                }
+                return Err(err);
+            }
+        }
+    }
+    Ok(sidecar_moves)
+}
+
+fn persist_move_transaction(
+    db: &mut Database,
+    ctx: &PersistMoveCtx<'_>,
+) -> CoreResult<Vec<LedgerOp>> {
+    let item_id = ctx.item.id;
+    db.with_transaction(|tx| {
+        let mut updated_file = ctx.file.clone();
+        updated_file.current_path = ctx.primary_move.dst_path.to_string_lossy().into_owned();
+        updated_file.blake3 = Some(ctx.primary_move.blake3_verified.clone());
+        updated_file.dev_id = i64::try_from(ctx.primary_move.dev_id).ok();
+        updated_file.inode = i64::try_from(ctx.primary_move.inode).ok();
+        updated_file.cooling_until = None;
+        updated_file.archived_at = Some(ctx.now_secs);
+        updated_file.recent_symlink_path =
+            Some(ctx.sym_outcome.symlink_path.to_string_lossy().into_owned());
+        files::upsert(tx, &updated_file)?;
+
+        let mut updated_item = ctx.item.clone();
+        updated_item.status = ItemStatus::Archived;
+        updated_item.category_slug = Some(ctx.category_slug.to_owned());
+        updated_item.updated_at = ctx.now_secs;
+        items::update(tx, &updated_item)?;
+
+        let mut ledger_inputs = vec![NewLedgerOp {
+            batch_id: ctx.batch_id,
+            item_id,
+            op_kind: ctx.op_kind,
+            src_path: Some(ctx.primary_move.src_path.to_string_lossy().into_owned()),
+            dst_path: Some(ctx.primary_move.dst_path.to_string_lossy().into_owned()),
+            symlink_path: None,
+            blake3_verified: Some(ctx.primary_move.blake3_verified.clone()),
+            created_at: ctx.now_secs,
+        }];
+
+        for (sc_id_opt, sc_move) in ctx.sidecar_moves {
+            let target_id = sc_id_opt.unwrap_or(item_id);
+            if let Some(sc_id) = sc_id_opt {
+                if let Some(mut sc_entry) = files::get(tx, *sc_id)? {
+                    sc_entry.current_path = sc_move.dst_path.to_string_lossy().into_owned();
+                    sc_entry.blake3 = Some(sc_move.blake3_verified.clone());
+                    sc_entry.dev_id = i64::try_from(sc_move.dev_id).ok();
+                    sc_entry.inode = i64::try_from(sc_move.inode).ok();
+                    sc_entry.cooling_until = None;
+                    sc_entry.archived_at = Some(ctx.now_secs);
+                    files::upsert(tx, &sc_entry)?;
+                }
+                if let Some(mut sc_item) = items::get(tx, *sc_id)? {
+                    sc_item.status = ItemStatus::Archived;
+                    sc_item.category_slug = Some(ctx.category_slug.to_owned());
+                    sc_item.updated_at = ctx.now_secs;
+                    items::update(tx, &sc_item)?;
+                }
+            }
+            ledger_inputs.push(NewLedgerOp {
+                batch_id: ctx.batch_id,
+                item_id: target_id,
+                op_kind: ctx.op_kind,
+                src_path: Some(sc_move.src_path.to_string_lossy().into_owned()),
+                dst_path: Some(sc_move.dst_path.to_string_lossy().into_owned()),
+                symlink_path: None,
+                blake3_verified: Some(sc_move.blake3_verified.clone()),
+                created_at: ctx.now_secs,
+            });
+        }
+
+        if !ctx.sym_outcome.reused {
+            ledger_inputs.push(NewLedgerOp {
+                batch_id: ctx.batch_id,
+                item_id,
+                op_kind: LedgerOpKind::SymlinkCreate,
+                src_path: None,
+                dst_path: Some(ctx.sym_outcome.target_path.to_string_lossy().into_owned()),
+                symlink_path: Some(ctx.sym_outcome.symlink_path.to_string_lossy().into_owned()),
+                blake3_verified: None,
+                created_at: ctx.now_secs,
+            });
+        }
+
+        if ctx.record_feedback {
+            feedback::record(
+                tx,
+                &NewRoutingFeedback {
+                    item_id: Some(item_id),
+                    original_filename: Some(ctx.file.original_filename.clone()),
+                    mime_type: ctx.file.mime_type.clone(),
+                    origin_domain: ctx.item.origin_domain.clone(),
+                    summary_snippet: (!ctx.item.summary.is_empty())
+                        .then(|| ctx.item.summary.clone()),
+                    predicted_category: ctx.item.category_slug.clone(),
+                    chosen_category: ctx.category_slug.to_owned(),
+                    chosen_filename: ctx
+                        .has_explicit_stem
+                        .then(|| ctx.primary_name_final.to_owned()),
+                    embed_f16: None,
+                    created_at: ctx.now_secs,
+                },
+            )?;
+        }
+
+        ledger::record_batch(tx, &ledger_inputs)
+    })
+}
+
+fn collect_sidecar_paths(
+    conn: &Connection,
+    file: &FileEntry,
+    src_path: &Path,
+) -> CoreResult<Vec<PathBuf>> {
+    Ok(collect_sidecar_entries(conn, file, src_path)?
+        .into_iter()
+        .map(|c| c.path)
+        .collect())
+}
+
+fn collect_sidecar_entries(
+    conn: &Connection,
+    file: &FileEntry,
+    src_path: &Path,
+) -> CoreResult<Vec<SidecarCandidate>> {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+
+    if let Some(gid) = file.group_id {
+        for member in files::list_by_group(conn, gid)? {
+            if member.is_sidecar_of == Some(file.item_id) {
+                let p = PathBuf::from(&member.current_path);
+                if p.exists() && seen.insert(p.clone()) {
+                    out.push(SidecarCandidate {
+                        item_id: Some(member.item_id),
+                        path: p,
+                        expected_blake3: member.blake3,
+                    });
+                }
+            }
+        }
+    }
+
+    for sc_path in group_sidecars_in_dir(src_path)? {
+        if seen.insert(sc_path.clone()) {
+            let tracked = files::find_by_current_path(conn, &sc_path.to_string_lossy())?;
+            let (item_id, expected_blake3) = match tracked {
+                Some(entry) => (Some(entry.item_id), entry.blake3),
+                None => (None, None),
+            };
+            out.push(SidecarCandidate {
+                item_id,
+                path: sc_path,
+                expected_blake3,
+            });
+        }
+    }
+
+    Ok(out)
+}
+
+fn build_sidecar_destination(
+    dest_dir: &Path,
+    primary_src: &Path,
+    sidecar_src: &Path,
+    primary_stem_final: &str,
+    primary_name_final: &str,
+    blake3: &str,
+) -> PathBuf {
+    let sidecar_name = sidecar_src
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("sidecar");
+    let primary_name = primary_src
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("");
+    let primary_stem = primary_src
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(primary_name);
+
+    let mapped_name = if let Some(rest) = sidecar_name.strip_prefix(primary_name) {
+        format!("{primary_name_final}{rest}")
+    } else if let Some(rest) = sidecar_name.strip_prefix(primary_stem) {
+        format!("{primary_stem_final}{rest}")
+    } else {
+        sidecar_name.to_owned()
+    };
+
+    let candidate = dest_dir.join(&mapped_name);
+    if std::fs::symlink_metadata(&candidate).is_err() {
+        return candidate;
+    }
+
+    let p = Path::new(&mapped_name);
+    let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("sidecar");
+    let ext = p.extension().and_then(|e| e.to_str());
+    resolve_non_colliding_path(dest_dir, stem, ext, blake3)
+}
+
+fn resolve_undo_batch(conn: &Connection, req: &UndoRequest) -> CoreResult<Uuid> {
+    if let Some(batch_id) = req.batch_id {
+        return Ok(batch_id);
+    }
+    if let Some(item_id) = req.item_id {
+        let ops = ledger::list_by_item(conn, item_id)?;
+        return ops
+            .into_iter()
+            .find(|op| op.undone_at.is_none())
+            .map(|op| op.batch_id)
+            .ok_or_else(|| {
+                CoreError::NotFound(format!("no active ledger batch for item {item_id}"))
+            });
+    }
+    ledger::last_active_batch(conn)?
+        .ok_or_else(|| CoreError::NotFound("no active ledger batch to undo".to_owned()))
+}

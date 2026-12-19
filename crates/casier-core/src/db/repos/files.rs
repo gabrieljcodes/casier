@@ -165,6 +165,104 @@ pub fn list_by_group(conn: &Connection, group_id: Uuid) -> CoreResult<Vec<FileEn
     rows.map(|r| map_raw_file(r?)).collect()
 }
 
+/// Finds a file entry by its exact `current_path`.
+///
+/// # Errors
+/// Returns `CoreError::Sqlite` or `CoreError::InvalidInput` on malformed UUIDs.
+pub fn find_by_current_path(conn: &Connection, path: &str) -> CoreResult<Option<FileEntry>> {
+    let sql = format!("SELECT {SELECT_FILE_COLS} FROM file_entries WHERE current_path = ?1");
+    let row = conn
+        .query_row(&sql, params![path], read_raw_file)
+        .optional()?;
+    row.map(map_raw_file).transpose()
+}
+
+/// Finds the canonical (non-duplicate, non-missing, non-ignored) file entry matching `blake3`.
+///
+/// Prefers `archived` entries over earlier lifecycle states, then oldest `created_at`.
+///
+/// # Errors
+/// Returns `CoreError::Sqlite` or `CoreError::InvalidInput` on malformed UUIDs.
+pub fn find_canonical_by_blake3(
+    conn: &Connection,
+    blake3: &str,
+    exclude_item_id: Option<Uuid>,
+) -> CoreResult<Option<FileEntry>> {
+    let exclude = exclude_item_id.map(|id| id.to_string());
+    let row = conn
+        .query_row(
+            "SELECT
+                f.item_id, f.group_id, f.is_sidecar_of, f.original_filename, f.suggested_filename,
+                f.current_path, f.recent_symlink_path, f.mirror_md_path, f.mime_type, f.ext,
+                f.size_bytes, f.blake3, f.phash, f.dev_id, f.inode, f.thumb_key,
+                f.cooling_until, f.archived_at
+             FROM file_entries f
+             JOIN items i ON i.id = f.item_id
+             WHERE f.blake3 = ?1
+               AND (?2 IS NULL OR f.item_id != ?2)
+               AND i.status NOT IN ('duplicate', 'missing', 'ignored')
+             ORDER BY CASE WHEN i.status = 'archived' THEN 0 ELSE 1 END,
+                      i.created_at ASC,
+                      f.item_id ASC
+             LIMIT 1",
+            params![blake3, exclude],
+            read_raw_file,
+        )
+        .optional()?;
+    row.map(map_raw_file).transpose()
+}
+
+/// Updates `current_path`, `dev_id`, and `inode` for a moved/renamed file entry.
+///
+/// # Errors
+/// Returns `CoreError::Conflict` if `new_path` collides with another entry,
+/// `CoreError::NotFound` if `item_id` has no file entry, or `CoreError::Sqlite`.
+pub fn update_location(
+    conn: &Connection,
+    item_id: Uuid,
+    new_path: &str,
+    dev_id: Option<i64>,
+    inode: Option<i64>,
+) -> CoreResult<()> {
+    let id_str = item_id.to_string();
+    let changed = conn
+        .execute(
+            "UPDATE file_entries
+             SET current_path = ?2, dev_id = ?3, inode = ?4
+             WHERE item_id = ?1",
+            params![id_str, new_path, dev_id, inode],
+        )
+        .map_err(|err| map_sqlite_conflict(err, "update file_entry location"))?;
+    if changed == 0 {
+        return Err(crate::error::CoreError::NotFound(format!(
+            "file_entry {id_str}"
+        )));
+    }
+    Ok(())
+}
+
+/// Updates `recent_symlink_path` for a file entry without touching other metadata.
+///
+/// # Errors
+/// Returns `CoreError::NotFound` if `item_id` has no file entry, or `CoreError::Sqlite`.
+pub fn update_recent_symlink(
+    conn: &Connection,
+    item_id: Uuid,
+    symlink_path: Option<&str>,
+) -> CoreResult<()> {
+    let id_str = item_id.to_string();
+    let changed = conn.execute(
+        "UPDATE file_entries SET recent_symlink_path = ?2 WHERE item_id = ?1",
+        params![id_str, symlink_path],
+    )?;
+    if changed == 0 {
+        return Err(crate::error::CoreError::NotFound(format!(
+            "file_entry {id_str}"
+        )));
+    }
+    Ok(())
+}
+
 struct RawFileEntry {
     item_id: String,
     group_id: Option<String>,

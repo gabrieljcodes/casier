@@ -16,6 +16,18 @@ pub enum CoreError {
     #[error("conflict: {0}")]
     Conflict(String),
 
+    /// Destination file already exists and `RENAME_NOREPLACE` refused overwrite.
+    #[error("already exists: {0}")]
+    AlreadyExists(String),
+
+    /// Domain validation or integrity verification failure (e.g. `BLAKE3` mismatch).
+    #[error("validation error: {0}")]
+    Validation(String),
+
+    /// Security boundary violation (e.g. path traversal outside allowed root).
+    #[error("security violation: {0}")]
+    SecurityViolation(String),
+
     /// Invalid input or corrupted persisted field.
     #[error("invalid input: {0}")]
     InvalidInput(String),

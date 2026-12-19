@@ -8,13 +8,19 @@ authors.workspace = true
 description = "SQLite WAL storage, FTS5 search, migrations, and transactional repositories for casier."
 
 [dependencies]
+blake3.workspace = true
 casier-protocol.workspace = true
+globset.workspace = true
+infer.workspace = true
+libc.workspace = true
+notify.workspace = true
 rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 uuid.workspace = true
+xattr.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

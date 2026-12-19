@@ -1,17 +1,19 @@
 //! Unit and round-trip tests for `casier-protocol`.
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 use casier_protocol::{
-    ApiError, CasierConfig, ErrorCode, EventEntry, EventInput, FileEntry, GpuState, GpuTelemetry,
-    InboxRequest, IngestRequest, Item, ItemDetail, ItemKind, ItemRelation, ItemStatus, ItemTag,
-    ItemVectorMeta, Job, JobKind, JobStatus, LedgerOp, LedgerOpKind, MoveRequest, NotesMirrorMode,
-    PinRequest, ProtocolError, RelationKind, RoutingFeedback, SearchHit, SearchMatchSource,
-    SearchMode, SearchQuery, SearchResponse, SseEvent, StatusResponse, Tag, TagAssignment,
-    TagSource, UndoRequest, UndoResponse, VectorRecord, VectorSpace,
-    default_config_path_with_lookup, default_uds_path_with_lookup, expand_path_with_lookup,
+    ApiError, CasierConfig, DryRunAction, DryRunResponse, ErrorCode, EventEntry, EventInput,
+    FileEntry, GpuState, GpuTelemetry, InboxRequest, IngestRequest, IngestResponse, Item,
+    ItemDetail, ItemKind, ItemRelation, ItemStatus, ItemSummary, ItemTag, ItemVectorMeta, Job,
+    JobKind, JobStatus, LedgerOp, LedgerOpKind, ListItemsQuery, ListItemsResponse, MoveRequest,
+    MoveResponse, NotesMirrorMode, PinRequest, PinResponse, ProtocolError, RelationKind,
+    RoutingFeedback, SearchHit, SearchMatchSource, SearchMode, SearchQuery, SearchResponse,
+    SseEvent, StatusResponse, Tag, TagAssignment, TagSource, UndoRequest, UndoResponse,
+    VectorRecord, VectorSpace, default_config_path_with_lookup, default_uds_path_with_lookup,
+    expand_path_with_lookup,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -484,6 +486,7 @@ fn status_search_and_detail_roundtrip_json() {
         total_items: 100,
         cooling_items: 3,
         needs_review_items: 1,
+        watcher_active: true,
     });
 
     let query: SearchQuery = serde_json::from_str(r#"{"q":"black hair"}"#).unwrap();
@@ -568,6 +571,8 @@ fn mutation_and_event_dtos_roundtrip_json() {
         suggested_filename: None,
         tags: vec![],
         category_slug: None,
+        now: true,
+        dry_run: false,
     });
     assert_json_roundtrip(&MoveRequest {
         category_slug: "references-visual".to_owned(),
@@ -575,7 +580,11 @@ fn mutation_and_event_dtos_roundtrip_json() {
         reason: Some("better match".to_owned()),
     });
     assert_json_roundtrip(&PinRequest { pinned: true });
-    assert_json_roundtrip(&UndoRequest { batch_id: None });
+    assert_json_roundtrip(&UndoRequest {
+        batch_id: None,
+        item_id: None,
+        last: true,
+    });
     assert_json_roundtrip(&UndoResponse {
         batch_id,
         reverted_ops: 2,
@@ -587,4 +596,89 @@ fn mutation_and_event_dtos_roundtrip_json() {
         details: Some(serde_json::json!({ "process": "blender" })),
     });
     assert_json_roundtrip(&SseEvent::GpuStateChanged { telemetry });
+}
+
+#[test]
+fn marco1_dtos_roundtrip_json() {
+    let item_id = Uuid::now_v7();
+    let batch_id = Uuid::now_v7();
+    let item = sample_item(item_id);
+    let file = sample_file(item_id, batch_id);
+
+    let list_q: ListItemsQuery = serde_json::from_str(r#"{"category":"videos-clips"}"#).unwrap();
+    assert_eq!(list_q.category.as_deref(), Some("videos-clips"));
+    assert!(list_q.limit.is_none());
+    assert_json_roundtrip(&list_q);
+
+    assert_json_roundtrip(&ListItemsResponse {
+        items: vec![ItemSummary {
+            item: item.clone(),
+            file: Some(file.clone()),
+            tags: vec!["video-code".to_owned()],
+        }],
+        next_cursor: Some("cursor_1".to_owned()),
+    });
+
+    assert_json_roundtrip(&DryRunResponse {
+        actions: vec![DryRunAction {
+            item_id: Some(item_id),
+            src_path: PathBuf::from("/home/alice/Downloads/clip.mp4"),
+            dst_path: PathBuf::from("/home/alice/Biblioteca/Vídeos & Clipes/clip.mp4"),
+            action: LedgerOpKind::MoveRename,
+            reason: "deterministic extension mp4".to_owned(),
+            sidecars: vec![PathBuf::from("/home/alice/Downloads/clip.srt")],
+        }],
+    });
+
+    let detail = ItemDetail {
+        item,
+        file: Some(file),
+        event: None,
+        tags: vec![],
+        vectors: vec![],
+        relations: vec![],
+        ledger_ops: vec![],
+    };
+    let op = LedgerOp {
+        id: 1,
+        batch_id,
+        item_id,
+        op_kind: LedgerOpKind::MoveRename,
+        src_path: Some("/a".to_owned()),
+        dst_path: Some("/b".to_owned()),
+        symlink_path: None,
+        blake3_verified: Some("deadbeef".to_owned()),
+        undone_at: None,
+        created_at: 1_700_000_020,
+    };
+    assert_json_roundtrip(&MoveResponse {
+        batch_id: batch_id.to_string(),
+        moved: vec![op],
+        item: detail.clone(),
+    });
+    assert_json_roundtrip(&PinResponse {
+        item_id,
+        pinned: true,
+    });
+    assert_json_roundtrip(&IngestResponse {
+        item: detail,
+        duplicate_of: Some(batch_id),
+        dry_run: true,
+    });
+
+    let empty_undo: UndoRequest = serde_json::from_str("{}").unwrap();
+    assert_eq!(empty_undo, UndoRequest::default());
+    assert_json_roundtrip(&UndoRequest {
+        batch_id: None,
+        item_id: Some(item_id),
+        last: false,
+    });
+
+    assert_json_roundtrip(&SseEvent::Connected {
+        version: "0.1.0".to_owned(),
+    });
+    assert_json_roundtrip(&SseEvent::LedgerExecuted {
+        batch_id,
+        ops_count: 2,
+    });
 }

@@ -1,6 +1,7 @@
 //! Request, response, telemetry, error, and SSE DTOs for `/v1/*` daemon routes.
 
 use std::fmt;
+use std::path::PathBuf;
 use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
@@ -8,7 +9,7 @@ use uuid::Uuid;
 
 use crate::domain::{
     EventEntry, FileEntry, GpuState, Item, ItemKind, ItemRelation, ItemStatus, ItemVectorMeta,
-    JobKind, JobStatus, LedgerOp, SearchMode, TagAssignment,
+    JobKind, JobStatus, LedgerOp, LedgerOpKind, SearchMode, TagAssignment,
 };
 use crate::error::ProtocolError;
 
@@ -134,6 +135,9 @@ pub struct StatusResponse {
     pub cooling_items: u64,
     /// Number of items awaiting user review.
     pub needs_review_items: u64,
+    /// Whether filesystem watchers are currently active.
+    #[serde(default)]
+    pub watcher_active: bool,
 }
 
 /// Retrieval channel contributing to a search hit.
@@ -257,6 +261,68 @@ pub struct SearchResponse {
     pub took_ms: u64,
 }
 
+/// Query parameters for `GET /v1/items`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ListItemsQuery {
+    /// Optional filter by item kind.
+    pub kind: Option<ItemKind>,
+    /// Optional filter by item status.
+    pub status: Option<ItemStatus>,
+    /// Optional filter by category slug.
+    pub category: Option<String>,
+    /// Optional filter by canonical tag slug.
+    pub tag: Option<String>,
+    /// Optional maximum number of items to return.
+    pub limit: Option<usize>,
+    /// Optional opaque pagination cursor.
+    pub cursor: Option<String>,
+}
+
+/// Compact item row returned inside [`ListItemsResponse`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ItemSummary {
+    /// Core item record.
+    pub item: Item,
+    /// Attached file metadata when `item.kind == ItemKind::File`.
+    pub file: Option<FileEntry>,
+    /// Canonical tag slugs attached to this item.
+    pub tags: Vec<String>,
+}
+
+/// Response payload for `GET /v1/items`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ListItemsResponse {
+    /// Returned item summaries.
+    pub items: Vec<ItemSummary>,
+    /// Optional cursor for fetching the next page.
+    pub next_cursor: Option<String>,
+}
+
+/// Planned filesystem operation returned by `GET /v1/dry-run`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DryRunAction {
+    /// Target item ID, when already persisted.
+    pub item_id: Option<Uuid>,
+    /// Current source path on disk.
+    pub src_path: PathBuf,
+    /// Planned destination path on disk.
+    pub dst_path: PathBuf,
+    /// Planned ledger operation kind.
+    pub action: LedgerOpKind,
+    /// Human-readable explanation for the planned action.
+    pub reason: String,
+    /// Sidecar files that will move alongside the primary file.
+    pub sidecars: Vec<PathBuf>,
+}
+
+/// Response payload for `GET /v1/dry-run`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DryRunResponse {
+    /// Planned actions that would execute without `dry_run`.
+    pub actions: Vec<DryRunAction>,
+}
+
 /// Detailed item payload returned by `GET /v1/items/{id}`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ItemDetail {
@@ -342,6 +408,23 @@ pub struct IngestRequest {
     /// Optional initial category slug hint.
     #[serde(default)]
     pub category_slug: Option<String>,
+    /// When `true`, skip cooling delay so eligible items move immediately.
+    #[serde(default)]
+    pub now: bool,
+    /// When `true`, plan the ingest without mutating files on disk.
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+/// Response payload for `POST /v1/ingest`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct IngestResponse {
+    /// Persisted or planned item detail.
+    pub item: ItemDetail,
+    /// Canonical item ID when an exact `BLAKE3` duplicate was detected.
+    pub duplicate_of: Option<Uuid>,
+    /// Whether this ingest executed in dry-run mode.
+    pub dry_run: bool,
 }
 
 /// Request payload for `POST /v1/items/{id}/move`.
@@ -357,6 +440,17 @@ pub struct MoveRequest {
     pub reason: Option<String>,
 }
 
+/// Response payload for `POST /v1/items/{id}/move`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MoveResponse {
+    /// Logical batch ID grouping all ledger ops from this move.
+    pub batch_id: String,
+    /// Ledger operations recorded for this move (including sidecars).
+    pub moved: Vec<LedgerOp>,
+    /// Updated item detail after the move.
+    pub item: ItemDetail,
+}
+
 /// Request payload for `POST /v1/items/{id}/pin`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PinRequest {
@@ -364,12 +458,27 @@ pub struct PinRequest {
     pub pinned: bool,
 }
 
+/// Response payload for `POST /v1/items/{id}/pin`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PinResponse {
+    /// Target item `UUIDv7`.
+    pub item_id: Uuid,
+    /// Updated pinned state.
+    pub pinned: bool,
+}
+
 /// Request payload for `POST /v1/undo`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UndoRequest {
-    /// Specific ledger batch to revert; when `None`, reverts the most recent active batch.
+    /// Specific ledger batch to revert.
     #[serde(default)]
     pub batch_id: Option<Uuid>,
+    /// Revert the latest active ledger batch affecting this item.
+    #[serde(default)]
+    pub item_id: Option<Uuid>,
+    /// Explicitly request reverting the most recent active batch (also the default when IDs are omitted).
+    #[serde(default)]
+    pub last: bool,
 }
 
 /// Response payload for `POST /v1/undo`.
@@ -387,6 +496,11 @@ pub struct UndoResponse {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "event", content = "data", rename_all = "snake_case")]
 pub enum SseEvent {
+    /// Initial handshake emitted when a client connects to `/v1/events`.
+    Connected {
+        /// Daemon version string.
+        version: String,
+    },
     /// A new item was inserted.
     ItemCreated {
         /// New item `UUIDv7`.
@@ -421,6 +535,13 @@ pub enum SseEvent {
     GpuStateChanged {
         /// Updated telemetry snapshot.
         telemetry: GpuTelemetry,
+    },
+    /// A ledger batch was executed (move, rename, symlink, or quarantine).
+    LedgerExecuted {
+        /// Executed batch ID.
+        batch_id: Uuid,
+        /// Count of operations recorded in the batch.
+        ops_count: usize,
     },
     /// A ledger batch was undone.
     LedgerUndone {

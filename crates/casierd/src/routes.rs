@@ -1,0 +1,719 @@
+use std::convert::Infallible;
+use std::io::ErrorKind;
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use axum::extract::rejection::{JsonRejection, QueryRejection};
+use axum::extract::{Path as AxumPath, Query, Request, State};
+use axum::middleware::{self, Next};
+use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use casier_core::CoreError;
+use casier_core::db::fts::{FtsSearchParams, search_fts};
+use casier_core::db::repos::items::{ItemCursor, ItemListFilter};
+use casier_core::db::repos::{files, items, tags};
+use casier_core::fs::pipeline::{IngestOptions, OrganizerService, build_item_detail};
+use casier_protocol::api::{
+    ApiError, DryRunResponse, ErrorCode, GpuTelemetry, IngestRequest, IngestResponse, ItemDetail,
+    ItemSummary, ListItemsQuery, ListItemsResponse, MoveRequest, MoveResponse, PinRequest,
+    PinResponse, SearchHit, SearchMatchSource, SearchQuery, SearchResponse, SseEvent,
+    StatusResponse, UndoRequest, UndoResponse,
+};
+use casier_protocol::domain::{GpuState, ItemKind, ItemStatus, JobStatus, SearchMode};
+use futures_util::stream::{self, Stream, StreamExt};
+use http::{StatusCode, header};
+use tokio_stream::wrappers::BroadcastStream;
+use tokio_stream::wrappers::errors::BroadcastStreamRecvError;
+use uuid::Uuid;
+
+use crate::error::DaemonError;
+use crate::state::{AppState, constant_time_eq, now_unix_secs};
+
+const DEFAULT_LIST_LIMIT: usize = 50;
+const MAX_QUERY_LIMIT: usize = 500;
+const MAX_SNIPPET_CHARS: usize = 200;
+const SSE_KEEP_ALIVE_SECS: u64 = 15;
+
+/// Builds the pure domain Axum router mounted on the owner-only `0600` Unix Domain Socket.
+pub fn build_router(state: AppState) -> Router {
+    Router::new()
+        .route("/v1/status", get(get_status))
+        .route("/v1/search", get(search_items))
+        .route("/v1/items", get(list_items))
+        .route("/v1/items/{id}", get(get_item))
+        .route("/v1/ingest", post(ingest_file))
+        .route("/v1/dry-run", get(get_dry_run))
+        .route("/v1/items/{id}/move", post(move_item))
+        .route("/v1/items/{id}/pin", post(pin_item))
+        .route("/v1/undo", post(undo_batch))
+        .route("/v1/events", get(sse_events))
+        .with_state(state)
+}
+
+/// Builds the optional loopback HTTP router protected by constant-time Bearer token auth.
+pub fn build_http_router(state: AppState) -> Result<Router, DaemonError> {
+    if state.http_bearer_token.is_none() {
+        return Err(DaemonError::HttpAuthRequired(
+            "loopback HTTP listener requires a configured bearer token".to_owned(),
+        ));
+    }
+    let router = build_router(state.clone()).layer(middleware::from_fn_with_state(
+        state,
+        bearer_auth_middleware,
+    ));
+    Ok(router)
+}
+
+async fn bearer_auth_middleware(
+    State(state): State<AppState>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let Some(expected) = state.http_bearer_token.as_deref() else {
+        return unauthorized_response("bearer authentication is not configured");
+    };
+    let Some(auth_header) = req
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|val| val.to_str().ok())
+    else {
+        return unauthorized_response("missing Authorization Bearer token");
+    };
+    let Some((scheme, token)) = auth_header.split_once(' ') else {
+        return unauthorized_response("malformed Authorization header");
+    };
+    if !scheme.eq_ignore_ascii_case("bearer") || token.is_empty() {
+        return unauthorized_response("Authorization header must use Bearer scheme");
+    }
+    if !constant_time_eq(token.as_bytes(), expected.as_bytes()) {
+        return unauthorized_response("invalid bearer token");
+    }
+    next.run(req).await
+}
+
+fn unauthorized_response(message: &str) -> Response {
+    let body = Json(ApiError {
+        code: ErrorCode::BadRequest,
+        message: message.to_owned(),
+        details: None,
+    });
+    let mut resp = (StatusCode::UNAUTHORIZED, body).into_response();
+    resp.headers_mut().insert(
+        header::WWW_AUTHENTICATE,
+        header::HeaderValue::from_static("Bearer"),
+    );
+    resp
+}
+
+#[derive(Debug)]
+struct HttpApiError(StatusCode, ApiError);
+
+impl HttpApiError {
+    fn new(status: StatusCode, code: ErrorCode, message: impl Into<String>) -> Self {
+        Self(
+            status,
+            ApiError {
+                code,
+                message: message.into(),
+                details: None,
+            },
+        )
+    }
+
+    fn bad_request(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::BAD_REQUEST, ErrorCode::BadRequest, message)
+    }
+
+    fn not_found(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::NOT_FOUND, ErrorCode::NotFound, message)
+    }
+
+    fn internal(message: impl Into<String>) -> Self {
+        Self::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            ErrorCode::Internal,
+            message,
+        )
+    }
+}
+
+impl From<CoreError> for HttpApiError {
+    fn from(err: CoreError) -> Self {
+        match err {
+            CoreError::NotFound(msg) => Self::not_found(msg),
+            CoreError::Conflict(msg) | CoreError::AlreadyExists(msg) => {
+                Self::new(StatusCode::CONFLICT, ErrorCode::Conflict, msg)
+            }
+            CoreError::Validation(msg)
+            | CoreError::InvalidInput(msg)
+            | CoreError::SecurityViolation(msg) => {
+                Self::new(StatusCode::BAD_REQUEST, ErrorCode::ValidationFailed, msg)
+            }
+            CoreError::Protocol(inner) => Self::new(
+                StatusCode::BAD_REQUEST,
+                ErrorCode::ValidationFailed,
+                inner.to_string(),
+            ),
+            CoreError::Io(io_err) if io_err.kind() == ErrorKind::NotFound => {
+                Self::not_found(io_err.to_string())
+            }
+            CoreError::Io(io_err) => {
+                tracing::error!(error = %io_err, "unexpected i/o error in daemon route");
+                Self::internal(io_err.to_string())
+            }
+            CoreError::Sqlite(db_err) => {
+                tracing::error!(error = %db_err, "sqlite error in daemon route");
+                Self::internal(db_err.to_string())
+            }
+            CoreError::Serialization(ser_err) => {
+                tracing::error!(error = %ser_err, "serialization error in daemon route");
+                Self::internal(ser_err.to_string())
+            }
+        }
+    }
+}
+
+impl IntoResponse for HttpApiError {
+    fn into_response(self) -> Response {
+        (self.0, Json(self.1)).into_response()
+    }
+}
+
+async fn run_db<T, F>(state: &AppState, f: F) -> Result<T, HttpApiError>
+where
+    T: Send + 'static,
+    F: FnOnce(&mut casier_core::db::Database) -> Result<T, CoreError> + Send + 'static,
+{
+    let db = state.db.clone();
+    tokio::task::spawn_blocking(move || {
+        let mut guard = db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        f(&mut guard)
+    })
+    .await
+    .map_err(|err| HttpApiError::internal(format!("worker task panicked: {err}")))?
+    .map_err(HttpApiError::from)
+}
+
+fn parse_uuid_param(raw: &str) -> Result<Uuid, HttpApiError> {
+    Uuid::parse_str(raw)
+        .map_err(|_| HttpApiError::bad_request(format!("invalid item UUID `{raw}`")))
+}
+
+fn encode_item_cursor(cursor: ItemCursor) -> String {
+    format!("{}:{}", cursor.created_at, cursor.id)
+}
+
+fn decode_item_cursor(raw: &str) -> Result<ItemCursor, HttpApiError> {
+    let Some((ts_str, id_str)) = raw.split_once(':') else {
+        return Err(HttpApiError::bad_request(format!(
+            "invalid cursor `{raw}`: expected `<created_at>:<uuid>`"
+        )));
+    };
+    let created_at = ts_str
+        .parse::<i64>()
+        .map_err(|_| HttpApiError::bad_request(format!("invalid cursor timestamp `{ts_str}`")))?;
+    let id = Uuid::parse_str(id_str)
+        .map_err(|_| HttpApiError::bad_request(format!("invalid cursor UUID `{id_str}`")))?;
+    Ok(ItemCursor { created_at, id })
+}
+
+fn extract_json<T>(res: Result<Json<T>, JsonRejection>) -> Result<T, HttpApiError> {
+    res.map(|Json(inner)| inner)
+        .map_err(|err| HttpApiError::bad_request(err.body_text()))
+}
+
+fn extract_query<T>(res: Result<Query<T>, QueryRejection>) -> Result<T, HttpApiError> {
+    res.map(|Query(inner)| inner)
+        .map_err(|err| HttpApiError::bad_request(err.body_text()))
+}
+
+async fn get_status(State(state): State<AppState>) -> Result<Json<StatusResponse>, HttpApiError> {
+    let (queued_jobs, running_jobs, failed_jobs, total_items, cooling_items, needs_review_items) =
+        run_db(&state, |db| {
+            let conn = db.conn();
+            let mut queued_jobs = 0_u64;
+            let mut running_jobs = 0_u64;
+            let mut failed_jobs = 0_u64;
+
+            let mut job_stmt = conn.prepare("SELECT status, COUNT(*) FROM jobs GROUP BY status")?;
+            let job_rows = job_stmt.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })?;
+            for row in job_rows {
+                let (status, count_i64) = row?;
+                let count = u64::try_from(count_i64).unwrap_or(0);
+                if status == JobStatus::Queued.as_str() {
+                    queued_jobs = count;
+                } else if status == JobStatus::Running.as_str() {
+                    running_jobs = count;
+                } else if status == JobStatus::Failed.as_str() {
+                    failed_jobs = count;
+                }
+            }
+
+            let mut total_items = 0_u64;
+            let mut cooling_items = 0_u64;
+            let mut needs_review_items = 0_u64;
+
+            let mut item_stmt =
+                conn.prepare("SELECT status, COUNT(*) FROM items GROUP BY status")?;
+            let item_rows = item_stmt.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })?;
+            for row in item_rows {
+                let (status, count_i64) = row?;
+                let count = u64::try_from(count_i64).unwrap_or(0);
+                total_items = total_items.saturating_add(count);
+                if status == ItemStatus::Cooling.as_str() {
+                    cooling_items = count;
+                } else if status == ItemStatus::NeedsReview.as_str() {
+                    needs_review_items = count;
+                }
+            }
+
+            Ok((
+                queued_jobs,
+                running_jobs,
+                failed_jobs,
+                total_items,
+                cooling_items,
+                needs_review_items,
+            ))
+        })
+        .await?;
+
+    let gpu = GpuTelemetry {
+        state: if state.config.ai_gpu.enabled {
+            GpuState::Unavailable
+        } else {
+            GpuState::Disabled
+        },
+        device_name: None,
+        free_vram_mib: None,
+        total_vram_mib: None,
+        util_instant_pct: None,
+        util_avg_pct: None,
+        util_window_secs: state.config.ai_gpu.gpu_util_window_secs,
+        active_profile: state.config.ai_gpu.active_profile.clone(),
+        loaded_model: None,
+        blocked_by_process: None,
+    };
+
+    Ok(Json(StatusResponse {
+        version: env!("CARGO_PKG_VERSION").to_owned(),
+        dry_run: state.config.general.dry_run,
+        uptime_secs: state.uptime_secs(),
+        gpu,
+        queued_jobs,
+        running_jobs,
+        failed_jobs,
+        total_items,
+        cooling_items,
+        needs_review_items,
+        watcher_active: state.is_watcher_active(),
+    }))
+}
+
+async fn search_items(
+    State(state): State<AppState>,
+    query_res: Result<Query<SearchQuery>, QueryRejection>,
+) -> Result<Json<SearchResponse>, HttpApiError> {
+    let query = extract_query(query_res)?;
+    let started = Instant::now();
+    let limit = query.limit.min(MAX_QUERY_LIMIT);
+
+    let effective_kind = if query.mode == SearchMode::Links {
+        if let Some(kind) = query.kind
+            && kind != ItemKind::Link
+        {
+            return Ok(Json(SearchResponse {
+                query: query.q,
+                mode: query.mode,
+                hits: Vec::new(),
+                total_returned: 0,
+                next_cursor: None,
+                took_ms: elapsed_ms(started),
+            }));
+        }
+        Some(ItemKind::Link)
+    } else {
+        query.kind
+    };
+
+    let fts_params = FtsSearchParams {
+        query: query.q.clone(),
+        kind: effective_kind,
+        status: query.status,
+        category_slug: query.category_slug.clone(),
+        tag: query.tag.clone(),
+        limit,
+    };
+
+    let hits = run_db(&state, move |db| {
+        let conn = db.conn();
+        let raw_hits = search_fts(conn, &fts_params)?;
+        let mut results = Vec::with_capacity(raw_hits.len());
+        for hit in raw_hits {
+            let Some(item) = items::get(conn, hit.item_id)? else {
+                continue;
+            };
+            let file = if item.kind == ItemKind::File {
+                files::get(conn, item.id)?
+            } else {
+                None
+            };
+            let item_tags = tags::list_for_item(conn, item.id)?
+                .into_iter()
+                .map(|t| t.slug)
+                .collect();
+            let snippet = build_snippet(&hit.summary);
+            results.push(SearchHit {
+                item,
+                file,
+                tags: item_tags,
+                score: f64_to_f32(hit.score),
+                sources: vec![SearchMatchSource::Fts],
+                snippet,
+            });
+        }
+        Ok(results)
+    })
+    .await?;
+
+    let total_returned = hits.len();
+    Ok(Json(SearchResponse {
+        query: query.q,
+        mode: query.mode,
+        hits,
+        total_returned,
+        next_cursor: None,
+        took_ms: elapsed_ms(started),
+    }))
+}
+
+async fn list_items(
+    State(state): State<AppState>,
+    query_res: Result<Query<ListItemsQuery>, QueryRejection>,
+) -> Result<Json<ListItemsResponse>, HttpApiError> {
+    let query = extract_query(query_res)?;
+    let cursor = query
+        .cursor
+        .as_deref()
+        .map(decode_item_cursor)
+        .transpose()?;
+    let limit = query
+        .limit
+        .unwrap_or(DEFAULT_LIST_LIMIT)
+        .min(MAX_QUERY_LIMIT);
+
+    let filter = ItemListFilter {
+        kind: query.kind,
+        status: query.status,
+        category_slug: query.category,
+        tag: query.tag,
+        pinned: None,
+        cursor,
+        limit,
+    };
+
+    let (summaries, next_cursor) = run_db(&state, move |db| {
+        let conn = db.conn();
+        let (rows, next) = items::list(conn, &filter)?;
+        let mut summaries = Vec::with_capacity(rows.len());
+        for item in rows {
+            let file = if item.kind == ItemKind::File {
+                files::get(conn, item.id)?
+            } else {
+                None
+            };
+            let item_tags = tags::list_for_item(conn, item.id)?
+                .into_iter()
+                .map(|t| t.slug)
+                .collect();
+            summaries.push(ItemSummary {
+                item,
+                file,
+                tags: item_tags,
+            });
+        }
+        Ok((summaries, next))
+    })
+    .await?;
+
+    Ok(Json(ListItemsResponse {
+        items: summaries,
+        next_cursor: next_cursor.map(encode_item_cursor),
+    }))
+}
+
+async fn get_item(
+    State(state): State<AppState>,
+    AxumPath(raw_id): AxumPath<String>,
+) -> Result<Json<ItemDetail>, HttpApiError> {
+    let id = parse_uuid_param(&raw_id)?;
+    let detail = run_db(&state, move |db| build_item_detail(db.conn(), id))
+        .await?
+        .ok_or_else(|| HttpApiError::not_found(format!("item {id} not found")))?;
+    Ok(Json(detail))
+}
+
+async fn ingest_file(
+    State(state): State<AppState>,
+    body_res: Result<Json<IngestRequest>, JsonRejection>,
+) -> Result<Json<IngestResponse>, HttpApiError> {
+    let req = extract_json(body_res)?;
+    if req.path.trim().is_empty() {
+        return Err(HttpApiError::bad_request("ingest path cannot be empty"));
+    }
+    if !Path::new(&req.path).is_absolute() {
+        return Err(HttpApiError::bad_request(
+            "ingest path must be an absolute path",
+        ));
+    }
+
+    let config = state.config.clone();
+    let guard = state.guard.clone();
+    let (existed, resp) = run_db(&state, move |db| {
+        let existed = files::find_by_current_path(db.conn(), &req.path)?.is_some();
+        let opts = IngestOptions {
+            origin_url: req.origin_url,
+            referrer_url: req.referrer_url,
+            suggested_filename: req.suggested_filename,
+            tags: req.tags,
+            category_slug: req.category_slug,
+        };
+        let resp = OrganizerService::ingest_path_with_opts(
+            db,
+            &config,
+            &guard,
+            Path::new(&req.path),
+            req.now,
+            req.dry_run,
+            &opts,
+        )?;
+        Ok((existed, resp))
+    })
+    .await?;
+
+    if !resp.dry_run {
+        let item_id = resp.item.item.id;
+        if !existed {
+            state.publish_event(SseEvent::ItemCreated {
+                item_id,
+                kind: resp.item.item.kind,
+            });
+            if let Some(first_op) = resp.item.ledger_ops.first() {
+                let batch_id = first_op.batch_id;
+                let ops_count = resp
+                    .item
+                    .ledger_ops
+                    .iter()
+                    .filter(|op| op.batch_id == batch_id)
+                    .count();
+                state.publish_event(SseEvent::LedgerExecuted {
+                    batch_id,
+                    ops_count,
+                });
+            }
+        }
+        state.publish_event(SseEvent::ItemUpdated {
+            item_id,
+            status: resp.item.item.status,
+        });
+    }
+
+    Ok(Json(resp))
+}
+
+async fn get_dry_run(State(state): State<AppState>) -> Result<Json<DryRunResponse>, HttpApiError> {
+    let config = state.config.clone();
+    let plan = run_db(&state, move |db| {
+        OrganizerService::plan_dry_run(db, &config)
+    })
+    .await?;
+    Ok(Json(plan))
+}
+
+async fn move_item(
+    State(state): State<AppState>,
+    AxumPath(raw_id): AxumPath<String>,
+    body_res: Result<Json<MoveRequest>, JsonRejection>,
+) -> Result<Json<MoveResponse>, HttpApiError> {
+    let id = parse_uuid_param(&raw_id)?;
+    let req = extract_json(body_res)?;
+    if req.category_slug.trim().is_empty() {
+        return Err(HttpApiError::bad_request("category_slug cannot be empty"));
+    }
+
+    let config = state.config.clone();
+    let guard = state.guard.clone();
+    let resp = run_db(&state, move |db| {
+        OrganizerService::move_item(
+            db,
+            &config,
+            &guard,
+            id,
+            &req.category_slug,
+            req.new_filename.as_deref(),
+            true,
+        )
+    })
+    .await?;
+
+    if let Ok(batch_id) = Uuid::parse_str(&resp.batch_id) {
+        state.publish_event(SseEvent::LedgerExecuted {
+            batch_id,
+            ops_count: resp.moved.len(),
+        });
+    }
+    state.publish_event(SseEvent::ItemUpdated {
+        item_id: resp.item.item.id,
+        status: resp.item.item.status,
+    });
+
+    Ok(Json(resp))
+}
+
+async fn pin_item(
+    State(state): State<AppState>,
+    AxumPath(raw_id): AxumPath<String>,
+    body_res: Result<Json<PinRequest>, JsonRejection>,
+) -> Result<Json<PinResponse>, HttpApiError> {
+    let id = parse_uuid_param(&raw_id)?;
+    let req = extract_json(body_res)?;
+    let pinned = req.pinned;
+    let status = run_db(&state, move |db| {
+        items::set_pin(db.conn(), id, pinned, now_unix_secs())?;
+        let item =
+            items::get(db.conn(), id)?.ok_or_else(|| CoreError::NotFound(format!("item {id}")))?;
+        Ok(item.status)
+    })
+    .await?;
+
+    state.publish_event(SseEvent::ItemUpdated {
+        item_id: id,
+        status,
+    });
+    Ok(Json(PinResponse {
+        item_id: id,
+        pinned,
+    }))
+}
+
+async fn undo_batch(
+    State(state): State<AppState>,
+    body_res: Result<Json<UndoRequest>, JsonRejection>,
+) -> Result<Json<UndoResponse>, HttpApiError> {
+    let req = extract_json(body_res)?;
+    let config = state.config.clone();
+    let guard = state.guard.clone();
+    let (resp, updated_statuses) = run_db(&state, move |db| {
+        let resp = OrganizerService::undo(db, &config, &guard, &req)?;
+        let mut statuses = Vec::with_capacity(resp.affected_items.len());
+        for &item_id in &resp.affected_items {
+            if let Some(item) = items::get(db.conn(), item_id)? {
+                statuses.push((item_id, item.status));
+            }
+        }
+        Ok((resp, statuses))
+    })
+    .await?;
+
+    state.publish_event(SseEvent::LedgerUndone {
+        batch_id: resp.batch_id,
+        reverted_ops: resp.reverted_ops,
+    });
+    for (item_id, status) in updated_statuses {
+        state.publish_event(SseEvent::ItemUpdated { item_id, status });
+    }
+
+    Ok(Json(resp))
+}
+
+async fn sse_events(
+    State(state): State<AppState>,
+) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+    let rx = state.events_tx.subscribe();
+    let connected = SseEvent::Connected {
+        version: env!("CARGO_PKG_VERSION").to_owned(),
+    };
+    let initial = stream::once(async move { Ok(encode_sse_event(&connected)) });
+    let live = BroadcastStream::new(rx).filter_map(|msg| async move {
+        match msg {
+            Ok(ev) => Some(Ok(encode_sse_event(&ev))),
+            Err(BroadcastStreamRecvError::Lagged(skipped)) => {
+                tracing::warn!(skipped, "SSE client lagged behind broadcast channel");
+                None
+            }
+        }
+    });
+
+    let mut shutdown_rx = state.shutdown_rx.clone();
+    let shutdown_fut = async move {
+        if *shutdown_rx.borrow() {
+            return;
+        }
+        while shutdown_rx.changed().await.is_ok() {
+            if *shutdown_rx.borrow() {
+                return;
+            }
+        }
+    };
+
+    Sse::new(initial.chain(live).take_until(shutdown_fut)).keep_alive(
+        KeepAlive::new()
+            .interval(Duration::from_secs(SSE_KEEP_ALIVE_SECS))
+            .text("keep-alive"),
+    )
+}
+
+fn encode_sse_event(ev: &SseEvent) -> Event {
+    let name = sse_event_name(ev);
+    let event = Event::default().event(name);
+    match event.json_data(ev) {
+        Ok(encoded) => encoded,
+        Err(err) => {
+            tracing::error!(error = %err, event = name, "failed to serialize SSE event");
+            Event::default().event("error").data("{}")
+        }
+    }
+}
+
+const fn sse_event_name(ev: &SseEvent) -> &'static str {
+    match ev {
+        SseEvent::Connected { .. } => "connected",
+        SseEvent::ItemCreated { .. } => "item_created",
+        SseEvent::ItemUpdated { .. } => "item_updated",
+        SseEvent::ItemDeleted { .. } => "item_deleted",
+        SseEvent::JobUpdated { .. } => "job_updated",
+        SseEvent::GpuStateChanged { .. } => "gpu_state_changed",
+        SseEvent::LedgerExecuted { .. } => "ledger_executed",
+        SseEvent::LedgerUndone { .. } => "ledger_undone",
+        SseEvent::Heartbeat { .. } => "heartbeat",
+    }
+}
+
+fn build_snippet(summary: &str) -> Option<String> {
+    let trimmed = summary.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut iter = trimmed.chars();
+    let head: String = iter.by_ref().take(MAX_SNIPPET_CHARS).collect();
+    if iter.next().is_some() {
+        Some(format!("{head}..."))
+    } else {
+        Some(head)
+    }
+}
+
+fn elapsed_ms(started: Instant) -> u64 {
+    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+#[allow(clippy::cast_possible_truncation)]
+fn f64_to_f32(value: f64) -> f32 {
+    value as f32
+}

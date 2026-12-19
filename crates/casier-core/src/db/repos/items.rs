@@ -300,6 +300,28 @@ pub fn set_status(
     Ok(())
 }
 
+/// Updates an item's `title` and `updated_at`, then refreshes its `items_fts` entry.
+///
+/// # Errors
+/// Returns `CoreError::NotFound` if the item does not exist, or `CoreError::Sqlite`.
+pub fn update_title_and_sync_fts(
+    conn: &Connection,
+    id: Uuid,
+    title: &str,
+    updated_at: i64,
+) -> CoreResult<()> {
+    let id_str = id.to_string();
+    let changed = conn.execute(
+        "UPDATE items SET title = ?2, updated_at = ?3 WHERE id = ?1",
+        params![id_str, title, updated_at],
+    )?;
+    if changed == 0 {
+        return Err(CoreError::NotFound(format!("item {id_str}")));
+    }
+    sync_item_fts(conn, &id_str)?;
+    Ok(())
+}
+
 struct RawItem {
     id: String,
     kind: String,

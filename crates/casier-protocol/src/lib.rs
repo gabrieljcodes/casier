@@ -6,9 +6,10 @@ pub mod domain;
 pub mod error;
 
 pub use api::{
-    ApiError, ErrorCode, EventInput, GpuTelemetry, InboxRequest, IngestRequest, ItemDetail,
-    MoveRequest, PinRequest, SearchHit, SearchMatchSource, SearchQuery, SearchResponse, SseEvent,
-    StatusResponse, UndoRequest, UndoResponse,
+    ApiError, DryRunAction, DryRunResponse, ErrorCode, EventInput, GpuTelemetry, InboxRequest,
+    IngestRequest, IngestResponse, ItemDetail, ItemSummary, ListItemsQuery, ListItemsResponse,
+    MoveRequest, MoveResponse, PinRequest, PinResponse, SearchHit, SearchMatchSource, SearchQuery,
+    SearchResponse, SseEvent, StatusResponse, UndoRequest, UndoResponse,
 };
 pub use config::{
     AiCpuConfig, AiGpuConfig, CasierConfig, CategoryConfig, GeneralConfig, MirrorConfig,

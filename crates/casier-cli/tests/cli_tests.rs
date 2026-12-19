@@ -1,0 +1,400 @@
+//! Unit and integration tests for `casier-cli`.
+
+use std::path::PathBuf;
+
+use casier_cli::cli::{Cli, Command, ConfigCommand, SearchModeArg};
+use casier_cli::client::{CliError, SseFrame, SseParser, decode_sse_event, encode_query_component};
+use casier_cli::{config_cmd, format, resolve_ingest_path};
+use casier_protocol::{
+    CasierConfig, DryRunAction, DryRunResponse, FileEntry, GpuState, GpuTelemetry, IngestResponse,
+    Item, ItemDetail, ItemKind, ItemStatus, ItemSummary, LedgerOp, LedgerOpKind, ListItemsResponse,
+    MoveResponse, PinResponse, SearchHit, SearchMatchSource, SearchMode, SearchResponse, SseEvent,
+    StatusResponse, TagAssignment, TagSource, UndoResponse,
+};
+use clap::{CommandFactory, Parser};
+use tempfile::TempDir;
+use uuid::Uuid;
+
+fn sample_item(id: Uuid, title: &str, status: ItemStatus) -> Item {
+    Item {
+        id,
+        kind: ItemKind::File,
+        status,
+        title: title.to_owned(),
+        summary: "Reference sheet for lighting.".to_owned(),
+        body_text: "lighting study".to_owned(),
+        origin_url: Some("https://example.org/ref.png".to_owned()),
+        referrer_url: None,
+        origin_domain: Some("example.org".to_owned()),
+        category_slug: Some("references-visual".to_owned()),
+        ai_confidence: Some(0.91),
+        pinned: false,
+        metadata_json: serde_json::json!({}),
+        created_at: 1_700_000_000,
+        updated_at: 1_700_000_010,
+    }
+}
+
+fn sample_file(item_id: Uuid) -> FileEntry {
+    FileEntry {
+        item_id,
+        group_id: None,
+        is_sidecar_of: None,
+        original_filename: "image.png".to_owned(),
+        suggested_filename: Some("ref_lighting_study.png".to_owned()),
+        current_path: "/home/user/Downloads/image.png".to_owned(),
+        recent_symlink_path: Some("/home/user/Downloads/Recentes/image.png".to_owned()),
+        mirror_md_path: None,
+        mime_type: Some("image/png".to_owned()),
+        ext: Some("png".to_owned()),
+        size_bytes: 4096,
+        blake3: Some("0123456789abcdef0123456789abcdef".to_owned()),
+        phash: Some("deadbeef".to_owned()),
+        dev_id: Some(1),
+        inode: Some(42),
+        thumb_key: None,
+        cooling_until: Some(1_700_000_600),
+        archived_at: None,
+    }
+}
+
+fn sample_detail(id: Uuid) -> ItemDetail {
+    ItemDetail {
+        item: sample_item(id, "Lighting Reference", ItemStatus::Archived),
+        file: Some(sample_file(id)),
+        event: None,
+        tags: vec![TagAssignment {
+            tag_id: 1,
+            slug: "lighting".to_owned(),
+            usage_count: 3,
+            source: TagSource::Vlm,
+        }],
+        vectors: Vec::new(),
+        relations: Vec::new(),
+        ledger_ops: vec![LedgerOp {
+            id: 7,
+            batch_id: Uuid::from_u128(0x0190_0000_0000_7000_8000_0000_0000_0099),
+            item_id: id,
+            op_kind: LedgerOpKind::MoveRename,
+            src_path: Some("/home/user/Downloads/image.png".to_owned()),
+            dst_path: Some("/home/user/Biblioteca/Referências Visuais/ref.png".to_owned()),
+            symlink_path: None,
+            blake3_verified: Some("0123456789abcdef".to_owned()),
+            undone_at: None,
+            created_at: 1_700_000_020,
+        }],
+    }
+}
+
+#[test]
+fn cli_definition_is_valid() {
+    Cli::command().debug_assert();
+}
+
+#[test]
+fn cli_parses_global_flags_and_subcommands() {
+    let cli = Cli::try_parse_from([
+        "casier",
+        "--json",
+        "--socket",
+        "/tmp/custom.sock",
+        "--config",
+        "/tmp/casier.toml",
+        "search",
+        "lighting study",
+        "--mode",
+        "visual",
+        "--category",
+        "references-visual",
+        "--tag",
+        "concept-art",
+        "--limit",
+        "12",
+    ])
+    .expect("search should parse");
+    assert!(cli.json);
+    assert_eq!(cli.socket, Some(PathBuf::from("/tmp/custom.sock")));
+    assert_eq!(cli.config, Some(PathBuf::from("/tmp/casier.toml")));
+    match cli.command {
+        Command::Search(args) => {
+            assert_eq!(args.query, "lighting study");
+            assert_eq!(args.mode, SearchModeArg::Visual);
+            assert_eq!(args.category.as_deref(), Some("references-visual"));
+            assert_eq!(args.tag.as_deref(), Some("concept-art"));
+            assert_eq!(args.limit, 12);
+        }
+        other => panic!("unexpected command: {other:?}"),
+    }
+
+    let undo_default = Cli::try_parse_from(["casier", "undo"]).expect("undo default");
+    match undo_default.command {
+        Command::Undo { target } => assert_eq!(target, "last"),
+        other => panic!("unexpected command: {other:?}"),
+    }
+
+    let ingest = Cli::try_parse_from(["casier", "ingest", "./doc.pdf", "--now", "--dry-run"])
+        .expect("ingest should parse");
+    match ingest.command {
+        Command::Ingest(args) => {
+            assert_eq!(args.path, PathBuf::from("./doc.pdf"));
+            assert!(args.now);
+            assert!(args.dry_run);
+        }
+        other => panic!("unexpected command: {other:?}"),
+    }
+
+    let id = Uuid::from_u128(0x0190_0000_0000_7000_8000_0000_0000_0001);
+    let mv = Cli::try_parse_from([
+        "casier",
+        "move",
+        &id.to_string(),
+        "documents-pdfs",
+        "--stem",
+        "invoice-2026",
+        "--json",
+    ])
+    .expect("move should parse with trailing --json");
+    assert!(mv.json);
+    match mv.command {
+        Command::Move(args) => {
+            assert_eq!(args.id, id);
+            assert_eq!(args.category, "documents-pdfs");
+            assert_eq!(args.stem.as_deref(), Some("invoice-2026"));
+        }
+        other => panic!("unexpected command: {other:?}"),
+    }
+
+    let cfg = Cli::try_parse_from(["casier", "config", "init", "--force"])
+        .expect("config init should parse");
+    match cfg.command {
+        Command::Config(args) => match args.command {
+            ConfigCommand::Init { force } => assert!(force),
+            other => panic!("unexpected config subcommand: {other:?}"),
+        },
+        other => panic!("unexpected command: {other:?}"),
+    }
+}
+
+#[test]
+fn formatters_core_views_produce_clean_output_and_valid_json() {
+    let id = Uuid::from_u128(0x0190_0000_0000_7000_8000_0000_0000_0010);
+
+    let status = StatusResponse {
+        version: "0.1.0".to_owned(),
+        dry_run: false,
+        uptime_secs: 3_725,
+        gpu: GpuTelemetry {
+            state: GpuState::Idle,
+            device_name: Some("RTX 4060".to_owned()),
+            free_vram_mib: Some(7100),
+            total_vram_mib: Some(8188),
+            util_instant_pct: Some(5),
+            util_avg_pct: Some(4.2),
+            util_window_secs: 8,
+            active_profile: "fast".to_owned(),
+            loaded_model: None,
+            blocked_by_process: None,
+        },
+        queued_jobs: 2,
+        running_jobs: 1,
+        failed_jobs: 0,
+        total_items: 42,
+        cooling_items: 3,
+        needs_review_items: 1,
+        watcher_active: true,
+    };
+    let status_text = format::format_status(&status);
+    assert!(status_text.contains("casierd  0.1.0"));
+    assert!(status_text.contains("watcher  active"));
+    assert!(status_text.contains("7100/8188 MiB free"));
+    assert!(serde_json::to_string(&status).is_ok());
+
+    let detail = sample_detail(id);
+    let detail_text = format::format_item_detail(&detail);
+    assert!(detail_text.contains("Lighting Reference"));
+    assert!(detail_text.contains("lighting(vlm)"));
+    assert!(detail_text.contains("move_rename"));
+
+    let search = SearchResponse {
+        query: "lighting".to_owned(),
+        mode: SearchMode::All,
+        hits: vec![SearchHit {
+            item: sample_item(id, "Lighting Reference", ItemStatus::Archived),
+            file: Some(sample_file(id)),
+            tags: vec!["lighting".to_owned()],
+            score: 0.875,
+            sources: vec![SearchMatchSource::Fts, SearchMatchSource::Visual],
+            snippet: Some("warm rim lighting study".to_owned()),
+        }],
+        total_returned: 1,
+        next_cursor: None,
+        took_ms: 4,
+    };
+    let search_text = format::format_search(&search);
+    assert!(search_text.contains("0.875"));
+    assert!(search_text.contains("fts+visual"));
+    assert!(search_text.contains("warm rim lighting study"));
+
+    let list = ListItemsResponse {
+        items: vec![ItemSummary {
+            item: sample_item(id, "Lighting Reference", ItemStatus::Cooling),
+            file: Some(sample_file(id)),
+            tags: vec!["lighting".to_owned()],
+        }],
+        next_cursor: Some("cur1".to_owned()),
+    };
+    let list_text = format::format_item_list(&list);
+    assert!(list_text.contains("cooling"));
+    assert!(list_text.contains("next=cur1"));
+
+    let review_text = format::format_review(&list.items, &[]);
+    assert!(review_text.contains("cooling (1)"));
+    assert_eq!(format::format_review(&[], &[]), "Review queue is empty.");
+}
+
+#[test]
+fn formatters_mutations_and_events_produce_clean_output() {
+    let id = Uuid::from_u128(0x0190_0000_0000_7000_8000_0000_0000_0010);
+    let batch_id = Uuid::from_u128(0x0190_0000_0000_7000_8000_0000_0000_0099);
+    let detail = sample_detail(id);
+
+    let ingest_text = format::format_ingest(&IngestResponse {
+        item: detail.clone(),
+        duplicate_of: Some(id),
+        dry_run: true,
+    });
+    assert!(ingest_text.contains("dry-run"));
+    assert!(ingest_text.contains("duplicate of="));
+
+    let dry_run = DryRunResponse {
+        actions: vec![DryRunAction {
+            item_id: Some(id),
+            src_path: PathBuf::from("/tmp/video.mp4"),
+            dst_path: PathBuf::from("/lib/video.mp4"),
+            action: LedgerOpKind::MoveRename,
+            reason: "deterministic ext".to_owned(),
+            sidecars: vec![PathBuf::from("/tmp/video.srt")],
+        }],
+    };
+    let dry_text = format::format_dry_run(&dry_run);
+    assert!(dry_text.contains("move_rename"));
+    assert!(dry_text.contains("video.srt"));
+
+    let move_text = format::format_move(&MoveResponse {
+        batch_id: batch_id.to_string(),
+        moved: detail.ledger_ops.clone(),
+        item: detail,
+    });
+    assert!(move_text.contains("ops=1"));
+
+    assert_eq!(
+        format::format_pin(&PinResponse {
+            item_id: id,
+            pinned: true
+        }),
+        format!("pinned  id={id}")
+    );
+
+    let undo_text = format::format_undo(&UndoResponse {
+        batch_id,
+        reverted_ops: 2,
+        affected_items: vec![id],
+    });
+    assert!(undo_text.contains("reverted_ops=2"));
+
+    let sse_text = format::format_sse_event(&SseEvent::LedgerExecuted {
+        batch_id,
+        ops_count: 3,
+    });
+    assert!(sse_text.contains("ledger_executed"));
+    assert!(sse_text.contains("ops=3"));
+}
+
+#[test]
+fn sse_parser_handles_split_chunks_multiline_data_and_comments() {
+    let mut parser = SseParser::new();
+    let empty: [SseFrame; 0] = [];
+
+    assert_eq!(parser.push(b": keep-alive\n\n"), empty);
+    assert_eq!(parser.push(b"event: item_up"), empty);
+    assert_eq!(parser.push(b"dated\r\ndata: {\"a\":"), empty);
+    let first = parser.push(b"1}\r\ndata: line2\r\n\r\n");
+    assert_eq!(
+        first,
+        vec![SseFrame {
+            event: Some("item_updated".to_owned()),
+            data: "{\"a\":1}\nline2".to_owned(),
+        }]
+    );
+
+    // Split CRLF directly at chunk boundary.
+    assert_eq!(parser.push(b"data: hello\r"), empty);
+    assert_eq!(parser.push(b"\n\r"), empty);
+    let second = parser.push(b"\n");
+    assert_eq!(
+        second,
+        vec![SseFrame {
+            event: None,
+            data: "hello".to_owned(),
+        }]
+    );
+
+    // Tagged JSON payload decode.
+    let tagged = SseEvent::Connected {
+        version: "0.1.0".to_owned(),
+    };
+    let tagged_frame = SseFrame {
+        event: None,
+        data: serde_json::to_string(&tagged).expect("serialize SseEvent"),
+    };
+    assert_eq!(
+        decode_sse_event(&tagged_frame).expect("decode tagged"),
+        Some(tagged)
+    );
+
+    // Split Axum event/data payload decode.
+    let item_id = Uuid::from_u128(0x0190_0000_0000_7000_8000_0000_0000_0042);
+    let split_frame = SseFrame {
+        event: Some("item_updated".to_owned()),
+        data: format!("{{\"item_id\":\"{item_id}\",\"status\":\"archived\"}}"),
+    };
+    assert_eq!(
+        decode_sse_event(&split_frame).expect("decode split"),
+        Some(SseEvent::ItemUpdated {
+            item_id,
+            status: ItemStatus::Archived,
+        })
+    );
+}
+
+#[test]
+fn config_init_load_and_path_helpers_work_in_tempdir() {
+    let dir = TempDir::new().expect("tempdir");
+    let cfg_path = dir.path().join("nested/casier/config.toml");
+
+    let resolved = config_cmd::resolve_config_path(Some(&cfg_path)).expect("resolve");
+    assert_eq!(resolved, cfg_path);
+
+    let (default_cfg, existed) = config_cmd::load_config_or_default(&cfg_path).expect("default");
+    assert!(!existed);
+    assert_eq!(default_cfg, CasierConfig::default());
+
+    let written = config_cmd::init_config(&cfg_path, false).expect("init config");
+    assert_eq!(written, cfg_path);
+    assert!(cfg_path.is_file());
+
+    let err = config_cmd::init_config(&cfg_path, false).expect_err("refuse overwrite");
+    assert!(matches!(err, CliError::ConfigExists { .. }));
+
+    config_cmd::init_config(&cfg_path, true).expect("force overwrite");
+    let (loaded, existed_after) = config_cmd::load_config_or_default(&cfg_path).expect("load");
+    assert!(existed_after);
+    assert_eq!(loaded, CasierConfig::default());
+
+    let relative_file = dir.path().join("sample.txt");
+    std::fs::write(&relative_file, b"ok").expect("write");
+    let abs = resolve_ingest_path(&relative_file).expect("resolve ingest path");
+    assert!(abs.starts_with('/'));
+
+    assert_eq!(encode_query_component("a b/c+d"), "a%20b%2Fc%2Bd");
+}

@@ -1,0 +1,37 @@
+[package]
+name = "casierd"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Local-first background daemon for casier serving Axum over Unix Domain Socket, SSE, and optional loopback HTTP."
+
+[dependencies]
+axum.workspace = true
+casier-core.workspace = true
+casier-protocol.workspace = true
+futures-util.workspace = true
+getrandom.workspace = true
+http.workspace = true
+libc.workspace = true
+notify.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-stream.workspace = true
+tower.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+bytes.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,281 @@
+//! Command-line argument definitions for `casier`.
+
+use std::path::PathBuf;
+
+use casier_protocol::{ItemKind, ItemStatus, SearchMode};
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use uuid::Uuid;
+
+/// Local-first download organizer, hybrid search, and personal archive CLI.
+#[derive(Debug, Clone, Parser)]
+#[command(
+    name = "casier",
+    version,
+    about = "Minimalist CLI client for casierd over Unix Domain Socket"
+)]
+pub struct Cli {
+    /// Override daemon Unix Domain Socket path.
+    #[arg(long, global = true, value_name = "PATH")]
+    pub socket: Option<PathBuf>,
+
+    /// Override TOML configuration file path.
+    #[arg(long, global = true, value_name = "PATH")]
+    pub config: Option<PathBuf>,
+
+    /// Emit raw machine-readable JSON output.
+    #[arg(long, global = true)]
+    pub json: bool,
+
+    /// Subcommand to execute.
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+/// Top-level `casier` subcommands.
+#[derive(Debug, Clone, Subcommand)]
+pub enum Command {
+    /// Show daemon status, queue counters, and GPU telemetry.
+    Status,
+
+    /// Search tracked items via hybrid/FTS5 retrieval.
+    Search(SearchArgs),
+
+    /// List tracked items with optional filters.
+    List(ListArgs),
+
+    /// List items currently in `cooling` or `needs_review` status.
+    Review(ReviewArgs),
+
+    /// Inspect full details, tags, vectors, relations, and ledger history for an item.
+    Show {
+        /// Item UUID.
+        id: Uuid,
+    },
+
+    /// Register a local file path with `casierd`.
+    Ingest(IngestArgs),
+
+    /// Show planned moves and quarantines without modifying files on disk.
+    DryRun,
+
+    /// Move an item into a target category (and optionally rename its stem).
+    Move(MoveArgs),
+
+    /// Pin an item so automatic reorganization leaves it untouched.
+    Pin {
+        /// Item UUID.
+        id: Uuid,
+    },
+
+    /// Unpin an item so automatic reorganization can manage it again.
+    Unpin {
+        /// Item UUID.
+        id: Uuid,
+    },
+
+    /// Revert a filesystem ledger batch (`last`, batch UUID, or item UUID).
+    Undo {
+        /// Rollback target: `"last"`, a batch UUID, or an item UUID.
+        #[arg(default_value = "last")]
+        target: String,
+    },
+
+    /// Stream live Server-Sent Events from `casierd`.
+    WatchEvents,
+
+    /// Manage the declarative `casier` TOML configuration file.
+    Config(ConfigArgs),
+}
+
+/// Arguments for `casier search`.
+#[derive(Debug, Clone, Args)]
+pub struct SearchArgs {
+    /// Search query string.
+    pub query: String,
+
+    /// Retrieval mode (`all`, `visual`, `text`, `links`).
+    #[arg(long, value_enum, default_value_t = SearchModeArg::All)]
+    pub mode: SearchModeArg,
+
+    /// Filter by category slug.
+    #[arg(long, value_name = "SLUG")]
+    pub category: Option<String>,
+
+    /// Filter by canonical tag slug.
+    #[arg(long, value_name = "SLUG")]
+    pub tag: Option<String>,
+
+    /// Maximum number of hits to return.
+    #[arg(long, default_value_t = 30)]
+    pub limit: usize,
+}
+
+/// Arguments for `casier list`.
+#[derive(Debug, Clone, Args)]
+pub struct ListArgs {
+    /// Filter by item kind (`file`, `link`, `note`, `event`).
+    #[arg(long, value_enum)]
+    pub kind: Option<ItemKindArg>,
+
+    /// Filter by lifecycle status.
+    #[arg(long, value_enum)]
+    pub status: Option<ItemStatusArg>,
+
+    /// Filter by category slug.
+    #[arg(long, value_name = "SLUG")]
+    pub category: Option<String>,
+
+    /// Filter by canonical tag slug.
+    #[arg(long, value_name = "SLUG")]
+    pub tag: Option<String>,
+
+    /// Maximum number of items to return.
+    #[arg(long)]
+    pub limit: Option<usize>,
+}
+
+/// Arguments for `casier review`.
+#[derive(Debug, Clone, Args)]
+pub struct ReviewArgs {
+    /// Maximum number of items per status group (`cooling`, `needs_review`).
+    #[arg(long)]
+    pub limit: Option<usize>,
+}
+
+/// Arguments for `casier ingest`.
+#[derive(Debug, Clone, Args)]
+pub struct IngestArgs {
+    /// Path to a local file (relative paths are resolved before sending).
+    pub path: PathBuf,
+
+    /// Skip waiting for the cooling period when supported by the daemon.
+    #[arg(long)]
+    pub now: bool,
+
+    /// Preview ingestion without applying filesystem moves.
+    #[arg(long)]
+    pub dry_run: bool,
+}
+
+/// Arguments for `casier move`.
+#[derive(Debug, Clone, Args)]
+pub struct MoveArgs {
+    /// Item UUID.
+    pub id: Uuid,
+
+    /// Destination category slug.
+    pub category: String,
+
+    /// Optional replacement filename stem (extension preserved by the daemon).
+    #[arg(long, value_name = "NAME")]
+    pub stem: Option<String>,
+}
+
+/// Arguments for `casier config`.
+#[derive(Debug, Clone, Args)]
+pub struct ConfigArgs {
+    /// Configuration subcommand.
+    #[command(subcommand)]
+    pub command: ConfigCommand,
+}
+
+/// Subcommands under `casier config`.
+#[derive(Debug, Clone, Subcommand)]
+pub enum ConfigCommand {
+    /// Write the default TOML configuration file, creating parent directories.
+    Init {
+        /// Overwrite an existing configuration file.
+        #[arg(long)]
+        force: bool,
+    },
+
+    /// Display the active configuration (from disk if present, otherwise defaults).
+    Show,
+
+    /// Print the resolved configuration file path.
+    Path,
+}
+
+/// CLI value enum mirroring [`SearchMode`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum SearchModeArg {
+    /// Hybrid search across all indexed signals.
+    All,
+    /// Visual similarity mode.
+    Visual,
+    /// Text semantic and BM25 mode.
+    Text,
+    /// Restrict results to link items.
+    Links,
+}
+
+impl From<SearchModeArg> for SearchMode {
+    fn from(value: SearchModeArg) -> Self {
+        match value {
+            SearchModeArg::All => Self::All,
+            SearchModeArg::Visual => Self::Visual,
+            SearchModeArg::Text => Self::Text,
+            SearchModeArg::Links => Self::Links,
+        }
+    }
+}
+
+/// CLI value enum mirroring [`ItemKind`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum ItemKindArg {
+    /// Local file item.
+    File,
+    /// Bookmarked or captured URL.
+    Link,
+    /// Free-form text note.
+    Note,
+    /// Calendar event.
+    Event,
+}
+
+impl From<ItemKindArg> for ItemKind {
+    fn from(value: ItemKindArg) -> Self {
+        match value {
+            ItemKindArg::File => Self::File,
+            ItemKindArg::Link => Self::Link,
+            ItemKindArg::Note => Self::Note,
+            ItemKindArg::Event => Self::Event,
+        }
+    }
+}
+
+/// CLI value enum mirroring [`ItemStatus`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum ItemStatusArg {
+    /// Download still changing size/mtime.
+    Stabilizing,
+    /// Queued for GPU VLM enrichment.
+    QueuedVlm,
+    /// Waiting for cooling period completion.
+    Cooling,
+    /// Waiting for user review.
+    NeedsReview,
+    /// Organized in the library.
+    Archived,
+    /// Exact duplicate in quarantine.
+    Duplicate,
+    /// Ignored by user or rule.
+    Ignored,
+    /// File missing from disk.
+    Missing,
+}
+
+impl From<ItemStatusArg> for ItemStatus {
+    fn from(value: ItemStatusArg) -> Self {
+        match value {
+            ItemStatusArg::Stabilizing => Self::Stabilizing,
+            ItemStatusArg::QueuedVlm => Self::QueuedVlm,
+            ItemStatusArg::Cooling => Self::Cooling,
+            ItemStatusArg::NeedsReview => Self::NeedsReview,
+            ItemStatusArg::Archived => Self::Archived,
+            ItemStatusArg::Duplicate => Self::Duplicate,
+            ItemStatusArg::Ignored => Self::Ignored,
+            ItemStatusArg::Missing => Self::Missing,
+        }
+    }
+}

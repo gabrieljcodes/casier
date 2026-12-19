@@ -1,20 +1,22 @@
 [workspace]
 resolver = "2"
-# Marco 1 adds "crates/casierd" and "crates/casier-cli"
 members = [
     "crates/casier-protocol",
     "crates/casier-core",
+    "crates/casierd",
+    "crates/casier-cli",
 ]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.88"
 license = "AGPL-3.0"
 authors = ["gabrieljcodes"]
 
 [workspace.dependencies]
 casier-protocol = { path = "crates/casier-protocol" }
+casier-core = { path = "crates/casier-core" }
 
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
@@ -26,6 +28,26 @@ tracing = "0.1"
 chrono = "0.4"
 url = "2.5"
 tempfile = "3"
+
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal", "sync", "time", "fs", "io-util"] }
+tokio-stream = { version = "0.1", features = ["sync"] }
+futures-util = "0.3"
+axum = { version = "0.8", features = ["json", "tokio", "http1", "query"] }
+tower = "0.5"
+http = "1"
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util = "0.1"
+bytes = "1"
+blake3 = "1"
+infer = "0.19"
+xattr = "1"
+notify = "8"
+globset = "0.4"
+libc = "0.2"
+clap = { version = "4", features = ["derive"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+getrandom = "0.3"
 
 [workspace.lints.clippy]
 pedantic = { level = "warn", priority = -1 }
