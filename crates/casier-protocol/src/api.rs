@@ -1,0 +1,437 @@
+//! Request, response, telemetry, error, and SSE DTOs for `/v1/*` daemon routes.
+
+use std::fmt;
+use std::str::FromStr;
+
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use crate::domain::{
+    EventEntry, FileEntry, GpuState, Item, ItemKind, ItemRelation, ItemStatus, ItemVectorMeta,
+    JobKind, JobStatus, LedgerOp, SearchMode, TagAssignment,
+};
+use crate::error::ProtocolError;
+
+/// Canonical API error code returned by daemon routes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorCode {
+    /// Request syntax or parameter validation failed.
+    BadRequest,
+    /// Semantic validation failed on a payload or config value.
+    ValidationFailed,
+    /// Requested resource does not exist.
+    NotFound,
+    /// Operation conflicts with current item or job state.
+    Conflict,
+    /// GPU scheduler is busy with an external process or VRAM floor.
+    GpuBusy,
+    /// Required dependency or subsystem is unavailable.
+    Unavailable,
+    /// Unexpected internal error.
+    Internal,
+}
+
+impl ErrorCode {
+    /// Returns the canonical `snake_case` identifier.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::BadRequest => "bad_request",
+            Self::ValidationFailed => "validation_failed",
+            Self::NotFound => "not_found",
+            Self::Conflict => "conflict",
+            Self::GpuBusy => "gpu_busy",
+            Self::Unavailable => "unavailable",
+            Self::Internal => "internal",
+        }
+    }
+}
+
+impl fmt::Display for ErrorCode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for ErrorCode {
+    type Err = ProtocolError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "bad_request" => Ok(Self::BadRequest),
+            "validation_failed" => Ok(Self::ValidationFailed),
+            "not_found" => Ok(Self::NotFound),
+            "conflict" => Ok(Self::Conflict),
+            "gpu_busy" => Ok(Self::GpuBusy),
+            "unavailable" => Ok(Self::Unavailable),
+            "internal" => Ok(Self::Internal),
+            other => Err(ProtocolError::InvalidEnumValue {
+                enum_name: "ErrorCode",
+                value: other.to_owned(),
+            }),
+        }
+    }
+}
+
+/// Structured error envelope returned by `/v1/*` routes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApiError {
+    /// Machine-readable error code.
+    pub code: ErrorCode,
+    /// Human-readable error message.
+    pub message: String,
+    /// Optional structured context.
+    #[serde(default)]
+    pub details: Option<serde_json::Value>,
+}
+
+/// Live GPU telemetry and scheduler status snapshot.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GpuTelemetry {
+    /// Current GPU scheduler state.
+    pub state: GpuState,
+    /// GPU device name reported by NVML, when available.
+    pub device_name: Option<String>,
+    /// Currently free VRAM in MiB, when available.
+    pub free_vram_mib: Option<u32>,
+    /// Total VRAM in MiB, when available.
+    pub total_vram_mib: Option<u32>,
+    /// Instantaneous GPU utilization percentage, when available.
+    pub util_instant_pct: Option<u8>,
+    /// Moving-average GPU utilization percentage over `util_window_secs`.
+    pub util_avg_pct: Option<f32>,
+    /// Moving-average window length in seconds.
+    pub util_window_secs: u64,
+    /// Configured active VLM profile key.
+    pub active_profile: String,
+    /// Model ID currently loaded in VRAM, if any.
+    pub loaded_model: Option<String>,
+    /// Name of the blocked external process currently occupying the GPU, if any.
+    pub blocked_by_process: Option<String>,
+}
+
+/// Response payload for `GET /v1/status`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StatusResponse {
+    /// Daemon version string.
+    pub version: String,
+    /// Whether `dry_run` mode is active.
+    pub dry_run: bool,
+    /// Daemon uptime in seconds.
+    pub uptime_secs: u64,
+    /// Current GPU telemetry snapshot.
+    pub gpu: GpuTelemetry,
+    /// Number of queued background jobs.
+    pub queued_jobs: u64,
+    /// Number of currently running background jobs.
+    pub running_jobs: u64,
+    /// Number of failed jobs awaiting inspection/retry.
+    pub failed_jobs: u64,
+    /// Total number of tracked items.
+    pub total_items: u64,
+    /// Number of items currently in cooling state.
+    pub cooling_items: u64,
+    /// Number of items awaiting user review.
+    pub needs_review_items: u64,
+}
+
+/// Retrieval channel contributing to a search hit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SearchMatchSource {
+    /// BM25 match from SQLite FTS5.
+    Fts,
+    /// Visual similarity match from `SigLIP` 2.
+    Visual,
+    /// Semantic text similarity match from multilingual-e5-small.
+    Text,
+    /// Exact filter/filename/hash match.
+    Exact,
+    /// Combined via Reciprocal Rank Fusion.
+    Hybrid,
+}
+
+impl SearchMatchSource {
+    /// Returns the canonical `snake_case` identifier.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Fts => "fts",
+            Self::Visual => "visual",
+            Self::Text => "text",
+            Self::Exact => "exact",
+            Self::Hybrid => "hybrid",
+        }
+    }
+}
+
+impl fmt::Display for SearchMatchSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for SearchMatchSource {
+    type Err = ProtocolError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "fts" => Ok(Self::Fts),
+            "visual" => Ok(Self::Visual),
+            "text" => Ok(Self::Text),
+            "exact" => Ok(Self::Exact),
+            "hybrid" => Ok(Self::Hybrid),
+            other => Err(ProtocolError::InvalidEnumValue {
+                enum_name: "SearchMatchSource",
+                value: other.to_owned(),
+            }),
+        }
+    }
+}
+
+/// Default result limit for [`SearchQuery`].
+const fn default_search_limit() -> usize {
+    30
+}
+
+/// Query payload for `GET /v1/search` or `POST /v1/search`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchQuery {
+    /// Free-text or multimodal query string.
+    pub q: String,
+    /// Retrieval mode (`all`, `visual`, `text`, `links`).
+    #[serde(default)]
+    pub mode: SearchMode,
+    /// Optional filter by item kind.
+    #[serde(default)]
+    pub kind: Option<ItemKind>,
+    /// Optional filter by item status.
+    #[serde(default)]
+    pub status: Option<ItemStatus>,
+    /// Optional filter by category slug.
+    #[serde(default)]
+    pub category_slug: Option<String>,
+    /// Optional filter by canonical tag slug.
+    #[serde(default)]
+    pub tag: Option<String>,
+    /// Maximum hits to return.
+    #[serde(default = "default_search_limit")]
+    pub limit: usize,
+    /// Optional opaque pagination cursor.
+    #[serde(default)]
+    pub cursor: Option<String>,
+}
+
+/// Single ranked search hit returned by `/v1/search`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SearchHit {
+    /// Core item row.
+    pub item: Item,
+    /// Attached file metadata for file items.
+    pub file: Option<FileEntry>,
+    /// Canonical tag slugs attached to this item.
+    pub tags: Vec<String>,
+    /// Final fused or channel score.
+    pub score: f32,
+    /// Retrieval sources contributing to this hit.
+    pub sources: Vec<SearchMatchSource>,
+    /// Optional highlighted excerpt snippet.
+    pub snippet: Option<String>,
+}
+
+/// Response payload for `/v1/search`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SearchResponse {
+    /// Echoed raw query string.
+    pub query: String,
+    /// Mode used to execute the search.
+    pub mode: SearchMode,
+    /// Ranked hits.
+    pub hits: Vec<SearchHit>,
+    /// Number of hits returned in this page.
+    pub total_returned: usize,
+    /// Optional cursor for fetching the next page.
+    pub next_cursor: Option<String>,
+    /// Query latency in milliseconds.
+    pub took_ms: u64,
+}
+
+/// Detailed item payload returned by `GET /v1/items/{id}`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ItemDetail {
+    /// Core item record.
+    pub item: Item,
+    /// File metadata when `item.kind == ItemKind::File`.
+    pub file: Option<FileEntry>,
+    /// Calendar event metadata when `item.kind == ItemKind::Event`.
+    pub event: Option<EventEntry>,
+    /// Assigned tags with provenance.
+    pub tags: Vec<TagAssignment>,
+    /// Stored embedding vector metadata (without raw `f16` bytes).
+    pub vectors: Vec<ItemVectorMeta>,
+    /// Outgoing semantic, duplicate, or user relations.
+    pub relations: Vec<ItemRelation>,
+    /// Reversible filesystem ledger history for this item.
+    pub ledger_ops: Vec<LedgerOp>,
+}
+
+/// Optional calendar event metadata supplied via [`InboxRequest`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EventInput {
+    /// Start timestamp in Unix epoch seconds (UTC).
+    pub dtstart_utc: i64,
+    /// Optional end timestamp in Unix epoch seconds (UTC).
+    #[serde(default)]
+    pub dtend_utc: Option<i64>,
+    /// IANA timezone identifier.
+    pub timezone: String,
+    /// Whether this event spans the entire day.
+    #[serde(default)]
+    pub all_day: bool,
+    /// Optional location string.
+    #[serde(default)]
+    pub location: Option<String>,
+    /// Optional RFC 5545 recurrence rule.
+    #[serde(default)]
+    pub rrule: Option<String>,
+}
+
+/// Request payload for `POST /v1/inbox` (notes, links, events).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InboxRequest {
+    /// Kind of inbox entry (`note`, `link`, or `event`).
+    pub kind: ItemKind,
+    /// Optional explicit title; derived from content if omitted.
+    #[serde(default)]
+    pub title: Option<String>,
+    /// Main text body or note content.
+    #[serde(default)]
+    pub body_text: String,
+    /// Source URL for link entries.
+    #[serde(default)]
+    pub origin_url: Option<String>,
+    /// Initial tags to attach.
+    #[serde(default)]
+    pub tags: Vec<String>,
+    /// Optional explicit category slug.
+    #[serde(default)]
+    pub category_slug: Option<String>,
+    /// Schedule details when `kind == ItemKind::Event`.
+    #[serde(default)]
+    pub event: Option<EventInput>,
+}
+
+/// Request payload for `POST /v1/ingest` (registering a local file).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IngestRequest {
+    /// Absolute path to the file on disk.
+    pub path: String,
+    /// Optional download origin URL captured externally.
+    #[serde(default)]
+    pub origin_url: Option<String>,
+    /// Optional referring page URL.
+    #[serde(default)]
+    pub referrer_url: Option<String>,
+    /// Optional suggested canonical filename.
+    #[serde(default)]
+    pub suggested_filename: Option<String>,
+    /// Optional initial tags to attach.
+    #[serde(default)]
+    pub tags: Vec<String>,
+    /// Optional initial category slug hint.
+    #[serde(default)]
+    pub category_slug: Option<String>,
+}
+
+/// Request payload for `POST /v1/items/{id}/move`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MoveRequest {
+    /// Target category slug.
+    pub category_slug: String,
+    /// Optional replacement filename.
+    #[serde(default)]
+    pub new_filename: Option<String>,
+    /// Optional user note stored for routing feedback.
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+/// Request payload for `POST /v1/items/{id}/pin`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PinRequest {
+    /// Desired pinned state.
+    pub pinned: bool,
+}
+
+/// Request payload for `POST /v1/undo`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UndoRequest {
+    /// Specific ledger batch to revert; when `None`, reverts the most recent active batch.
+    #[serde(default)]
+    pub batch_id: Option<Uuid>,
+}
+
+/// Response payload for `POST /v1/undo`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UndoResponse {
+    /// Batch ID that was reverted.
+    pub batch_id: Uuid,
+    /// Number of ledger operations successfully reverted.
+    pub reverted_ops: usize,
+    /// Item IDs affected by the rollback.
+    pub affected_items: Vec<Uuid>,
+}
+
+/// Server-Sent Event payload emitted on `GET /v1/events`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "event", content = "data", rename_all = "snake_case")]
+pub enum SseEvent {
+    /// A new item was inserted.
+    ItemCreated {
+        /// New item `UUIDv7`.
+        item_id: Uuid,
+        /// Item kind.
+        kind: ItemKind,
+    },
+    /// An existing item changed state or metadata.
+    ItemUpdated {
+        /// Updated item `UUIDv7`.
+        item_id: Uuid,
+        /// Latest status.
+        status: ItemStatus,
+    },
+    /// An item was deleted.
+    ItemDeleted {
+        /// Deleted item `UUIDv7`.
+        item_id: Uuid,
+    },
+    /// A background job transitioned status.
+    JobUpdated {
+        /// Job row ID.
+        job_id: i64,
+        /// Target item `UUIDv7`.
+        item_id: Uuid,
+        /// Job kind.
+        kind: JobKind,
+        /// Latest job status.
+        status: JobStatus,
+    },
+    /// GPU telemetry or scheduler state changed.
+    GpuStateChanged {
+        /// Updated telemetry snapshot.
+        telemetry: GpuTelemetry,
+    },
+    /// A ledger batch was undone.
+    LedgerUndone {
+        /// Reverted batch ID.
+        batch_id: Uuid,
+        /// Count of reverted operations.
+        reverted_ops: usize,
+    },
+    /// Periodic keep-alive tick.
+    Heartbeat {
+        /// Unix epoch timestamp in seconds.
+        ts: i64,
+    },
+}

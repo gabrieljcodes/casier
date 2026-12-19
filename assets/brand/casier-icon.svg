@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="casier icon">
+  <title>casier</title>
+  <!-- Outer Swiss container (4px radius, 1px hairline border) -->
+  <rect x="0.5" y="0.5" width="63" height="63" rx="4" fill="#09090B" stroke="#222228" stroke-width="1"/>
+  <!-- 3x3 archival drawer grid: margin 9, cell 14, gap 2, 1px hairlines -->
+  <!-- Row 1 -->
+  <rect x="9.5" y="9.5" width="13" height="13" rx="1" fill="#16161A" stroke="#222228" stroke-width="1"/>
+  <rect x="25.5" y="9.5" width="13" height="13" rx="1" fill="#16161A" stroke="#222228" stroke-width="1"/>
+  <rect x="41.5" y="9.5" width="13" height="13" rx="1" fill="#16161A" stroke="#222228" stroke-width="1"/>
+  <!-- Row 2 -->
+  <rect x="9.5" y="25.5" width="13" height="13" rx="1" fill="#16161A" stroke="#222228" stroke-width="1"/>
+  <rect x="25.5" y="25.5" width="13" height="13" rx="1" fill="#16161A" stroke="#222228" stroke-width="1"/>
+  <!-- Row 2, Column 3 (1-indexed): canonical archival brass/amber cell -->
+  <rect x="41.5" y="25.5" width="13" height="13" rx="1" fill="#F59E0B" stroke="#F59E0B" stroke-width="1"/>
+  <!-- Row 3 -->
+  <rect x="9.5" y="41.5" width="13" height="13" rx="1" fill="#16161A" stroke="#222228" stroke-width="1"/>
+  <rect x="25.5" y="41.5" width="13" height="13" rx="1" fill="#16161A" stroke="#222228" stroke-width="1"/>
+  <rect x="41.5" y="41.5" width="13" height="13" rx="1" fill="#16161A" stroke="#222228" stroke-width="1"/>
+</svg>

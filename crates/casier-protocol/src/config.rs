@@ -1,0 +1,1008 @@
+//! Declarative TOML configuration, validation, and path expansion helpers.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::ProtocolError;
+
+/// Top-level `casier` configuration loaded from TOML.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CasierConfig {
+    /// General runtime preferences.
+    pub general: GeneralConfig,
+    /// Filesystem locations used by the daemon and mirrors.
+    pub paths: PathsConfig,
+    /// Download triage, cooling, and quarantine policies.
+    pub organizer: OrganizerConfig,
+    /// Configured library categories.
+    pub categories: Vec<CategoryConfig>,
+    /// CPU-only embedding and optional OCR configuration.
+    pub ai_cpu: AiCpuConfig,
+    /// Preemptible local GPU VLM scheduler configuration.
+    pub ai_gpu: AiGpuConfig,
+    /// Mirroring mode configuration.
+    pub mirror: MirrorConfig,
+    /// Local daemon IPC/HTTP server settings.
+    pub server: ServerConfig,
+}
+
+impl Default for CasierConfig {
+    fn default() -> Self {
+        Self {
+            general: GeneralConfig::default(),
+            paths: PathsConfig::default(),
+            organizer: OrganizerConfig::default(),
+            categories: default_categories(),
+            ai_cpu: AiCpuConfig::default(),
+            ai_gpu: AiGpuConfig::default(),
+            mirror: MirrorConfig::default(),
+            server: ServerConfig::default(),
+        }
+    }
+}
+
+impl CasierConfig {
+    /// Parses a TOML configuration string and validates every section.
+    ///
+    /// # Errors
+    /// Returns [`ProtocolError::TomlParse`] on syntax/type errors or
+    /// [`ProtocolError::Validation`] if semantic constraints fail.
+    pub fn from_toml_str(input: &str) -> Result<Self, ProtocolError> {
+        let cfg: Self =
+            toml::from_str(input).map_err(|err| ProtocolError::TomlParse(err.to_string()))?;
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    /// Serializes this configuration to a formatted TOML string.
+    ///
+    /// # Errors
+    /// Returns [`ProtocolError::TomlSerialize`] if serialization fails.
+    pub fn to_toml_string(&self) -> Result<String, ProtocolError> {
+        toml::to_string_pretty(self).map_err(|err| ProtocolError::TomlSerialize(err.to_string()))
+    }
+
+    /// Validates all configuration invariants.
+    ///
+    /// # Errors
+    /// Returns [`ProtocolError::Validation`] describing the first violated rule.
+    pub fn validate(&self) -> Result<(), ProtocolError> {
+        self.general.validate()?;
+        self.paths.validate()?;
+        self.organizer.validate()?;
+        validate_categories(&self.categories)?;
+        self.ai_cpu.validate()?;
+        self.ai_gpu.validate()?;
+        self.server.validate()?;
+        Ok(())
+    }
+}
+
+/// General runtime preferences.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GeneralConfig {
+    /// When `true`, record planned moves without mutating files on disk.
+    pub dry_run: bool,
+    /// Log level filter (e.g. `"info"`, `"debug"`).
+    pub log_level: String,
+    /// Language used for auto-generated filenames of generic downloads.
+    pub rename_language: String,
+    /// Language used for the canonical tag vocabulary.
+    pub tags_language: String,
+}
+
+impl Default for GeneralConfig {
+    fn default() -> Self {
+        Self {
+            dry_run: false,
+            log_level: "info".to_owned(),
+            rename_language: "en".to_owned(),
+            tags_language: "en".to_owned(),
+        }
+    }
+}
+
+impl GeneralConfig {
+    fn validate(&self) -> Result<(), ProtocolError> {
+        require_non_empty("general.log_level", &self.log_level)?;
+        require_non_empty("general.rename_language", &self.rename_language)?;
+        require_non_empty("general.tags_language", &self.tags_language)?;
+        Ok(())
+    }
+}
+
+/// Filesystem paths used by `casier`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PathsConfig {
+    /// Watched downloads directory.
+    pub downloads_dir: PathBuf,
+    /// Root destination library directory (XDG personal dirs stay untouched).
+    pub library_dir: PathBuf,
+    /// View directory holding TTL-bounded symlinks to recent downloads.
+    pub recent_symlinks_dir: PathBuf,
+    /// Reversible quarantine directory for exact `BLAKE3` duplicates.
+    pub quarantine_dir: PathBuf,
+    /// Unidirectional Markdown mirror directory (`SQLite -> .md`).
+    pub notes_mirror_dir: PathBuf,
+    /// `vdir` directory storing exported `.ics` calendar events.
+    pub events_ics_dir: PathBuf,
+    /// Primary SQLite database path.
+    pub db_path: PathBuf,
+    /// Cache directory for thumbnails and derived artifacts.
+    pub cache_dir: PathBuf,
+    /// Directory storing downloaded ONNX and GGUF model files.
+    pub models_dir: PathBuf,
+}
+
+impl Default for PathsConfig {
+    fn default() -> Self {
+        Self {
+            downloads_dir: PathBuf::from("~/Downloads"),
+            library_dir: PathBuf::from("~/Biblioteca"),
+            recent_symlinks_dir: PathBuf::from("~/Downloads/Recentes"),
+            quarantine_dir: PathBuf::from("~/.local/share/casier/quarantine"),
+            notes_mirror_dir: PathBuf::from("~/Biblioteca/Notas & Links"),
+            events_ics_dir: PathBuf::from("~/Biblioteca/Compromissos"),
+            db_path: PathBuf::from("~/.local/share/casier/casier.db"),
+            cache_dir: PathBuf::from("~/.cache/casier"),
+            models_dir: PathBuf::from("~/.local/share/casier/models"),
+        }
+    }
+}
+
+impl PathsConfig {
+    fn validate(&self) -> Result<(), ProtocolError> {
+        require_non_empty_path("paths.downloads_dir", &self.downloads_dir)?;
+        require_non_empty_path("paths.library_dir", &self.library_dir)?;
+        require_non_empty_path("paths.recent_symlinks_dir", &self.recent_symlinks_dir)?;
+        require_non_empty_path("paths.quarantine_dir", &self.quarantine_dir)?;
+        require_non_empty_path("paths.notes_mirror_dir", &self.notes_mirror_dir)?;
+        require_non_empty_path("paths.events_ics_dir", &self.events_ics_dir)?;
+        require_non_empty_path("paths.db_path", &self.db_path)?;
+        require_non_empty_path("paths.cache_dir", &self.cache_dir)?;
+        require_non_empty_path("paths.models_dir", &self.models_dir)?;
+        Ok(())
+    }
+
+    /// Expands `~` and `$VAR` / `${VAR}` placeholders in all paths using process env.
+    ///
+    /// # Errors
+    /// Returns [`ProtocolError::MissingEnvVar`] or [`ProtocolError::InvalidPath`]
+    /// if any path fails expansion.
+    pub fn expand_all(&self) -> Result<Self, ProtocolError> {
+        self.expand_all_with_lookup(|var| std::env::var(var).ok())
+    }
+
+    /// Expands all paths using a caller-supplied environment lookup function.
+    ///
+    /// # Errors
+    /// Returns [`ProtocolError::MissingEnvVar`] or [`ProtocolError::InvalidPath`]
+    /// if any path fails expansion.
+    pub fn expand_all_with_lookup(
+        &self,
+        lookup: impl Fn(&str) -> Option<String>,
+    ) -> Result<Self, ProtocolError> {
+        Ok(Self {
+            downloads_dir: expand_path_with_lookup(&self.downloads_dir, &lookup)?,
+            library_dir: expand_path_with_lookup(&self.library_dir, &lookup)?,
+            recent_symlinks_dir: expand_path_with_lookup(&self.recent_symlinks_dir, &lookup)?,
+            quarantine_dir: expand_path_with_lookup(&self.quarantine_dir, &lookup)?,
+            notes_mirror_dir: expand_path_with_lookup(&self.notes_mirror_dir, &lookup)?,
+            events_ics_dir: expand_path_with_lookup(&self.events_ics_dir, &lookup)?,
+            db_path: expand_path_with_lookup(&self.db_path, &lookup)?,
+            cache_dir: expand_path_with_lookup(&self.cache_dir, &lookup)?,
+            models_dir: expand_path_with_lookup(&self.models_dir, &lookup)?,
+        })
+    }
+}
+
+/// Download organizer rules and retention thresholds.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OrganizerConfig {
+    /// Seconds to keep classified downloads in place before moving.
+    pub cooling_period_secs: u64,
+    /// Minimum confidence in `(0.0, 1.0]` required for automatic moves.
+    pub min_confidence_to_move: f32,
+    /// Maximum age in days for symlinks kept in `recent_symlinks_dir`.
+    pub recent_ttl_days: u32,
+    /// Maximum number of symlinks retained in `recent_symlinks_dir`.
+    pub recent_max_symlinks: usize,
+    /// Optional retention window in days before quarantined duplicates may be pruned.
+    pub quarantine_ttl_days: Option<u32>,
+    /// Only auto-rename files whose original name looks generic/hashed.
+    pub rename_generic_only: bool,
+    /// Glob patterns ignored by the downloads watcher.
+    pub ignore_globs: Vec<String>,
+}
+
+impl Default for OrganizerConfig {
+    fn default() -> Self {
+        Self {
+            cooling_period_secs: 600,
+            min_confidence_to_move: 0.78,
+            recent_ttl_days: 7,
+            recent_max_symlinks: 60,
+            quarantine_ttl_days: None,
+            rename_generic_only: true,
+            ignore_globs: vec![
+                ".*".to_owned(),
+                "*.part".to_owned(),
+                "*.crdownload".to_owned(),
+                "*.download".to_owned(),
+                "*.opdownload".to_owned(),
+                "*.tmp".to_owned(),
+            ],
+        }
+    }
+}
+
+impl OrganizerConfig {
+    fn validate(&self) -> Result<(), ProtocolError> {
+        if !self.min_confidence_to_move.is_finite()
+            || self.min_confidence_to_move <= 0.0
+            || self.min_confidence_to_move > 1.0
+        {
+            return Err(ProtocolError::validation(
+                "organizer.min_confidence_to_move",
+                "must be finite and in (0.0, 1.0]",
+            ));
+        }
+        if self.recent_max_symlinks == 0 {
+            return Err(ProtocolError::validation(
+                "organizer.recent_max_symlinks",
+                "must be greater than 0",
+            ));
+        }
+        if self.quarantine_ttl_days == Some(0) {
+            return Err(ProtocolError::validation(
+                "organizer.quarantine_ttl_days",
+                "must be greater than 0 when set",
+            ));
+        }
+        for (idx, glob) in self.ignore_globs.iter().enumerate() {
+            validate_glob(&format!("organizer.ignore_globs[{idx}]"), glob)?;
+        }
+        Ok(())
+    }
+}
+
+/// Destination library category definition.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CategoryConfig {
+    /// Strict lowercase identifier matching `[a-z0-9-]+`.
+    pub slug: String,
+    /// Folder name created under `paths.library_dir` when `path_override` is unset.
+    pub folder: String,
+    /// English description injected into routing prompts.
+    pub description: String,
+    /// Optional explicit directory overriding `paths.library_dir/<folder>`.
+    #[serde(default)]
+    pub path_override: Option<PathBuf>,
+    /// Lowercase extensions (without leading dot) routed deterministically.
+    #[serde(default)]
+    pub deterministic_exts: Vec<String>,
+}
+
+impl CategoryConfig {
+    /// Resolves the destination directory for this category.
+    #[must_use]
+    pub fn resolved_dir(&self, library_dir: &Path) -> PathBuf {
+        self.path_override
+            .clone()
+            .unwrap_or_else(|| library_dir.join(&self.folder))
+    }
+}
+
+/// Returns the default library categories for `casier`.
+#[must_use]
+pub fn default_categories() -> Vec<CategoryConfig> {
+    vec![
+        CategoryConfig {
+            slug: "references-visual".to_owned(),
+            folder: "Referências Visuais".to_owned(),
+            description: "Visual inspiration, concept art, design references, and screenshots"
+                .to_owned(),
+            path_override: None,
+            deterministic_exts: vec_strings(&["psd", "kra", "xcf", "clip", "fig", "aseprite"]),
+        },
+        CategoryConfig {
+            slug: "videos-clips".to_owned(),
+            folder: "Vídeos & Clipes".to_owned(),
+            description: "Videos, screen recordings, animations, and short clips".to_owned(),
+            path_override: None,
+            deterministic_exts: vec_strings(&["mp4", "mkv", "webm", "mov", "avi", "m4v"]),
+        },
+        CategoryConfig {
+            slug: "documents-pdfs".to_owned(),
+            folder: "Documentos & PDFs".to_owned(),
+            description: "Documents, PDFs, papers, ebooks, spreadsheets, and slides".to_owned(),
+            path_override: None,
+            deterministic_exts: vec_strings(&[
+                "pdf", "doc", "docx", "odt", "rtf", "epub", "pptx", "xlsx", "csv",
+            ]),
+        },
+        CategoryConfig {
+            slug: "code-assets".to_owned(),
+            folder: "Código & Ativos".to_owned(),
+            description: "Source code, configuration files, fonts, shaders, and 3D assets"
+                .to_owned(),
+            path_override: None,
+            deterministic_exts: vec_strings(&[
+                "rs", "py", "ts", "tsx", "js", "jsx", "go", "c", "cpp", "h", "hpp", "toml", "yaml",
+                "yml", "json", "nix", "sh", "sql", "wasm", "ttf", "otf", "woff2", "blend", "glb",
+                "gltf", "obj",
+            ]),
+        },
+        CategoryConfig {
+            slug: "installers-archives".to_owned(),
+            folder: "Instaladores & Pacotes".to_owned(),
+            description: "Archives, disk images, packages, and executable installers".to_owned(),
+            path_override: None,
+            deterministic_exts: vec_strings(&[
+                "zip", "tar", "gz", "xz", "zst", "bz2", "7z", "rar", "appimage", "deb", "rpm",
+                "iso", "flatpak", "whl",
+            ]),
+        },
+    ]
+}
+
+fn validate_categories(categories: &[CategoryConfig]) -> Result<(), ProtocolError> {
+    if categories.is_empty() {
+        return Err(ProtocolError::validation(
+            "categories",
+            "must define at least one category",
+        ));
+    }
+    let mut seen = BTreeSet::new();
+    for (idx, cat) in categories.iter().enumerate() {
+        let prefix = format!("categories[{idx}]");
+        validate_slug(&format!("{prefix}.slug"), &cat.slug)?;
+        if !seen.insert(cat.slug.as_str()) {
+            return Err(ProtocolError::validation(
+                format!("{prefix}.slug"),
+                format!("duplicate category slug `{}`", cat.slug),
+            ));
+        }
+        require_non_empty(&format!("{prefix}.folder"), &cat.folder)?;
+        if cat.folder.contains('/') || cat.folder.contains('\\') || cat.folder == ".." {
+            return Err(ProtocolError::validation(
+                format!("{prefix}.folder"),
+                "must be a single directory name without path separators or `..`",
+            ));
+        }
+        require_non_empty(&format!("{prefix}.description"), &cat.description)?;
+        if let Some(override_path) = &cat.path_override {
+            require_non_empty_path(&format!("{prefix}.path_override"), override_path)?;
+        }
+        for (ext_idx, ext) in cat.deterministic_exts.iter().enumerate() {
+            if ext.is_empty()
+                || ext.starts_with('.')
+                || !ext
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+            {
+                return Err(ProtocolError::validation(
+                    format!("{prefix}.deterministic_exts[{ext_idx}]"),
+                    "must be lowercase ASCII alphanumeric without a leading dot",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Optional CPU `tesseract` OCR configuration for Tier 1 image/screenshot extraction.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OcrConfig {
+    /// Whether Tier 1 CPU OCR runs on images and screenshots.
+    pub enabled: bool,
+    /// Tesseract traineddata language codes (default EN + PT-BR).
+    pub languages: Vec<String>,
+    /// Maximum edge length in pixels before downscaling prior to OCR.
+    pub max_image_edge_px: u32,
+}
+
+impl Default for OcrConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            languages: vec_strings(&["eng", "por"]),
+            max_image_edge_px: 2048,
+        }
+    }
+}
+
+impl OcrConfig {
+    fn validate(&self) -> Result<(), ProtocolError> {
+        if self.enabled && self.languages.is_empty() {
+            return Err(ProtocolError::validation(
+                "ai_cpu.ocr.languages",
+                "must contain at least one language when OCR is enabled",
+            ));
+        }
+        for (idx, lang) in self.languages.iter().enumerate() {
+            if lang.is_empty() || !lang.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                return Err(ProtocolError::validation(
+                    format!("ai_cpu.ocr.languages[{idx}]"),
+                    "must be non-empty ASCII alphanumeric or `_`",
+                ));
+            }
+        }
+        if self.max_image_edge_px < 64 {
+            return Err(ProtocolError::validation(
+                "ai_cpu.ocr.max_image_edge_px",
+                "must be at least 64 pixels",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// CPU-only embedding and OCR pipeline configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AiCpuConfig {
+    /// Visual embedding model identifier.
+    pub visual_model: String,
+    /// Text embedding model identifier.
+    pub text_model: String,
+    /// Seconds of inactivity before unloading ONNX CPU sessions.
+    pub idle_unload_secs: u64,
+    /// Intra-op thread count for ONNX Runtime.
+    pub intra_op_threads: usize,
+    /// Lightweight CPU OCR configuration (`tesseract`).
+    pub ocr: OcrConfig,
+}
+
+impl Default for AiCpuConfig {
+    fn default() -> Self {
+        Self {
+            visual_model: "siglip2-base-patch16-256".to_owned(),
+            text_model: "multilingual-e5-small".to_owned(),
+            idle_unload_secs: 300,
+            intra_op_threads: 4,
+            ocr: OcrConfig::default(),
+        }
+    }
+}
+
+impl AiCpuConfig {
+    fn validate(&self) -> Result<(), ProtocolError> {
+        require_non_empty("ai_cpu.visual_model", &self.visual_model)?;
+        require_non_empty("ai_cpu.text_model", &self.text_model)?;
+        if self.intra_op_threads == 0 {
+            return Err(ProtocolError::validation(
+                "ai_cpu.intra_op_threads",
+                "must be greater than 0",
+            ));
+        }
+        self.ocr.validate()?;
+        Ok(())
+    }
+}
+
+/// Ready-to-use local VLM profile invoked via `llama-server`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VlmProfile {
+    /// Model family identifier (e.g. `"Qwen3-VL-4B"` or `"Qwen3-VL-8B"` / `"Qwen3.5-9B"`).
+    pub model_id: String,
+    /// Primary GGUF quantization (e.g. `"Q5_K_M"` or `"Q4_K_M"`).
+    pub quantization: String,
+    /// Multimodal projector (`mmproj`) quantization (`"Q8_0"` to save VRAM).
+    pub mmproj_quantization: String,
+    /// Minimum free VRAM (MiB) required before launching this profile.
+    pub required_free_vram_mib: u32,
+    /// Context length passed as `-c`.
+    pub ctx_size: u32,
+    /// Whether flash attention (`-fa`) is enabled.
+    pub flash_attn: bool,
+    /// Key KV cache quantization passed as `-ctk`.
+    pub cache_type_k: String,
+    /// Value KV cache quantization passed as `-ctv`.
+    pub cache_type_v: String,
+    /// Parallel slot count passed as `-np`.
+    pub parallel: u32,
+    /// Optional local GGUF model path overriding `casier models pull`.
+    #[serde(default)]
+    pub model_path_override: Option<PathBuf>,
+    /// Optional local `mmproj` GGUF path overriding `casier models pull`.
+    #[serde(default)]
+    pub mmproj_path_override: Option<PathBuf>,
+}
+
+/// Returns the default VLM profiles tuned for an 8 GiB RTX 4060.
+#[must_use]
+pub fn default_vlm_profiles() -> BTreeMap<String, VlmProfile> {
+    let mut profiles = BTreeMap::new();
+    // Light/safe profile: Qwen3-VL-4B (Q5_K_M / Q4_K_M) + Q8_0 mmproj.
+    profiles.insert(
+        "fast".to_owned(),
+        VlmProfile {
+            model_id: "Qwen3-VL-4B".to_owned(),
+            quantization: "Q5_K_M".to_owned(),
+            mmproj_quantization: "Q8_0".to_owned(),
+            required_free_vram_mib: 4200,
+            ctx_size: 4096,
+            flash_attn: true,
+            cache_type_k: "q8_0".to_owned(),
+            cache_type_v: "q8_0".to_owned(),
+            parallel: 1,
+            model_path_override: None,
+            mmproj_path_override: None,
+        },
+    );
+    // Quality profile: Qwen3-VL-8B (or Qwen3.5-9B override) + Q8_0 mmproj.
+    profiles.insert(
+        "quality".to_owned(),
+        VlmProfile {
+            model_id: "Qwen3-VL-8B".to_owned(),
+            quantization: "Q4_K_M".to_owned(),
+            mmproj_quantization: "Q8_0".to_owned(),
+            required_free_vram_mib: 6600,
+            ctx_size: 4096,
+            flash_attn: true,
+            cache_type_k: "q8_0".to_owned(),
+            cache_type_v: "q8_0".to_owned(),
+            parallel: 1,
+            model_path_override: None,
+            mmproj_path_override: None,
+        },
+    );
+    profiles
+}
+
+/// Preemptible local GPU VLM scheduler configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AiGpuConfig {
+    /// Master toggle for Tier 2 GPU VLM processing.
+    pub enabled: bool,
+    /// Key inside `profiles` selected for inference.
+    pub active_profile: String,
+    /// Path to the `llama-server` executable.
+    pub llama_server_bin: PathBuf,
+    /// Loopback bind address for the managed `llama-server` subprocess.
+    pub bind_addr: String,
+    /// Optional global override replacing the active profile's free VRAM floor (MiB).
+    pub required_free_vram_mib: Option<u32>,
+    /// Emergency free VRAM floor (MiB) triggering immediate preemption.
+    pub emergency_floor_vram_mib: u32,
+    /// Sustained moving-average GPU utilization ceiling (`1..=100`).
+    pub max_gpu_util_avg_pct: u8,
+    /// Moving-average window duration in seconds for GPU utilization hysteresis.
+    pub gpu_util_window_secs: u64,
+    /// Seconds of queue idleness before terminating `llama-server`.
+    pub idle_shutdown_secs: u64,
+    /// Maximum image edge in pixels before resizing for VLM inference.
+    pub max_image_edge_px: u32,
+    /// Process substrings whose presence immediately yields the GPU.
+    pub blocked_gpu_processes: Vec<String>,
+    /// Named VLM profiles ready for selection.
+    pub profiles: BTreeMap<String, VlmProfile>,
+}
+
+impl Default for AiGpuConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            active_profile: "fast".to_owned(),
+            llama_server_bin: PathBuf::from("~/.local/bin/llama-server"),
+            bind_addr: "127.0.0.1:18432".to_owned(),
+            required_free_vram_mib: None,
+            emergency_floor_vram_mib: 550,
+            max_gpu_util_avg_pct: 48,
+            gpu_util_window_secs: 8,
+            idle_shutdown_secs: 60,
+            max_image_edge_px: 1024,
+            blocked_gpu_processes: vec_strings(&[
+                "blender",
+                "resolve",
+                "ollama",
+                "comfyui",
+                "gamescope",
+                "wine64-preloader",
+            ]),
+            profiles: default_vlm_profiles(),
+        }
+    }
+}
+
+impl AiGpuConfig {
+    /// Returns the active [`VlmProfile`].
+    ///
+    /// # Errors
+    /// Returns [`ProtocolError::Validation`] if `active_profile` is missing from `profiles`.
+    pub fn active_vlm_profile(&self) -> Result<&VlmProfile, ProtocolError> {
+        self.profiles.get(&self.active_profile).ok_or_else(|| {
+            ProtocolError::validation(
+                "ai_gpu.active_profile",
+                format!("unknown profile `{}`", self.active_profile),
+            )
+        })
+    }
+
+    /// Returns the effective minimum free VRAM (MiB) required before spawning the VLM.
+    ///
+    /// # Errors
+    /// Returns [`ProtocolError::Validation`] if `active_profile` is missing from `profiles`.
+    pub fn effective_required_free_vram_mib(&self) -> Result<u32, ProtocolError> {
+        if let Some(override_mib) = self.required_free_vram_mib {
+            return Ok(override_mib);
+        }
+        Ok(self.active_vlm_profile()?.required_free_vram_mib)
+    }
+
+    fn validate(&self) -> Result<(), ProtocolError> {
+        require_non_empty_path("ai_gpu.llama_server_bin", &self.llama_server_bin)?;
+        require_non_empty("ai_gpu.bind_addr", &self.bind_addr)?;
+        if self.emergency_floor_vram_mib == 0 {
+            return Err(ProtocolError::validation(
+                "ai_gpu.emergency_floor_vram_mib",
+                "must be greater than 0",
+            ));
+        }
+        if self.max_gpu_util_avg_pct == 0 || self.max_gpu_util_avg_pct > 100 {
+            return Err(ProtocolError::validation(
+                "ai_gpu.max_gpu_util_avg_pct",
+                "must be in 1..=100",
+            ));
+        }
+        if self.gpu_util_window_secs == 0 {
+            return Err(ProtocolError::validation(
+                "ai_gpu.gpu_util_window_secs",
+                "must be greater than 0",
+            ));
+        }
+        if self.max_image_edge_px < 64 {
+            return Err(ProtocolError::validation(
+                "ai_gpu.max_image_edge_px",
+                "must be at least 64 pixels",
+            ));
+        }
+        if let Some(req_mib) = self.required_free_vram_mib {
+            if req_mib <= self.emergency_floor_vram_mib {
+                return Err(ProtocolError::validation(
+                    "ai_gpu.required_free_vram_mib",
+                    "must exceed emergency_floor_vram_mib",
+                ));
+            }
+        }
+        if self.profiles.is_empty() {
+            return Err(ProtocolError::validation(
+                "ai_gpu.profiles",
+                "must define at least one VLM profile",
+            ));
+        }
+        for (name, profile) in &self.profiles {
+            let prefix = format!("ai_gpu.profiles.{name}");
+            validate_slug(&prefix, name)?;
+            require_non_empty(&format!("{prefix}.model_id"), &profile.model_id)?;
+            require_non_empty(&format!("{prefix}.quantization"), &profile.quantization)?;
+            require_non_empty(
+                &format!("{prefix}.mmproj_quantization"),
+                &profile.mmproj_quantization,
+            )?;
+            require_non_empty(&format!("{prefix}.cache_type_k"), &profile.cache_type_k)?;
+            require_non_empty(&format!("{prefix}.cache_type_v"), &profile.cache_type_v)?;
+            if profile.ctx_size < 256 {
+                return Err(ProtocolError::validation(
+                    format!("{prefix}.ctx_size"),
+                    "must be at least 256",
+                ));
+            }
+            if profile.parallel == 0 {
+                return Err(ProtocolError::validation(
+                    format!("{prefix}.parallel"),
+                    "must be at least 1",
+                ));
+            }
+            if profile.required_free_vram_mib <= self.emergency_floor_vram_mib {
+                return Err(ProtocolError::validation(
+                    format!("{prefix}.required_free_vram_mib"),
+                    "must exceed ai_gpu.emergency_floor_vram_mib",
+                ));
+            }
+            if let Some(path) = &profile.model_path_override {
+                require_non_empty_path(&format!("{prefix}.model_path_override"), path)?;
+            }
+            if let Some(path) = &profile.mmproj_path_override {
+                require_non_empty_path(&format!("{prefix}.mmproj_path_override"), path)?;
+            }
+        }
+        let _active = self.active_vlm_profile()?;
+        Ok(())
+    }
+}
+
+/// Direction of the Markdown notes mirror (v1 supports `SQLite -> .md` only).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NotesMirrorMode {
+    /// Export changes strictly from SQLite to `.md` files.
+    #[default]
+    Unidirectional,
+}
+
+/// Configuration for derived filesystem mirrors.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MirrorConfig {
+    /// Synchronization strategy for Markdown notes mirror.
+    pub notes_mode: NotesMirrorMode,
+}
+
+/// Daemon IPC and optional loopback HTTP configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ServerConfig {
+    /// Unix domain socket path for local clients.
+    pub uds_path: PathBuf,
+    /// Optional loopback HTTP listener for browser companion or local UI.
+    pub http_enabled: bool,
+    /// Bind address used when `http_enabled` is `true`.
+    pub http_bind: String,
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        Self {
+            uds_path: PathBuf::from("$XDG_RUNTIME_DIR/casier.sock"),
+            http_enabled: false,
+            http_bind: "127.0.0.1:7842".to_owned(),
+        }
+    }
+}
+
+impl ServerConfig {
+    fn validate(&self) -> Result<(), ProtocolError> {
+        require_non_empty_path("server.uds_path", &self.uds_path)?;
+        if self.http_enabled {
+            require_non_empty("server.http_bind", &self.http_bind)?;
+        }
+        Ok(())
+    }
+}
+
+/// Returns the default `config.toml` path respecting `XDG_CONFIG_HOME` and `HOME`.
+#[must_use]
+pub fn default_config_path() -> PathBuf {
+    default_config_path_with_lookup(|var| std::env::var(var).ok())
+}
+
+/// Returns the default `config.toml` path using a caller-supplied env lookup.
+#[must_use]
+pub fn default_config_path_with_lookup(lookup: impl Fn(&str) -> Option<String>) -> PathBuf {
+    if let Some(xdg) = lookup("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+        return PathBuf::from(xdg).join("casier/config.toml");
+    }
+    if let Some(home) = lookup("HOME").filter(|v| !v.is_empty()) {
+        return PathBuf::from(home).join(".config/casier/config.toml");
+    }
+    PathBuf::from(".config/casier/config.toml")
+}
+
+/// Returns the default daemon UDS path respecting `XDG_RUNTIME_DIR` and `HOME`.
+#[must_use]
+pub fn default_uds_path() -> PathBuf {
+    default_uds_path_with_lookup(|var| std::env::var(var).ok())
+}
+
+/// Returns the default daemon UDS path using a caller-supplied env lookup.
+#[must_use]
+pub fn default_uds_path_with_lookup(lookup: impl Fn(&str) -> Option<String>) -> PathBuf {
+    if let Some(runtime) = lookup("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
+        return PathBuf::from(runtime).join("casier.sock");
+    }
+    if let Some(home) = lookup("HOME").filter(|v| !v.is_empty()) {
+        return PathBuf::from(home).join(".cache/casier/casier.sock");
+    }
+    PathBuf::from("/tmp/casier.sock")
+}
+
+/// Expands leading `~` and `$VAR` / `${VAR}` placeholders using process environment variables.
+///
+/// # Errors
+/// Returns [`ProtocolError::MissingEnvVar`] or [`ProtocolError::InvalidPath`]
+/// when expansion fails.
+pub fn expand_path(path: &Path) -> Result<PathBuf, ProtocolError> {
+    expand_path_with_lookup(path, |var| std::env::var(var).ok())
+}
+
+/// Expands leading `~` and `$VAR` / `${VAR}` placeholders using a custom env lookup.
+///
+/// # Errors
+/// Returns [`ProtocolError::MissingEnvVar`] or [`ProtocolError::InvalidPath`]
+/// when expansion fails.
+pub fn expand_path_with_lookup(
+    path: &Path,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> Result<PathBuf, ProtocolError> {
+    let raw = path.to_str().ok_or_else(|| ProtocolError::InvalidPath {
+        path: path.display().to_string(),
+        reason: "path is not valid UTF-8".to_owned(),
+    })?;
+
+    if raw.is_empty() {
+        return Err(ProtocolError::InvalidPath {
+            path: raw.to_owned(),
+            reason: "path cannot be empty".to_owned(),
+        });
+    }
+
+    let after_tilde = if raw == "~" {
+        lookup_required_var("HOME", raw, &lookup)?
+    } else if let Some(rest) = raw.strip_prefix("~/") {
+        let home = lookup_required_var("HOME", raw, &lookup)?;
+        format!("{}/{rest}", home.trim_end_matches('/'))
+    } else {
+        raw.to_owned()
+    };
+
+    let expanded = expand_env_vars(&after_tilde, raw, &lookup)?;
+    Ok(PathBuf::from(expanded))
+}
+
+fn expand_env_vars(
+    input: &str,
+    original: &str,
+    lookup: &impl Fn(&str) -> Option<String>,
+) -> Result<String, ProtocolError> {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.char_indices().peekable();
+
+    while let Some((_, ch)) = chars.next() {
+        if ch != '$' {
+            out.push(ch);
+            continue;
+        }
+        let Some(&(next_idx, next_ch)) = chars.peek() else {
+            out.push('$');
+            continue;
+        };
+        if next_ch == '{' {
+            chars.next();
+            let start = next_idx + 1;
+            let mut end = None;
+            for (idx, inner) in chars.by_ref() {
+                if inner == '}' {
+                    end = Some(idx);
+                    break;
+                }
+            }
+            let Some(end_idx) = end else {
+                return Err(ProtocolError::InvalidPath {
+                    path: original.to_owned(),
+                    reason: "unclosed `${...}` variable reference".to_owned(),
+                });
+            };
+            let var = &input[start..end_idx];
+            if !is_valid_env_name(var) {
+                return Err(ProtocolError::InvalidPath {
+                    path: original.to_owned(),
+                    reason: format!("invalid environment variable name `{var}`"),
+                });
+            }
+            out.push_str(&lookup_required_var(var, original, lookup)?);
+        } else if next_ch.is_ascii_alphabetic() || next_ch == '_' {
+            let start = next_idx;
+            let mut end = next_idx + next_ch.len_utf8();
+            chars.next();
+            while let Some(&(idx, inner)) = chars.peek() {
+                if inner.is_ascii_alphanumeric() || inner == '_' {
+                    end = idx + inner.len_utf8();
+                    chars.next();
+                } else {
+                    break;
+                }
+            }
+            let var = &input[start..end];
+            out.push_str(&lookup_required_var(var, original, lookup)?);
+        } else {
+            out.push('$');
+        }
+    }
+
+    Ok(out)
+}
+
+fn lookup_required_var(
+    var: &str,
+    original: &str,
+    lookup: &impl Fn(&str) -> Option<String>,
+) -> Result<String, ProtocolError> {
+    lookup(var)
+        .filter(|val| !val.is_empty())
+        .ok_or_else(|| ProtocolError::MissingEnvVar {
+            var: var.to_owned(),
+            path: original.to_owned(),
+        })
+}
+
+fn is_valid_env_name(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == b'_')
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+fn validate_slug(field: &str, slug: &str) -> Result<(), ProtocolError> {
+    let valid = !slug.is_empty()
+        && !slug.starts_with('-')
+        && !slug.ends_with('-')
+        && slug
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+    if !valid {
+        return Err(ProtocolError::validation(
+            field,
+            format!("slug `{slug}` must match [a-z0-9-]+ without leading or trailing `-`"),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_glob(field: &str, glob: &str) -> Result<(), ProtocolError> {
+    if glob.is_empty() {
+        return Err(ProtocolError::validation(field, "glob cannot be empty"));
+    }
+    if glob.contains('\0') {
+        return Err(ProtocolError::validation(
+            field,
+            "glob cannot contain null bytes",
+        ));
+    }
+    let mut in_bracket = false;
+    let mut escaped = false;
+    for ch in glob.chars() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' => escaped = true,
+            '[' if !in_bracket => in_bracket = true,
+            ']' if in_bracket => in_bracket = false,
+            _ => {}
+        }
+    }
+    if escaped {
+        return Err(ProtocolError::validation(
+            field,
+            "glob cannot end with an unescaped backslash",
+        ));
+    }
+    if in_bracket {
+        return Err(ProtocolError::validation(
+            field,
+            "glob contains an unclosed `[` character class",
+        ));
+    }
+    Ok(())
+}
+
+fn require_non_empty(field: &str, value: &str) -> Result<(), ProtocolError> {
+    if value.trim().is_empty() {
+        return Err(ProtocolError::validation(field, "cannot be empty"));
+    }
+    Ok(())
+}
+
+fn require_non_empty_path(field: &str, path: &Path) -> Result<(), ProtocolError> {
+    if path.as_os_str().is_empty() {
+        return Err(ProtocolError::validation(field, "path cannot be empty"));
+    }
+    Ok(())
+}
+
+fn vec_strings(items: &[&str]) -> Vec<String> {
+    items.iter().map(|s| (*s).to_owned()).collect()
+}

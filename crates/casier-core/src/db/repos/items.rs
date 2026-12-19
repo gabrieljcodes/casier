@@ -1,0 +1,359 @@
+use casier_protocol::domain::{Item, ItemKind, ItemStatus};
+use rusqlite::types::Value;
+use rusqlite::{Connection, OptionalExtension, Row, params, params_from_iter};
+use uuid::Uuid;
+
+use crate::db::fts::{delete_item_fts, sync_item_fts};
+use crate::db::repos::{map_sqlite_conflict, opt_f64_to_f32};
+use crate::db::{bool_to_i64, i64_to_bool, parse_enum, parse_uuid};
+use crate::error::{CoreError, CoreResult};
+
+/// Keyset pagination cursor for [`list`], ordered by `(created_at DESC, id DESC)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ItemCursor {
+    /// Timestamp (`created_at`) of the last item returned on the previous page.
+    pub created_at: i64,
+    /// UUID of the last item returned on the previous page.
+    pub id: Uuid,
+}
+
+/// Filter options for listing items with stable keyset pagination.
+#[derive(Debug, Clone, Default)]
+pub struct ItemListFilter {
+    /// Restrict results to a specific item kind.
+    pub kind: Option<ItemKind>,
+    /// Restrict results to a specific item status.
+    pub status: Option<ItemStatus>,
+    /// Restrict results to a specific category slug.
+    pub category_slug: Option<String>,
+    /// Restrict results to items carrying this tag slug.
+    pub tag: Option<String>,
+    /// Restrict results by pinned flag.
+    pub pinned: Option<bool>,
+    /// Resume after this cursor.
+    pub cursor: Option<ItemCursor>,
+    /// Maximum number of items per page.
+    pub limit: usize,
+}
+
+/// Inserts a new item and synchronizes its `items_fts` entry.
+///
+/// Call inside a transaction when atomicity across `items` and `items_fts` is required.
+///
+/// # Errors
+/// Returns `CoreError::Conflict` on duplicate primary key, `CoreError::Serialization`
+/// if `metadata_json` fails to encode, or `CoreError::Sqlite` on DB failures.
+pub fn insert(conn: &Connection, item: &Item) -> CoreResult<()> {
+    let id_str = item.id.to_string();
+    let metadata_str = serde_json::to_string(&item.metadata_json)?;
+    conn.execute(
+        "INSERT INTO items (
+            id, kind, status, title, summary, body_text,
+            origin_url, referrer_url, origin_domain, category_slug,
+            ai_confidence, pinned, metadata_json, created_at, updated_at
+        ) VALUES (
+            ?1, ?2, ?3, ?4, ?5, ?6,
+            ?7, ?8, ?9, ?10,
+            ?11, ?12, ?13, ?14, ?15
+        )",
+        params![
+            id_str,
+            item.kind.as_str(),
+            item.status.as_str(),
+            item.title,
+            item.summary,
+            item.body_text,
+            item.origin_url,
+            item.referrer_url,
+            item.origin_domain,
+            item.category_slug,
+            item.ai_confidence.map(f64::from),
+            bool_to_i64(item.pinned),
+            metadata_str,
+            item.created_at,
+            item.updated_at,
+        ],
+    )
+    .map_err(|err| map_sqlite_conflict(err, "insert item"))?;
+    sync_item_fts(conn, &id_str)?;
+    Ok(())
+}
+
+/// Fetches an item by UUID.
+///
+/// # Errors
+/// Returns `CoreError::Sqlite` or `CoreError::InvalidInput`/`Serialization` if stored data is invalid.
+pub fn get(conn: &Connection, id: Uuid) -> CoreResult<Option<Item>> {
+    let id_str = id.to_string();
+    let row = conn
+        .query_row(
+            "SELECT
+                id, kind, status, title, summary, body_text,
+                origin_url, referrer_url, origin_domain, category_slug,
+                ai_confidence, pinned, metadata_json, created_at, updated_at
+             FROM items
+             WHERE id = ?1",
+            params![id_str],
+            read_raw_item,
+        )
+        .optional()?;
+    row.map(map_raw_item).transpose()
+}
+
+/// Updates an existing item and synchronizes its `items_fts` entry.
+///
+/// # Errors
+/// Returns `CoreError::NotFound` if the item does not exist, or serialization/DB errors.
+pub fn update(conn: &Connection, item: &Item) -> CoreResult<()> {
+    let id_str = item.id.to_string();
+    let metadata_str = serde_json::to_string(&item.metadata_json)?;
+    let changed = conn.execute(
+        "UPDATE items
+         SET kind = ?2,
+             status = ?3,
+             title = ?4,
+             summary = ?5,
+             body_text = ?6,
+             origin_url = ?7,
+             referrer_url = ?8,
+             origin_domain = ?9,
+             category_slug = ?10,
+             ai_confidence = ?11,
+             pinned = ?12,
+             metadata_json = ?13,
+             updated_at = ?14
+         WHERE id = ?1",
+        params![
+            id_str,
+            item.kind.as_str(),
+            item.status.as_str(),
+            item.title,
+            item.summary,
+            item.body_text,
+            item.origin_url,
+            item.referrer_url,
+            item.origin_domain,
+            item.category_slug,
+            item.ai_confidence.map(f64::from),
+            bool_to_i64(item.pinned),
+            metadata_str,
+            item.updated_at,
+        ],
+    )?;
+    if changed == 0 {
+        return Err(CoreError::NotFound(format!("item {id_str}")));
+    }
+    sync_item_fts(conn, &id_str)?;
+    Ok(())
+}
+
+/// Deletes an item, decrements `tags.usage_count` for its tags, and removes its FTS row.
+///
+/// Dependent rows in `file_entries`, `event_entries`, `item_tags`, `item_vectors`,
+/// `item_relations`, `jobs`, and `ledger_ops` are removed via `ON DELETE CASCADE`.
+///
+/// # Errors
+/// Returns `CoreError::NotFound` if the item does not exist, or `CoreError::Sqlite`.
+pub fn delete(conn: &Connection, id: Uuid) -> CoreResult<()> {
+    let id_str = id.to_string();
+    let exists: Option<i64> = conn
+        .query_row("SELECT 1 FROM items WHERE id = ?1", params![id_str], |r| {
+            r.get(0)
+        })
+        .optional()?;
+    if exists.is_none() {
+        return Err(CoreError::NotFound(format!("item {id_str}")));
+    }
+
+    conn.execute(
+        "UPDATE tags
+         SET usage_count = MAX(usage_count - 1, 0)
+         WHERE id IN (SELECT tag_id FROM item_tags WHERE item_id = ?1)",
+        params![id_str],
+    )?;
+    delete_item_fts(conn, &id_str)?;
+    conn.execute("DELETE FROM items WHERE id = ?1", params![id_str])?;
+    Ok(())
+}
+
+/// Lists items matching `filter` in `(created_at DESC, id DESC)` order.
+///
+/// Returns the page of items and an optional cursor pointing to the last item
+/// when more rows are available.
+///
+/// # Errors
+/// Returns `CoreError::Sqlite` or decode errors on corrupted persisted values.
+pub fn list(
+    conn: &Connection,
+    filter: &ItemListFilter,
+) -> CoreResult<(Vec<Item>, Option<ItemCursor>)> {
+    if filter.limit == 0 {
+        return Ok((Vec::new(), None));
+    }
+
+    let mut sql = String::from(
+        "SELECT
+            i.id, i.kind, i.status, i.title, i.summary, i.body_text,
+            i.origin_url, i.referrer_url, i.origin_domain, i.category_slug,
+            i.ai_confidence, i.pinned, i.metadata_json, i.created_at, i.updated_at
+         FROM items i
+         WHERE 1 = 1",
+    );
+    let mut bind: Vec<Value> = Vec::new();
+
+    if let Some(kind) = filter.kind {
+        sql.push_str(" AND i.kind = ?");
+        bind.push(Value::Text(kind.as_str().to_owned()));
+    }
+    if let Some(status) = filter.status {
+        sql.push_str(" AND i.status = ?");
+        bind.push(Value::Text(status.as_str().to_owned()));
+    }
+    if let Some(category_slug) = &filter.category_slug {
+        sql.push_str(" AND i.category_slug = ?");
+        bind.push(Value::Text(category_slug.clone()));
+    }
+    if let Some(tag) = &filter.tag {
+        sql.push_str(
+            " AND EXISTS (
+                SELECT 1
+                FROM item_tags it
+                JOIN tags t ON t.id = it.tag_id
+                WHERE it.item_id = i.id AND t.slug = ?
+            )",
+        );
+        bind.push(Value::Text(tag.clone()));
+    }
+    if let Some(pinned) = filter.pinned {
+        sql.push_str(" AND i.pinned = ?");
+        bind.push(Value::Integer(bool_to_i64(pinned)));
+    }
+    if let Some(cursor) = filter.cursor {
+        let cursor_id = cursor.id.to_string();
+        sql.push_str(" AND (i.created_at < ? OR (i.created_at = ? AND i.id < ?))");
+        bind.push(Value::Integer(cursor.created_at));
+        bind.push(Value::Integer(cursor.created_at));
+        bind.push(Value::Text(cursor_id));
+    }
+
+    sql.push_str(" ORDER BY i.created_at DESC, i.id DESC LIMIT ?");
+    let fetch_limit = filter.limit.saturating_add(1);
+    bind.push(Value::Integer(
+        i64::try_from(fetch_limit).unwrap_or(i64::MAX),
+    ));
+
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(params_from_iter(bind), read_raw_item)?;
+
+    let mut items = Vec::new();
+    for row in rows {
+        items.push(map_raw_item(row?)?);
+    }
+
+    let next_cursor = if items.len() > filter.limit {
+        items.truncate(filter.limit);
+        items.last().map(|last| ItemCursor {
+            created_at: last.created_at,
+            id: last.id,
+        })
+    } else {
+        None
+    };
+
+    Ok((items, next_cursor))
+}
+
+/// Sets or clears the `pinned` flag on an item.
+///
+/// # Errors
+/// Returns `CoreError::NotFound` if the item does not exist, or `CoreError::Sqlite`.
+pub fn set_pin(conn: &Connection, id: Uuid, pinned: bool, updated_at: i64) -> CoreResult<()> {
+    let id_str = id.to_string();
+    let changed = conn.execute(
+        "UPDATE items SET pinned = ?2, updated_at = ?3 WHERE id = ?1",
+        params![id_str, bool_to_i64(pinned), updated_at],
+    )?;
+    if changed == 0 {
+        return Err(CoreError::NotFound(format!("item {id_str}")));
+    }
+    Ok(())
+}
+
+/// Updates the lifecycle `status` of an item.
+///
+/// # Errors
+/// Returns `CoreError::NotFound` if the item does not exist, or `CoreError::Sqlite`.
+pub fn set_status(
+    conn: &Connection,
+    id: Uuid,
+    status: ItemStatus,
+    updated_at: i64,
+) -> CoreResult<()> {
+    let id_str = id.to_string();
+    let changed = conn.execute(
+        "UPDATE items SET status = ?2, updated_at = ?3 WHERE id = ?1",
+        params![id_str, status.as_str(), updated_at],
+    )?;
+    if changed == 0 {
+        return Err(CoreError::NotFound(format!("item {id_str}")));
+    }
+    Ok(())
+}
+
+struct RawItem {
+    id: String,
+    kind: String,
+    status: String,
+    title: String,
+    summary: String,
+    body_text: String,
+    origin_url: Option<String>,
+    referrer_url: Option<String>,
+    origin_domain: Option<String>,
+    category_slug: Option<String>,
+    ai_confidence: Option<f64>,
+    pinned: i64,
+    metadata_json: String,
+    created_at: i64,
+    updated_at: i64,
+}
+
+fn read_raw_item(row: &Row<'_>) -> rusqlite::Result<RawItem> {
+    Ok(RawItem {
+        id: row.get(0)?,
+        kind: row.get(1)?,
+        status: row.get(2)?,
+        title: row.get(3)?,
+        summary: row.get(4)?,
+        body_text: row.get(5)?,
+        origin_url: row.get(6)?,
+        referrer_url: row.get(7)?,
+        origin_domain: row.get(8)?,
+        category_slug: row.get(9)?,
+        ai_confidence: row.get(10)?,
+        pinned: row.get(11)?,
+        metadata_json: row.get(12)?,
+        created_at: row.get(13)?,
+        updated_at: row.get(14)?,
+    })
+}
+
+fn map_raw_item(raw: RawItem) -> CoreResult<Item> {
+    Ok(Item {
+        id: parse_uuid(&raw.id)?,
+        kind: parse_enum::<ItemKind>(&raw.kind, "items.kind")?,
+        status: parse_enum::<ItemStatus>(&raw.status, "items.status")?,
+        title: raw.title,
+        summary: raw.summary,
+        body_text: raw.body_text,
+        origin_url: raw.origin_url,
+        referrer_url: raw.referrer_url,
+        origin_domain: raw.origin_domain,
+        category_slug: raw.category_slug,
+        ai_confidence: opt_f64_to_f32(raw.ai_confidence),
+        pinned: i64_to_bool(raw.pinned),
+        metadata_json: serde_json::from_str(&raw.metadata_json)?,
+        created_at: raw.created_at,
+        updated_at: raw.updated_at,
+    })
+}
