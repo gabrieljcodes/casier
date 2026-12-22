@@ -3,26 +3,56 @@
 //! Observes **only** [`NavEntity`], [`CatalogEntity`], and [`ThumbCacheEntity`] — NEVER
 //! [`crate::state::TelemetryEntity`] — and is embedded via `.cached(StyleRefinement)` in
 //! `CasierShell`, guaranteeing **0 re-renders** during NVML telemetry ticks.
+//!
+//! Supports:
+//! - Responsive media & typographic card mosaic (`uniform_list`)
+//! - Contextual `"Similares a: <título>"` banner with `"Voltar (Esc)"`
+//! - Grouped `Duplicatas (BLAKE3)` virtualized view without N+1 queries (direct `Desfazer`,
+//!   `Abrir canônico`, and `Thunar`)
+//! - Inline quick-composer docked exclusively inside `Chat-Inbox`
 
 use std::collections::HashSet;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use casier_protocol::ListView;
+use casier_protocol::{ItemDetail, ListView};
 use gpui::{
-    Context, Entity, ScrollStrategy, Subscription, UniformListScrollHandle, Window, div,
-    prelude::*, px, uniform_list,
+    Context, Entity, EventEmitter, ScrollStrategy, SharedString, Subscription,
+    UniformListScrollHandle, Window, div, prelude::*, px, uniform_list,
 };
 use uuid::Uuid;
 
 use crate::bridge::DaemonBridge;
-use crate::components::{CARD_HEIGHT, render_item_card};
-use crate::state::{CatalogEntity, NavDestination, NavEntity, ReviewSubfilter};
+use crate::components::{
+    CARD_HEIGHT, InboxComposerEvent, InboxInlineComposer, format_bytes, render_item_card,
+};
+use crate::state::{CatalogEntity, CatalogEntry, NavDestination, NavEntity, ReviewSubfilter};
 use crate::theme::{FONT_MONO, FONT_SANS, Theme, font_size, layout, tabular_nums};
 use crate::thumbs::{ThumbCacheEntity, ThumbCacheKey, ThumbLookup};
 
 const MIN_CARD_WIDTH: f32 = 236.0;
 const ROW_BOTTOM_GAP: f32 = layout::GRID_GAP;
+const DUPLICATE_ROW_HEIGHT: f32 = 104.0;
+
+/// Events emitted by [`GridView`] up to [`crate::views::CasierShell`].
+#[derive(Debug, Clone)]
+pub enum GridViewEvent {
+    /// User clicked a card or duplicate row to select `item_id`.
+    ItemSelected(Uuid),
+    /// User clicked `Desfazer` on a duplicate row.
+    UndoItem(Uuid),
+    /// User clicked `Abrir canônico` on a duplicate row (opens Inspector on canonical item).
+    InspectCanonical(Uuid),
+    /// User clicked `Thunar` on a duplicate row to reveal the canonical file.
+    RevealPath(PathBuf),
+    /// User clicked `"Voltar (Esc)"` on the contextual `Similares` banner.
+    ExitSimilar,
+    /// Inline `Chat-Inbox` composer successfully captured an item.
+    InboxCaptured(Box<ItemDetail>),
+    /// User pressed `Escape` inside the inline `Chat-Inbox` composer input.
+    EscapePressed,
+}
 
 /// Computes responsive grid column count (`1..=5`) from the available center pane width.
 #[must_use]
@@ -33,18 +63,23 @@ pub fn compute_grid_columns(available_width_px: f32) -> usize {
     cols.clamp(1, 5)
 }
 
-/// Real virtualized grid view displaying typed media & typographic cards.
+/// Real virtualized grid view displaying typed media & typographic cards, grouped duplicates,
+/// contextual `Similares` banner, and `Chat-Inbox` inline composer.
 pub struct GridView {
     nav: Entity<NavEntity>,
     catalog: Entity<CatalogEntity>,
     thumbs: Entity<ThumbCacheEntity>,
+    inbox_composer: Entity<InboxInlineComposer>,
     bridge: Option<Arc<DaemonBridge>>,
     scroll_handle: UniformListScrollHandle,
+    dup_scroll_handle: UniformListScrollHandle,
     last_columns: usize,
     theme: Theme,
     _subs: Vec<Subscription>,
     render_counter: Option<Arc<AtomicUsize>>,
 }
+
+impl EventEmitter<GridViewEvent> for GridView {}
 
 impl GridView {
     /// Creates a new [`GridView`] observing only `nav`, `catalog`, and `thumbs`.
@@ -55,23 +90,43 @@ impl GridView {
         bridge: Option<Arc<DaemonBridge>>,
         cx: &mut Context<Self>,
     ) -> Self {
+        let inbox_composer = cx.new(|cx| InboxInlineComposer::new(bridge.clone(), cx));
         let subs = vec![
             cx.observe(&nav, |_this, _entity, cx| cx.notify()),
             cx.observe(&catalog, |_this, _entity, cx| cx.notify()),
             cx.observe(&thumbs, |_this, _entity, cx| cx.notify()),
+            cx.subscribe(
+                &inbox_composer,
+                |_this, _comp, ev: &InboxComposerEvent, cx| match ev {
+                    InboxComposerEvent::Captured(detail) => {
+                        cx.emit(GridViewEvent::InboxCaptured(detail.clone()));
+                    }
+                    InboxComposerEvent::EscapePressed => {
+                        cx.emit(GridViewEvent::EscapePressed);
+                    }
+                },
+            ),
         ];
 
         Self {
             nav,
             catalog,
             thumbs,
+            inbox_composer,
             bridge,
             scroll_handle: UniformListScrollHandle::new(),
+            dup_scroll_handle: UniformListScrollHandle::new(),
             last_columns: 3,
             theme: Theme::archival_dark(),
             _subs: subs,
             render_counter: None,
         }
+    }
+
+    /// Exposes the inline `Chat-Inbox` composer entity (useful for focus/key-context tests).
+    #[must_use]
+    pub fn inbox_composer(&self) -> Entity<InboxInlineComposer> {
+        self.inbox_composer.clone()
     }
 
     /// Attaches an external render counter for headless render-isolation tests.
@@ -83,17 +138,33 @@ impl GridView {
 
     /// Moves keyboard selection by `delta_x` columns and `delta_y` rows, scrolling into view.
     pub fn navigate_selection(&mut self, delta_x: isize, delta_y: isize, cx: &mut Context<Self>) {
-        let cols = isize::try_from(self.last_columns.max(1)).unwrap_or(1);
+        let is_duplicates = {
+            let nav = self.nav.read(cx);
+            nav.similar_source.is_none()
+                && nav.search_query.trim().is_empty()
+                && nav.destination == NavDestination::Flow(ListView::Duplicates)
+        };
+        let cols = if is_duplicates {
+            1
+        } else {
+            isize::try_from(self.last_columns.max(1)).unwrap_or(1)
+        };
         let delta = delta_y.saturating_mul(cols).saturating_add(delta_x);
-        let selected_idx = self.catalog.update(cx, |cat, cx| {
+        let selected = self.catalog.update(cx, |cat, cx| {
             let idx = cat.move_selection(delta);
             cx.notify();
-            idx
+            idx.zip(cat.selected_id)
         });
-        if let Some(idx) = selected_idx {
-            let row = idx / self.last_columns.max(1);
-            self.scroll_handle
-                .scroll_to_item(row, ScrollStrategy::Nearest);
+        if let Some((idx, item_id)) = selected {
+            if is_duplicates {
+                self.dup_scroll_handle
+                    .scroll_to_item(idx, ScrollStrategy::Nearest);
+            } else {
+                let row = idx / self.last_columns.max(1);
+                self.scroll_handle
+                    .scroll_to_item(row, ScrollStrategy::Nearest);
+            }
+            cx.emit(GridViewEvent::ItemSelected(item_id));
         }
     }
 
@@ -102,6 +173,7 @@ impl GridView {
             cat.select_id(id);
             cx.notify();
         });
+        cx.emit(GridViewEvent::ItemSelected(id));
     }
 
     fn render_header(
@@ -113,7 +185,8 @@ impl GridView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let t = self.theme;
-        let is_review = nav.search_query.trim().is_empty()
+        let is_review = nav.similar_source.is_none()
+            && nav.search_query.trim().is_empty()
             && nav.destination == NavDestination::Flow(ListView::Review);
 
         let mut meta_label = format!("{shown_count} itens");
@@ -166,7 +239,7 @@ impl GridView {
                 let active = nav.review_subfilter == sub;
                 chips = chips.child(
                     div()
-                        .id(gpui::SharedString::from(format!("review-sub-{sub:?}")))
+                        .id(SharedString::from(format!("review-sub-{sub:?}")))
                         .px(px(8.0))
                         .py(px(3.0))
                         .rounded(Theme::radius_control())
@@ -192,6 +265,357 @@ impl GridView {
         header
     }
 
+    fn render_similar_banner(&self, title: &str, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.theme;
+        div()
+            .w_full()
+            .px(px(12.0))
+            .py(px(8.0))
+            .bg(t.brass_subtle)
+            .border_1()
+            .border_color(t.brass)
+            .rounded(Theme::radius_panel())
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(10.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .font_family(FONT_MONO)
+                            .text_size(px(font_size::XS))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(t.brass)
+                            .child("SIMILARES A:"),
+                    )
+                    .child(
+                        div()
+                            .font_family(FONT_SANS)
+                            .text_size(px(font_size::SM))
+                            .text_color(t.text_primary)
+                            .child(title.to_owned()),
+                    ),
+            )
+            .child(
+                div()
+                    .id("similar-banner-back")
+                    .px(px(8.0))
+                    .py(px(3.0))
+                    .bg(t.card)
+                    .border_1()
+                    .border_color(t.border_strong)
+                    .rounded(Theme::radius_control())
+                    .font_family(FONT_MONO)
+                    .text_size(px(font_size::XS))
+                    .text_color(t.text_primary)
+                    .hover(|s| s.bg(t.hover))
+                    .on_click(cx.listener(|_, _, _, cx| {
+                        cx.emit(GridViewEvent::ExitSimilar);
+                    }))
+                    .child("Voltar (Esc)"),
+            )
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn render_duplicates_list(
+        &self,
+        entry_count: usize,
+        loading_more: bool,
+        has_more: bool,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let t = self.theme;
+        let list = uniform_list(
+            "casier-duplicates-list",
+            entry_count,
+            cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
+                // Stable grouping by BLAKE3 hash without extra queries.
+                let (entries, canonicals, selected_id) = {
+                    let cat = this.catalog.read(cx);
+                    let mut grouped: Vec<CatalogEntry> = cat.entries.clone();
+                    grouped.sort_by(|a, b| {
+                        let ha = a
+                            .file
+                            .as_ref()
+                            .and_then(|f| f.blake3.as_deref())
+                            .unwrap_or("");
+                        let hb = b
+                            .file
+                            .as_ref()
+                            .and_then(|f| f.blake3.as_deref())
+                            .unwrap_or("");
+                        hb.cmp(ha).then_with(|| b.item.created_at.cmp(&a.item.created_at))
+                    });
+                    (grouped, cat.canonical_by_blake3.clone(), cat.selected_id)
+                };
+
+                if range.end >= entries.len().saturating_sub(2) {
+                    let nav_snapshot = this.nav.read(cx).clone();
+                    let bridge_ref = this.bridge.clone();
+                    this.catalog.update(cx, |cat, cx| {
+                        cat.load_more(&nav_snapshot, bridge_ref.as_ref(), cx);
+                    });
+                }
+
+                let mut rows = Vec::with_capacity(range.len());
+                for idx in range {
+                    let Some(entry) = entries.get(idx) else {
+                        continue;
+                    };
+                    let item_id = entry.item.id;
+                    let is_selected = selected_id == Some(item_id);
+                    let hash = entry
+                        .file
+                        .as_ref()
+                        .and_then(|f| f.blake3.as_deref())
+                        .unwrap_or("");
+                    let canonical = (!hash.is_empty()).then(|| canonicals.get(hash)).flatten();
+                    let dup_name = entry
+                        .file
+                        .as_ref()
+                        .map_or_else(|| entry.item.title.clone(), |f| f.original_filename.clone());
+                    let dup_size = entry
+                        .file
+                        .as_ref()
+                        .map_or_else(|| "-".to_owned(), |f| format_bytes(f.size_bytes));
+                    let short_digest = if hash.len() > 14 {
+                        format!("blake3: {}…{}", &hash[..8], &hash[hash.len() - 4..])
+                    } else if !hash.is_empty() {
+                        format!("blake3: {hash}")
+                    } else {
+                        "blake3: —".to_owned()
+                    };
+
+                    let canon_id = canonical.map(|c| c.item.id);
+                    let canon_path = canonical
+                        .and_then(|c| c.file.as_ref())
+                        .map(|f| PathBuf::from(&f.current_path));
+                    let canon_label = canonical.map_or_else(
+                        || "Canônico: buscando ou ausente...".to_owned(),
+                        |c| {
+                            let name = c
+                                .file
+                                .as_ref()
+                                .map_or_else(|| c.item.title.clone(), |f| f.original_filename.clone());
+                            let cat_slug = c.item.category_slug.as_deref().unwrap_or("biblioteca");
+                            format!("Canônico: {name} ({cat_slug})")
+                        },
+                    );
+                    let canon_path_text = canonical
+                        .and_then(|c| c.file.as_ref())
+                        .map_or_default(|f| f.current_path.clone());
+
+                    rows.push(
+                        div()
+                            .w_full()
+                            .h(px(DUPLICATE_ROW_HEIGHT))
+                            .pb(px(8.0))
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("dup-row-{item_id}")))
+                                    .size_full()
+                                    .px(px(12.0))
+                                    .py(px(10.0))
+                                    .bg(t.card)
+                                    .border_1()
+                                    .border_color(if is_selected {
+                                        t.border_accent
+                                    } else {
+                                        t.border_hairline
+                                    })
+                                    .rounded(Theme::radius_panel())
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(12.0))
+                                    .hover(move |s| s.bg(t.hover))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.select_item(item_id, cx);
+                                    }))
+                                    // Left: quarantine duplicate info + canonical link
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(4.0))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap(px(8.0))
+                                                    .child(
+                                                        div()
+                                                            .px(px(5.0))
+                                                            .py(px(1.0))
+                                                            .bg(t.rail)
+                                                            .border_1()
+                                                            .border_color(t.status_error)
+                                                            .rounded(Theme::radius_control())
+                                                            .font_family(FONT_MONO)
+                                                            .text_size(px(9.0))
+                                                            .text_color(t.status_error)
+                                                            .child("QUARENTENA"),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .font_family(FONT_SANS)
+                                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                                            .text_size(px(font_size::BASE))
+                                                            .text_color(t.text_primary)
+                                                            .child(dup_name),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .font_family(FONT_MONO)
+                                                            .text_size(px(font_size::XS))
+                                                            .text_color(t.text_muted)
+                                                            .font_features(tabular_nums())
+                                                            .child(format!("{dup_size} · {short_digest}")),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .font_family(FONT_SANS)
+                                                    .text_size(px(font_size::SM))
+                                                    .text_color(t.text_secondary)
+                                                    .child(canon_label),
+                                            )
+                                            .when(!canon_path_text.is_empty(), |el| {
+                                                el.child(
+                                                    div()
+                                                        .font_family(FONT_MONO)
+                                                        .text_size(px(10.0))
+                                                        .text_color(t.text_muted)
+                                                        .child(canon_path_text),
+                                                )
+                                            }),
+                                    )
+                                    // Right: direct actions
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .child(
+                                                div()
+                                                    .id(SharedString::from(format!(
+                                                        "dup-undo-{item_id}"
+                                                    )))
+                                                    .px(px(8.0))
+                                                    .py(px(5.0))
+                                                    .bg(t.rail)
+                                                    .border_1()
+                                                    .border_color(t.border_strong)
+                                                    .rounded(Theme::radius_control())
+                                                    .font_family(FONT_MONO)
+                                                    .text_size(px(10.0))
+                                                    .text_color(t.text_primary)
+                                                    .hover(|s| s.bg(t.hover))
+                                                    .on_click(cx.listener(move |_, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        cx.emit(GridViewEvent::UndoItem(item_id));
+                                                    }))
+                                                    .child("Desfazer"),
+                                            )
+                                            .when_some(canon_id, |el, cid| {
+                                                el.child(
+                                                    div()
+                                                        .id(SharedString::from(format!(
+                                                            "dup-canon-{item_id}"
+                                                        )))
+                                                        .px(px(8.0))
+                                                        .py(px(5.0))
+                                                        .bg(t.brass_subtle)
+                                                        .border_1()
+                                                        .border_color(t.brass)
+                                                        .rounded(Theme::radius_control())
+                                                        .font_family(FONT_MONO)
+                                                        .text_size(px(10.0))
+                                                        .text_color(t.brass)
+                                                        .hover(|s| s.bg(t.hover))
+                                                        .on_click(cx.listener(move |_, _, _, cx| {
+                                                            cx.stop_propagation();
+                                                            cx.emit(GridViewEvent::InspectCanonical(
+                                                                cid,
+                                                            ));
+                                                        }))
+                                                        .child("Abrir canônico"),
+                                                )
+                                            })
+                                            .when_some(canon_path, |el, path| {
+                                                el.child(
+                                                    div()
+                                                        .id(SharedString::from(format!(
+                                                            "dup-thunar-{item_id}"
+                                                        )))
+                                                        .px(px(8.0))
+                                                        .py(px(5.0))
+                                                        .bg(t.rail)
+                                                        .border_1()
+                                                        .border_color(t.border_hairline)
+                                                        .rounded(Theme::radius_control())
+                                                        .font_family(FONT_MONO)
+                                                        .text_size(px(10.0))
+                                                        .text_color(t.text_secondary)
+                                                        .hover(|s| s.bg(t.hover))
+                                                        .on_click(cx.listener(move |_, _, _, cx| {
+                                                            cx.stop_propagation();
+                                                            cx.emit(GridViewEvent::RevealPath(
+                                                                path.clone(),
+                                                            ));
+                                                        }))
+                                                        .child("Thunar"),
+                                                )
+                                            }),
+                                    ),
+                            ),
+                    );
+                }
+                rows
+            }),
+        )
+        .track_scroll(&self.dup_scroll_handle)
+        .h_full()
+        .w_full();
+
+        div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .child(div().flex_1().min_h_0().child(list))
+            .when(loading_more || has_more, |el| {
+                el.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .justify_center()
+                        .py(px(4.0))
+                        .font_family(FONT_MONO)
+                        .text_size(px(font_size::XS))
+                        .text_color(t.text_muted)
+                        .child(if loading_more {
+                            "Carregando mais duplicatas..."
+                        } else {
+                            "Role para carregar mais"
+                        }),
+                )
+            })
+            .into_any_element()
+    }
+
     fn render_empty_state(
         &self,
         nav: &NavEntity,
@@ -205,6 +629,14 @@ impl GridView {
             (
                 "Carregando catálogo...",
                 "Consultando casierd via Unix Domain Socket.".to_owned(),
+            )
+        } else if let Some(ref sim) = nav.similar_source {
+            (
+                "Nenhum item similar encontrado",
+                format!(
+                    "Sem vizinhos indexados para \"{}\". Pressione Esc para voltar.",
+                    sim.title
+                ),
             )
         } else if !nav.search_query.trim().is_empty() {
             (
@@ -273,8 +705,10 @@ impl Render for GridView {
 
         let nav = self.nav.read(cx).clone();
         let t = self.theme;
-        let is_inbox =
-            nav.search_query.trim().is_empty() && nav.destination == NavDestination::Flow(ListView::Inbox);
+        let is_plain_view = nav.similar_source.is_none() && nav.search_query.trim().is_empty();
+        let is_inbox = is_plain_view && nav.destination == NavDestination::Flow(ListView::Inbox);
+        let is_duplicates =
+            is_plain_view && nav.destination == NavDestination::Flow(ListView::Duplicates);
 
         // Compute responsive columns from window width minus rail and optional inspector.
         let viewport_w: f32 = window.viewport_size().width.into();
@@ -303,6 +737,8 @@ impl Render for GridView {
         let body = if entry_count == 0 {
             self.render_empty_state(&nav, loading, error.as_deref())
                 .into_any_element()
+        } else if is_duplicates {
+            self.render_duplicates_list(entry_count, loading_more, has_more, cx)
         } else {
             let list = uniform_list(
                 "casier-virtual-grid",
@@ -429,21 +865,10 @@ impl Render for GridView {
             .gap(px(12.0))
             .bg(t.canvas)
             .child(self.render_header(&nav, entry_count, loading, took_ms, cx))
-            .child(body)
-            .when(is_inbox, |el| {
-                el.child(
-                    div()
-                        .px(px(12.0))
-                        .py(px(8.0))
-                        .bg(t.card)
-                        .border_1()
-                        .border_color(t.border_hairline)
-                        .rounded(Theme::radius_panel())
-                        .font_family(FONT_MONO)
-                        .text_size(px(font_size::XS))
-                        .text_color(t.text_muted)
-                        .child("Chat-Inbox composer inline (URL, nota rápida ou compromisso .ics — Marco 9)"),
-                )
+            .when_some(nav.similar_source.as_ref(), |el, sim| {
+                el.child(self.render_similar_banner(&sim.title, cx))
             })
+            .child(body)
+            .when(is_inbox, |el| el.child(self.inbox_composer.clone()))
     }
 }

@@ -1,12 +1,13 @@
 //! Catalog and Omni-Search state entity with debounce, `AbortHandle` cancellation,
 //! monotonic `request_gen: u64` race protection, cursor pagination, and keyboard selection.
 
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
 use casier_protocol::{
     FileEntry, Item, ItemKind, ItemStatus, ItemSummary, ListItemsQuery, ListItemsResponse,
-    ListView, SearchHit, SearchMatchSource, SearchQuery, SearchResponse,
+    ListView, SearchHit, SearchMatchSource, SearchQuery, SearchResponse, SimilarQuery,
 };
 use gpui::{Context, Task};
 use uuid::Uuid;
@@ -155,6 +156,18 @@ pub fn build_search_query(nav: &NavEntity) -> SearchQuery {
     }
 }
 
+/// Active query mode driving [`CatalogEntity`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum CatalogQueryKind {
+    /// Standard list browsing (`GET /v1/items`).
+    #[default]
+    Browse,
+    /// Hybrid Omni-Search (`GET /v1/search`).
+    Search,
+    /// Visual/text nearest neighbors (`POST /v1/search/similar/{id}`).
+    Similar,
+}
+
 /// GPUI entity owning the active catalog items or Omni-Search hits, selection, and pagination.
 pub struct CatalogEntity {
     pub entries: Vec<CatalogEntry>,
@@ -163,8 +176,12 @@ pub struct CatalogEntity {
     pub loading_more: bool,
     pub error: Option<String>,
     pub selected_id: Option<Uuid>,
-    pub is_search_active: bool,
+    pub query_kind: CatalogQueryKind,
     pub last_took_ms: Option<u64>,
+    /// Deduplicated canonical item lookup by `BLAKE3` hash for the `Duplicatas` view (zero N+1).
+    pub canonical_by_blake3: HashMap<String, ItemSummary>,
+    blake3_in_flight: HashSet<String>,
+    blake3_ops: Vec<CancellableOp>,
     request_gen: u64,
     active_op: Option<CancellableOp>,
     load_more_op: Option<CancellableOp>,
@@ -188,13 +205,28 @@ impl CatalogEntity {
             loading_more: false,
             error: None,
             selected_id: None,
-            is_search_active: false,
+            query_kind: CatalogQueryKind::Browse,
             last_took_ms: None,
+            canonical_by_blake3: HashMap::new(),
+            blake3_in_flight: HashSet::new(),
+            blake3_ops: Vec::new(),
             request_gen: 0,
             active_op: None,
             load_more_op: None,
             debounce_task: None,
         }
+    }
+
+    /// Returns the canonical non-duplicate item sharing `blake3`, if resolved.
+    #[must_use]
+    pub fn canonical_for_blake3(&self, blake3: &str) -> Option<&ItemSummary> {
+        self.canonical_by_blake3.get(blake3)
+    }
+
+    /// Finds an entry currently in the catalog by UUID.
+    #[must_use]
+    pub fn entry_by_id(&self, id: Uuid) -> Option<&CatalogEntry> {
+        self.entries.iter().find(|e| e.item.id == id)
     }
 
     /// Returns the current monotonic request generation counter.
@@ -209,14 +241,13 @@ impl CatalogEntity {
         self.active_op = None;
         self.load_more_op = None;
         self.debounce_task = None;
+        self.blake3_ops.clear();
+        self.blake3_in_flight.clear();
         self.loading_more = false;
         self.request_gen
     }
 
-    /// Reloads items or executes hybrid Omni-Search for `nav`.
-    ///
-    /// When `debounce` is `true` and a search query is non-empty, delays dispatch by
-    /// `SEARCH_DEBOUNCE_MS` (~180ms); any newer reload cancels the timer and aborts prior HTTP ops.
+    /// Reloads items, executes `POST /v1/search/similar/{id}`, or runs hybrid Omni-Search for `nav`.
     pub fn reload_for_nav(
         &mut self,
         nav: NavEntity,
@@ -227,7 +258,13 @@ impl CatalogEntity {
     ) {
         let req_gen = self.bump_generation();
         let search_trimmed = nav.search_query.trim().to_owned();
-        self.is_search_active = !search_trimmed.is_empty();
+        self.query_kind = if nav.similar_source.is_some() {
+            CatalogQueryKind::Similar
+        } else if !search_trimmed.is_empty() {
+            CatalogQueryKind::Search
+        } else {
+            CatalogQueryKind::Browse
+        };
         self.error = None;
 
         let Some(bridge) = bridge else {
@@ -239,7 +276,7 @@ impl CatalogEntity {
         self.loading = true;
         cx.notify();
 
-        if debounce && self.is_search_active {
+        if debounce && self.query_kind == CatalogQueryKind::Search {
             let task = cx.spawn(async move |this, cx| {
                 cx.background_executor()
                     .timer(Duration::from_millis(SEARCH_DEBOUNCE_MS))
@@ -265,7 +302,27 @@ impl CatalogEntity {
         preserve_selection: bool,
         cx: &mut Context<Self>,
     ) {
-        if self.is_search_active {
+        if let Some(ref sim) = nav.similar_source {
+            let query = SimilarQuery {
+                mode: Some(nav.search_mode),
+                limit: Some(SEARCH_LIMIT),
+                category: None,
+                tag: None,
+            };
+            let (op, rx) = bridge.fetch_similar(sim.item_id, query);
+            self.active_op = op;
+            cx.spawn(async move |this, cx| {
+                let Ok(outcome) = rx.recv().await else {
+                    return;
+                };
+                let _ = this.update(cx, |cat, cx| {
+                    if cat.apply_search_result(req_gen, outcome, preserve_selection) {
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        } else if self.query_kind == CatalogQueryKind::Search {
             let query = build_search_query(nav);
             let (op, rx) = bridge.fetch_search(query);
             self.active_op = op;
@@ -281,15 +338,97 @@ impl CatalogEntity {
             })
             .detach();
         } else {
+            let is_duplicates_view = nav.destination == NavDestination::Flow(ListView::Duplicates);
             let query = build_list_query(nav, None);
             let (op, rx) = bridge.fetch_list(query);
             self.active_op = op;
+            let bridge_dup = bridge.clone();
             cx.spawn(async move |this, cx| {
                 let Ok(outcome) = rx.recv().await else {
                     return; // Aborted by newer request.
                 };
                 let _ = this.update(cx, |cat, cx| {
                     if cat.apply_list_result(req_gen, false, outcome, preserve_selection) {
+                        if is_duplicates_view {
+                            cat.fetch_missing_canonicals(req_gen, &bridge_dup, cx);
+                        }
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
+    }
+
+    /// Collects unique unresolved `BLAKE3` hashes from loaded entries and marks them in-flight
+    /// so each unique digest triggers at most one `GET /v1/items?blake3=<hash>` request (zero N+1).
+    pub fn collect_missing_blake3_hashes(&mut self) -> Vec<String> {
+        let mut unique_hashes = Vec::new();
+        for entry in &self.entries {
+            if let Some(ref f) = entry.file
+                && let Some(ref hash) = f.blake3
+                && !hash.trim().is_empty()
+                && !self.canonical_by_blake3.contains_key(hash)
+                && self.blake3_in_flight.insert(hash.clone())
+            {
+                unique_hashes.push(hash.clone());
+            }
+        }
+        unique_hashes
+    }
+
+    /// Applies the response of a deduplicated `GET /v1/items?blake3=<hash>` lookup.
+    pub fn apply_canonical_lookup(
+        &mut self,
+        req_gen: u64,
+        hash: &str,
+        items: Vec<ItemSummary>,
+    ) -> bool {
+        self.blake3_in_flight.remove(hash);
+        if self.request_gen != req_gen {
+            return false;
+        }
+        let canonical = items.into_iter().find(|s| {
+            !matches!(
+                s.item.status,
+                ItemStatus::Duplicate | ItemStatus::Missing | ItemStatus::Ignored
+            )
+        });
+        if let Some(canon) = canonical {
+            self.canonical_by_blake3.insert(hash.to_owned(), canon);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Deduplicates `BLAKE3` hashes across loaded duplicate rows and fetches each unique hash
+    /// at most once (`GET /v1/items?blake3=<hash>`) to resolve canonical non-duplicate targets.
+    pub fn fetch_missing_canonicals(
+        &mut self,
+        req_gen: u64,
+        bridge: &Arc<DaemonBridge>,
+        cx: &mut Context<Self>,
+    ) {
+        let unique_hashes = self.collect_missing_blake3_hashes();
+
+        for hash in unique_hashes {
+            let query = ListItemsQuery {
+                blake3: Some(hash.clone()),
+                exclude_sidecars: Some(true),
+                limit: Some(10),
+                ..ListItemsQuery::default()
+            };
+            let (op, rx) = bridge.fetch_list(query);
+            if let Some(op) = op {
+                self.blake3_ops.push(op);
+            }
+            cx.spawn(async move |this, cx| {
+                let Ok(Ok(resp)) = rx.recv().await else {
+                    return;
+                };
+                let _ = this.update(cx, |cat, cx| {
+                    if cat.apply_canonical_lookup(req_gen, &hash, resp.items) {
                         cx.notify();
                     }
                 });
@@ -305,7 +444,7 @@ impl CatalogEntity {
         bridge: Option<&Arc<DaemonBridge>>,
         cx: &mut Context<Self>,
     ) {
-        if self.is_search_active || self.loading || self.loading_more {
+        if self.query_kind != CatalogQueryKind::Browse || self.loading || self.loading_more {
             return;
         }
         let Some(cursor) = self.next_cursor.clone() else {

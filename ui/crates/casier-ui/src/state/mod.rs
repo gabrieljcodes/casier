@@ -4,9 +4,11 @@
 //! (`TelemetryEntity`) never trigger re-layout or re-render of the item grid or root shell.
 
 pub mod catalog;
+pub mod inspector;
 pub mod nav;
 pub mod telemetry;
 
 pub use catalog::{CatalogEntity, CatalogEntry, build_list_query, build_search_query};
-pub use nav::{NavDestination, NavEntity, ReviewSubfilter};
+pub use inspector::{InspectorAction, InspectorEntity};
+pub use nav::{NavDestination, NavEntity, ReviewSubfilter, SimilarAnchor, ToastMessage};
 pub use telemetry::{ConnectionState, GpuControlAction, TelemetryEntity};

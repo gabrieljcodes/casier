@@ -17,13 +17,15 @@ use std::time::Duration;
 
 use casier_client::{CasierClient, ClientError};
 use casier_protocol::{
-    GpuActionResponse, GpuTelemetry, ListItemsQuery, ListItemsResponse, MetaResponse, SearchQuery,
-    SearchResponse, SseEvent, StatusResponse,
+    GpuActionResponse, GpuTelemetry, InboxRequest, InboxResponse, ItemDetail, ListItemsQuery,
+    ListItemsResponse, MetaResponse, MoveRequest, MoveResponse, PinResponse, SearchQuery,
+    SearchResponse, SimilarQuery, SseEvent, StatusResponse, UndoRequest, UndoResponse,
 };
 use gpui::RenderImage;
 use tokio::sync::{Notify, Semaphore, watch};
 use uuid::Uuid;
 
+use crate::desktop::{FileRevealer, RevealOutcome, ZbusFileRevealer};
 use crate::state::ConnectionState;
 use crate::thumbs::decode_webp_to_render_image;
 
@@ -104,6 +106,7 @@ pub struct BridgeReceivers {
 /// Thin-client Tokio bridge managing UDS keep-alive requests and resilient SSE streaming.
 pub struct DaemonBridge {
     client: CasierClient,
+    revealer: Arc<dyn FileRevealer>,
     runtime: Option<tokio::runtime::Runtime>,
     shutdown_tx: watch::Sender<bool>,
     reconnect_notify: Arc<Notify>,
@@ -119,6 +122,15 @@ impl DaemonBridge {
     /// Panics only if the OS refuses to spawn a 2-thread Tokio runtime.
     #[must_use]
     pub fn start(socket_path: impl Into<PathBuf>) -> (Self, BridgeReceivers) {
+        Self::start_with_revealer(socket_path, Arc::new(ZbusFileRevealer))
+    }
+
+    /// Starts [`DaemonBridge`] with a custom [`FileRevealer`] (e.g. `MockFileRevealer` in tests).
+    #[must_use]
+    pub fn start_with_revealer(
+        socket_path: impl Into<PathBuf>,
+        revealer: Arc<dyn FileRevealer>,
+    ) -> (Self, BridgeReceivers) {
         let socket_path = socket_path.into();
         let client = CasierClient::new(&socket_path);
 
@@ -151,6 +163,7 @@ impl DaemonBridge {
 
         let bridge = Self {
             client,
+            revealer,
             runtime: Some(runtime),
             shutdown_tx,
             reconnect_notify,
@@ -321,6 +334,167 @@ impl DaemonBridge {
             },
             rx,
         )
+    }
+
+    /// Executes an abortable `GET /v1/items/{id}` detail fetch on the Tokio runtime.
+    #[must_use]
+    pub fn fetch_item_detail(
+        &self,
+        id: Uuid,
+    ) -> (
+        Option<CancellableOp>,
+        async_channel::Receiver<Result<ItemDetail, String>>,
+    ) {
+        let (tx, rx) = async_channel::bounded(1);
+        let Some(ref rt) = self.runtime else {
+            let _ = tx.try_send(Err("daemon bridge stopped".to_owned()));
+            return (None, rx);
+        };
+        let client = self.client.clone();
+        let handle = rt.spawn(async move {
+            let res = client.get_item(id).await.map_err(|err| err.to_string());
+            let _ = tx.send(res).await;
+        });
+        (
+            Some(CancellableOp {
+                abort: handle.abort_handle(),
+            }),
+            rx,
+        )
+    }
+
+    /// Executes an abortable `POST /v1/search/similar/{id}` query on the Tokio runtime.
+    #[must_use]
+    pub fn fetch_similar(
+        &self,
+        id: Uuid,
+        query: SimilarQuery,
+    ) -> (
+        Option<CancellableOp>,
+        async_channel::Receiver<Result<SearchResponse, String>>,
+    ) {
+        let (tx, rx) = async_channel::bounded(1);
+        let Some(ref rt) = self.runtime else {
+            let _ = tx.try_send(Err("daemon bridge stopped".to_owned()));
+            return (None, rx);
+        };
+        let client = self.client.clone();
+        let handle = rt.spawn(async move {
+            let res = client
+                .similar_item(id, &query)
+                .await
+                .map_err(|err| err.to_string());
+            let _ = tx.send(res).await;
+        });
+        (
+            Some(CancellableOp {
+                abort: handle.abort_handle(),
+            }),
+            rx,
+        )
+    }
+
+    /// Executes `POST /v1/items/{id}/move` (recording `routing_feedback`) on the Tokio runtime.
+    #[must_use]
+    pub fn move_item(
+        &self,
+        id: Uuid,
+        req: MoveRequest,
+    ) -> async_channel::Receiver<Result<MoveResponse, String>> {
+        let (tx, rx) = async_channel::bounded(1);
+        let Some(ref rt) = self.runtime else {
+            let _ = tx.try_send(Err("daemon bridge stopped".to_owned()));
+            return rx;
+        };
+        let client = self.client.clone();
+        rt.spawn(async move {
+            let res = client
+                .move_item(id, &req)
+                .await
+                .map_err(|err| err.to_string());
+            let _ = tx.send(res).await;
+        });
+        rx
+    }
+
+    /// Executes `POST /v1/items/{id}/pin` on the Tokio runtime.
+    #[must_use]
+    pub fn set_pin(
+        &self,
+        id: Uuid,
+        pinned: bool,
+    ) -> async_channel::Receiver<Result<PinResponse, String>> {
+        let (tx, rx) = async_channel::bounded(1);
+        let Some(ref rt) = self.runtime else {
+            let _ = tx.try_send(Err("daemon bridge stopped".to_owned()));
+            return rx;
+        };
+        let client = self.client.clone();
+        rt.spawn(async move {
+            let res = client
+                .set_pin(id, pinned)
+                .await
+                .map_err(|err| err.to_string());
+            let _ = tx.send(res).await;
+        });
+        rx
+    }
+
+    /// Executes `POST /v1/undo` on the Tokio runtime.
+    #[must_use]
+    pub fn undo(
+        &self,
+        req: UndoRequest,
+    ) -> async_channel::Receiver<Result<UndoResponse, String>> {
+        let (tx, rx) = async_channel::bounded(1);
+        let Some(ref rt) = self.runtime else {
+            let _ = tx.try_send(Err("daemon bridge stopped".to_owned()));
+            return rx;
+        };
+        let client = self.client.clone();
+        rt.spawn(async move {
+            let res = client.undo(&req).await.map_err(|err| err.to_string());
+            let _ = tx.send(res).await;
+        });
+        rx
+    }
+
+    /// Executes `POST /v1/inbox` on the Tokio runtime.
+    #[must_use]
+    pub fn inbox_add(
+        &self,
+        req: InboxRequest,
+    ) -> async_channel::Receiver<Result<InboxResponse, String>> {
+        let (tx, rx) = async_channel::bounded(1);
+        let Some(ref rt) = self.runtime else {
+            let _ = tx.try_send(Err("daemon bridge stopped".to_owned()));
+            return rx;
+        };
+        let client = self.client.clone();
+        rt.spawn(async move {
+            let res = client.inbox_add(&req).await.map_err(|err| err.to_string());
+            let _ = tx.send(res).await;
+        });
+        rx
+    }
+
+    /// Invokes `org.freedesktop.FileManager1.ShowItems` via the bridge's Tokio runtime.
+    #[must_use]
+    pub fn reveal_path(
+        &self,
+        path: PathBuf,
+    ) -> async_channel::Receiver<Result<RevealOutcome, String>> {
+        let (tx, rx) = async_channel::bounded(1);
+        let Some(ref rt) = self.runtime else {
+            let _ = tx.try_send(Err("daemon bridge stopped".to_owned()));
+            return rx;
+        };
+        let revealer = self.revealer.clone();
+        rt.spawn(async move {
+            let res = revealer.reveal(&path).await;
+            let _ = tx.send(res).await;
+        });
+        rx
     }
 
     /// Executes `POST /v1/gpu/drain` on the Tokio runtime and returns a one-shot async receiver.

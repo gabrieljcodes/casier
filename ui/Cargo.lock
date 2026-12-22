@@ -826,6 +826,7 @@ dependencies = [
  "gpui",
  "gpui_platform",
  "image",
+ "jiff",
  "serde",
  "serde_json",
  "tokio",
@@ -833,6 +834,7 @@ dependencies = [
  "tracing-subscriber",
  "unicode-segmentation",
  "uuid",
+ "zbus 5.19.0",
 ]
 
 [[package]]
@@ -6984,6 +6986,7 @@ dependencies = [
  "rustix",
  "serde",
  "serde_repr",
+ "tokio",
  "tracing",
  "uds_windows",
  "uuid",

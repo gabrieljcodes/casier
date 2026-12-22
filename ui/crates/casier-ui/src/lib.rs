@@ -3,6 +3,7 @@
 
 pub mod bridge;
 pub mod components;
+pub mod desktop;
 pub mod fonts;
 pub mod single_instance;
 pub mod state;

@@ -1,30 +1,44 @@
-//! Root shell composing Topbar, Sidebar, Virtualized `GridView`, Collapsible Inspector, and `StatusBar`.
+//! Root shell composing Topbar, Sidebar, Virtualized `GridView`, Collapsible `InspectorView`,
+//! `MovePicker`, `CaptureModal`, discrete Toast banner, and `StatusBar`.
 //!
 //! **Render-isolation invariant:** [`CasierShell`] NEVER observes [`TelemetryEntity`].
 //! All live `GpuStateChanged` updates route directly into [`TelemetryEntity`], repainting
-//! strictly [`GpuPillView`] and [`StatusBarView`] while `SidebarView` and `GridView` stay
-//! cached via `.cached(StyleRefinement)` with **0** re-renders.
+//! strictly [`GpuPillView`] and [`StatusBarView`] while `SidebarView`, `GridView`, and open
+//! `InspectorView` stay cached via `.cached(StyleRefinement)` with **0** re-renders.
 
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use casier_protocol::SseEvent;
+use casier_protocol::{ItemDetail, SseEvent, UndoRequest};
 use gpui::{
     App, Context, Entity, FocusHandle, Focusable, KeyBinding, StyleRefinement, Subscription, Task,
     Window, actions, div, prelude::*, px,
 };
+use uuid::Uuid;
 
 use crate::bridge::{BridgeEvent, BridgeReceivers, DaemonBridge};
-use crate::components::{GpuPillView, TextInput, TextInputEvent, register_text_input_keybindings};
-use crate::state::{CatalogEntity, NavDestination, NavEntity, ReviewSubfilter, TelemetryEntity};
+use crate::components::{
+    CaptureModal, CaptureModalEvent, GpuPillView, MovePicker, MovePickerEvent, MovePickerTarget,
+    TextInput, TextInputEvent, infer_extension, register_text_input_keybindings,
+};
+use crate::desktop::{RevealOutcome, select_reveal_path};
+use crate::state::{
+    CatalogEntity, InspectorAction, InspectorEntity, NavDestination, NavEntity, ReviewSubfilter,
+    SimilarAnchor, TelemetryEntity, ToastMessage,
+};
 use crate::theme::{FONT_MONO, FONT_SANS, Theme, font_size, layout};
 use crate::thumbs::{DEFAULT_THUMB_LRU_CAPACITY, ThumbCacheEntity};
-use crate::views::{GridView, SidebarView, StatusBarView, TopbarView};
+use crate::views::{
+    GridView, GridViewEvent, InspectorView, InspectorViewEvent, SidebarView, StatusBarView,
+    TopbarView,
+};
 
 const SHELL_KEY_CONTEXT: &str = "CasierShell";
+const SHELL_NON_INPUT_CONTEXT: &str = "CasierShell && !CasierTextInput";
 const SSE_REFRESH_COALESCE_MS: u64 = 150;
+const TOAST_TTL_SECS: u64 = 4;
 
 actions!(
     casier_shell,
@@ -32,6 +46,11 @@ actions!(
         FocusSearch,
         ToggleCapture,
         ToggleInspector,
+        UndoAction,
+        OpenMovePicker,
+        TogglePin,
+        FindSimilar,
+        RevealInFileManager,
         DismissOverlay,
         GridUp,
         GridDown,
@@ -41,18 +60,26 @@ actions!(
 );
 
 /// Registers global keyboard shortcuts for `CasierShell` and `TextInput`.
+///
+/// Single-key shortcuts (`u`, `m`, `p`, `s`, `o`, `i`, `/`, arrow keys) are strictly gated to
+/// `CasierShell && !CasierTextInput` so they NEVER fire while typing in any `TextInput`.
 pub fn register_shell_keybindings(cx: &mut App) {
     register_text_input_keybindings(cx);
     cx.bind_keys([
         KeyBinding::new("ctrl-k", FocusSearch, Some(SHELL_KEY_CONTEXT)),
-        KeyBinding::new("/", FocusSearch, Some(SHELL_KEY_CONTEXT)),
+        KeyBinding::new("/", FocusSearch, Some(SHELL_NON_INPUT_CONTEXT)),
         KeyBinding::new("ctrl-n", ToggleCapture, Some(SHELL_KEY_CONTEXT)),
-        KeyBinding::new("i", ToggleInspector, Some(SHELL_KEY_CONTEXT)),
+        KeyBinding::new("i", ToggleInspector, Some(SHELL_NON_INPUT_CONTEXT)),
+        KeyBinding::new("u", UndoAction, Some(SHELL_NON_INPUT_CONTEXT)),
+        KeyBinding::new("m", OpenMovePicker, Some(SHELL_NON_INPUT_CONTEXT)),
+        KeyBinding::new("p", TogglePin, Some(SHELL_NON_INPUT_CONTEXT)),
+        KeyBinding::new("s", FindSimilar, Some(SHELL_NON_INPUT_CONTEXT)),
+        KeyBinding::new("o", RevealInFileManager, Some(SHELL_NON_INPUT_CONTEXT)),
         KeyBinding::new("escape", DismissOverlay, Some(SHELL_KEY_CONTEXT)),
-        KeyBinding::new("up", GridUp, Some(SHELL_KEY_CONTEXT)),
-        KeyBinding::new("down", GridDown, Some(SHELL_KEY_CONTEXT)),
-        KeyBinding::new("left", GridLeft, Some(SHELL_KEY_CONTEXT)),
-        KeyBinding::new("right", GridRight, Some(SHELL_KEY_CONTEXT)),
+        KeyBinding::new("up", GridUp, Some(SHELL_NON_INPUT_CONTEXT)),
+        KeyBinding::new("down", GridDown, Some(SHELL_NON_INPUT_CONTEXT)),
+        KeyBinding::new("left", GridLeft, Some(SHELL_NON_INPUT_CONTEXT)),
+        KeyBinding::new("right", GridRight, Some(SHELL_NON_INPUT_CONTEXT)),
     ]);
 }
 
@@ -62,6 +89,7 @@ pub struct ShellCounters {
     pub root_renders: Arc<AtomicUsize>,
     pub grid_renders: Arc<AtomicUsize>,
     pub sidebar_renders: Arc<AtomicUsize>,
+    pub inspector_renders: Arc<AtomicUsize>,
     pub gpu_pill_renders: Arc<AtomicUsize>,
     pub statusbar_renders: Arc<AtomicUsize>,
 }
@@ -73,15 +101,21 @@ pub struct CasierShell {
     telemetry: Entity<TelemetryEntity>,
     nav: Entity<NavEntity>,
     catalog: Entity<CatalogEntity>,
+    inspector_state: Entity<InspectorEntity>,
     thumbs: Entity<ThumbCacheEntity>,
     search_input: Entity<TextInput>,
     gpu_pill: Entity<GpuPillView>,
     topbar: Entity<TopbarView>,
     sidebar: Entity<SidebarView>,
     grid: Entity<GridView>,
+    inspector_view: Entity<InspectorView>,
+    move_picker: Entity<MovePicker>,
+    capture_modal: Entity<CaptureModal>,
     statusbar: Entity<StatusBarView>,
     bridge: Option<Arc<DaemonBridge>>,
     sse_refresh_task: Option<Task<()>>,
+    toast_timer_task: Option<Task<()>>,
+    pending_capture_clear: bool,
     _subs: Vec<Subscription>,
     render_counter: Option<Arc<AtomicUsize>>,
 }
@@ -97,6 +131,15 @@ struct NavQueryKey {
     destination: NavDestination,
     review_subfilter: ReviewSubfilter,
     search_mode: casier_protocol::SearchMode,
+    similar_source: Option<SimilarAnchor>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct ShellChromeKey {
+    inspector_open: bool,
+    capture_drawer_open: bool,
+    move_picker_item_id: Option<Uuid>,
+    toast: Option<ToastMessage>,
 }
 
 impl CasierShell {
@@ -130,6 +173,7 @@ impl CasierShell {
         let telemetry = cx.new(|_| TelemetryEntity::new(socket_path));
         let nav = cx.new(|_| NavEntity::default());
         let catalog = cx.new(|_| CatalogEntity::new());
+        let inspector_state = cx.new(|_| InspectorEntity::new());
         let thumbs = cx.new(|_| ThumbCacheEntity::new(DEFAULT_THUMB_LRU_CAPACITY));
         let search_input =
             cx.new(|cx| TextInput::new("Buscar visual, texto ou links... (Ctrl+K)", cx));
@@ -163,6 +207,22 @@ impl CasierShell {
             }
             g
         });
+        let inspector_view = cx.new(|cx| {
+            let mut iv = InspectorView::new(
+                inspector_state.clone(),
+                nav.clone(),
+                catalog.clone(),
+                thumbs.clone(),
+                bridge.clone(),
+                cx,
+            );
+            if let Some(ref c) = counters {
+                iv = iv.with_render_counter(c.inspector_renders.clone());
+            }
+            iv
+        });
+        let move_picker = cx.new(|cx| MovePicker::new(nav.clone(), bridge.clone(), cx));
+        let capture_modal = cx.new(|cx| CaptureModal::new(bridge.clone(), cx));
         let statusbar = cx.new(|cx| {
             let mut bar = StatusBarView::new(telemetry.clone(), nav.clone(), bridge.clone(), cx);
             if let Some(ref c) = counters {
@@ -173,46 +233,68 @@ impl CasierShell {
 
         let mut subs = Vec::new();
         // Root observes ONLY nav structural toggles & query-key transitions — NEVER telemetry!
-        let mut last_inspector = false;
-        let mut last_capture = false;
+        let mut last_chrome = ShellChromeKey {
+            inspector_open: false,
+            capture_drawer_open: false,
+            move_picker_item_id: None,
+            toast: None,
+        };
         let mut last_query_key = {
             let st = nav.read(cx);
             NavQueryKey {
                 destination: st.destination.clone(),
                 review_subfilter: st.review_subfilter,
                 search_mode: st.search_mode,
+                similar_source: st.similar_source.clone(),
             }
         };
         subs.push(cx.observe(&nav, move |this, nav_entity, cx| {
-            let (inspector_open, capture_open, next_key) = {
+            let (next_chrome, next_key) = {
                 let st = nav_entity.read(cx);
                 (
-                    st.inspector_open,
-                    st.capture_drawer_open,
+                    ShellChromeKey {
+                        inspector_open: st.inspector_open,
+                        capture_drawer_open: st.capture_drawer_open,
+                        move_picker_item_id: st.move_picker_item_id,
+                        toast: st.toast.clone(),
+                    },
                     NavQueryKey {
                         destination: st.destination.clone(),
                         review_subfilter: st.review_subfilter,
                         search_mode: st.search_mode,
+                        similar_source: st.similar_source.clone(),
                     },
                 )
             };
             if next_key != last_query_key {
-                let view_changed = next_key.destination != last_query_key.destination;
+                let scope_changed = next_key.destination != last_query_key.destination
+                    || next_key.similar_source != last_query_key.similar_source;
                 last_query_key = next_key;
-                if view_changed {
-                    // Explicit VRAM cleanup when navigating across views/categories.
+                if scope_changed {
+                    // Explicit VRAM cleanup when navigating across views/categories/similar mode.
                     this.thumbs.update(cx, |cache, cx| cache.clear_all(None, cx));
                 }
                 this.trigger_catalog_reload(false, false, cx);
             }
-            if inspector_open != last_inspector || capture_open != last_capture {
-                last_inspector = inspector_open;
-                last_capture = capture_open;
+            if next_chrome != last_chrome {
+                let inspector_toggled = next_chrome.inspector_open != last_chrome.inspector_open;
+                let now_open = next_chrome.inspector_open;
+                last_chrome = next_chrome;
+                if inspector_toggled {
+                    if now_open {
+                        this.sync_inspector_for_selection(false, cx);
+                    } else {
+                        // Zero fetches while collapsed — abort any in-flight detail request.
+                        this.inspector_state.update(cx, |insp, cx| {
+                            insp.load_if_open(None, false, false, None, cx);
+                        });
+                    }
+                }
                 cx.notify();
             }
         }));
 
-        // Wire TextInput events into NavEntity + debounced Omni-Search + Escape delegation.
+        // Wire Omni-Search TextInput events into NavEntity + debounced search + Esc hierarchy.
         subs.push(cx.subscribe(
             &search_input,
             |this, _input, event: &TextInputEvent, cx| match event {
@@ -222,6 +304,9 @@ impl CasierShell {
                     let is_now_empty = q.trim().is_empty();
                     this.nav.update(cx, |nav, cx| {
                         nav.search_query = q;
+                        if !is_now_empty {
+                            nav.similar_source = None;
+                        }
                         cx.notify();
                     });
                     if was_empty != is_now_empty {
@@ -233,36 +318,144 @@ impl CasierShell {
                     let q = query.clone();
                     this.nav.update(cx, |nav, cx| {
                         nav.search_query = q;
+                        nav.similar_source = None;
                         cx.notify();
                     });
                     this.trigger_catalog_reload(false, false, cx);
                 }
                 TextInputEvent::Escaped => {
-                    // Priority 1: dismiss GpuPopover without corrupting TextInput focus!
-                    let dismissed_popover =
-                        this.gpu_pill.update(cx, GpuPillView::dismiss_popover);
-                    if dismissed_popover {
-                        return;
+                    this.dismiss_top_overlay(cx);
+                }
+            },
+        ));
+
+        // Wire GridView events (selection, duplicates inline actions, Similar exit, inline inbox).
+        subs.push(
+            cx.subscribe(&grid, |this, _grid, event: &GridViewEvent, cx| match event {
+                GridViewEvent::ItemSelected(id) => {
+                    let open = this.nav.read(cx).inspector_open;
+                    if open {
+                        let bridge = this.bridge.clone();
+                        this.inspector_state.update(cx, |insp, cx| {
+                            insp.load_if_open(Some(*id), true, false, bridge, cx);
+                        });
                     }
-                    // Priority 2: close capture drawer if open.
-                    let closed_drawer = this.nav.update(cx, |nav, cx| {
-                        if nav.capture_drawer_open {
-                            nav.capture_drawer_open = false;
+                }
+                GridViewEvent::UndoItem(id) => {
+                    this.trigger_undo(Some(*id), cx);
+                }
+                GridViewEvent::InspectCanonical(id) => {
+                    this.inspect_specific_item(*id, cx);
+                }
+                GridViewEvent::RevealPath(path) => {
+                    this.trigger_reveal_path(path.clone(), cx);
+                }
+                GridViewEvent::ExitSimilar => {
+                    this.nav.update(cx, |nav, cx| {
+                        if nav.exit_similar() {
                             cx.notify();
-                            true
-                        } else {
-                            false
                         }
                     });
-                    if closed_drawer {
-                        return;
-                    }
-                    // Priority 3: close inspector if open.
+                }
+                GridViewEvent::InboxCaptured(detail) => {
+                    this.handle_inbox_captured(detail, false, cx);
+                }
+                GridViewEvent::EscapePressed => {
+                    this.dismiss_top_overlay(cx);
+                }
+            }),
+        );
+
+        // Wire InspectorView direct actions.
+        subs.push(cx.subscribe(
+            &inspector_view,
+            |this, _iv, event: &InspectorViewEvent, cx| match event {
+                InspectorViewEvent::UndoItem(id) => {
+                    this.trigger_undo(Some(*id), cx);
+                }
+                InspectorViewEvent::OpenMovePicker(id) => {
+                    this.open_move_picker_for(*id, None, cx);
+                }
+                InspectorViewEvent::TogglePin {
+                    item_id,
+                    next_pinned,
+                } => {
+                    this.trigger_toggle_pin(*item_id, *next_pinned, cx);
+                }
+                InspectorViewEvent::FindSimilar { item_id, title } => {
                     this.nav.update(cx, |nav, cx| {
-                        if nav.inspector_open {
-                            nav.inspector_open = false;
-                            cx.notify();
-                        }
+                        nav.enter_similar(*item_id, title.clone());
+                        cx.notify();
+                    });
+                }
+                InspectorViewEvent::RevealPath(path) => {
+                    this.trigger_reveal_path(path.clone(), cx);
+                }
+                InspectorViewEvent::InspectItem(id) => {
+                    this.inspect_specific_item(*id, cx);
+                }
+                InspectorViewEvent::CloseInspector => {
+                    this.nav.update(cx, |nav, cx| {
+                        nav.inspector_open = false;
+                        cx.notify();
+                    });
+                }
+            },
+        ));
+
+        // Wire MovePicker events.
+        subs.push(cx.subscribe(
+            &move_picker,
+            |this, _picker, event: &MovePickerEvent, cx| match event {
+                MovePickerEvent::Moved {
+                    item,
+                    category_folder,
+                } => {
+                    this.nav.update(cx, |nav, cx| {
+                        nav.move_picker_item_id = None;
+                        cx.notify();
+                    });
+                    this.inspector_state.update(cx, |insp, cx| {
+                        insp.set_detail_direct((**item).clone());
+                        cx.notify();
+                    });
+                    this.show_toast(true, format!("Movido para {category_folder}"), cx);
+                    if let Some(ref bridge) = this.bridge {
+                        bridge.trigger_rehydrate();
+                    }
+                    this.trigger_catalog_reload(false, true, cx);
+                }
+                MovePickerEvent::EscapePressed => {
+                    this.dismiss_top_overlay(cx);
+                }
+                MovePickerEvent::Cancelled => {
+                    this.close_move_picker(cx);
+                }
+            },
+        ));
+
+        // Wire CaptureModal events.
+        subs.push(cx.subscribe(
+            &capture_modal,
+            |this, _modal, event: &CaptureModalEvent, cx| match event {
+                CaptureModalEvent::Captured {
+                    item,
+                    event_exported,
+                } => {
+                    this.pending_capture_clear = true;
+                    this.nav.update(cx, |nav, cx| {
+                        nav.capture_drawer_open = false;
+                        cx.notify();
+                    });
+                    this.handle_inbox_captured(item, *event_exported, cx);
+                }
+                CaptureModalEvent::EscapePressed => {
+                    this.dismiss_top_overlay(cx);
+                }
+                CaptureModalEvent::Cancelled => {
+                    this.nav.update(cx, |nav, cx| {
+                        nav.capture_drawer_open = false;
+                        cx.notify();
                     });
                 }
             },
@@ -274,18 +467,346 @@ impl CasierShell {
             telemetry,
             nav,
             catalog,
+            inspector_state,
             thumbs,
             search_input,
             gpu_pill,
             topbar,
             sidebar,
             grid,
+            inspector_view,
+            move_picker,
+            capture_modal,
             statusbar,
             bridge,
             sse_refresh_task: None,
+            toast_timer_task: None,
+            pending_capture_clear: false,
             _subs: subs,
             render_counter: counters.map(|c| c.root_renders),
         }
+    }
+
+    fn show_toast(&mut self, ok: bool, text: impl Into<String>, cx: &mut Context<Self>) {
+        self.nav.update(cx, |nav, cx| {
+            nav.set_toast(ok, text);
+            cx.notify();
+        });
+        let task = cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_secs(TOAST_TTL_SECS))
+                .await;
+            let _ = this.update(cx, |shell, cx| {
+                shell.toast_timer_task = None;
+                shell.nav.update(cx, |nav, cx| {
+                    if nav.toast.take().is_some() {
+                        cx.notify();
+                    }
+                });
+            });
+        });
+        self.toast_timer_task = Some(task);
+    }
+
+    fn handle_inbox_captured(
+        &mut self,
+        detail: &ItemDetail,
+        event_exported: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let msg = if event_exported {
+            format!("Compromisso .ics salvo: {}", detail.item.title)
+        } else {
+            format!("Capturado no Chat-Inbox: {}", detail.item.title)
+        };
+        self.show_toast(true, msg, cx);
+        if let Some(ref bridge) = self.bridge {
+            bridge.trigger_rehydrate();
+        }
+        self.trigger_catalog_reload(false, true, cx);
+    }
+
+    fn sync_inspector_for_selection(&self, force_reload: bool, cx: &mut Context<Self>) {
+        let inspector_open = self.nav.read(cx).inspector_open;
+        let selected_id = self.catalog.read(cx).selected_id;
+        let bridge = self.bridge.clone();
+        self.inspector_state.update(cx, |insp, cx| {
+            insp.load_if_open(selected_id, inspector_open, force_reload, bridge, cx);
+        });
+    }
+
+    fn inspect_specific_item(&self, item_id: Uuid, cx: &mut Context<Self>) {
+        self.nav.update(cx, |nav, cx| {
+            nav.inspector_open = true;
+            cx.notify();
+        });
+        let bridge = self.bridge.clone();
+        self.inspector_state.update(cx, |insp, cx| {
+            insp.load_if_open(Some(item_id), true, true, bridge, cx);
+        });
+    }
+
+    fn close_move_picker(&self, cx: &mut Context<Self>) {
+        self.move_picker.update(cx, MovePicker::reset);
+        self.nav.update(cx, |nav, cx| {
+            if nav.move_picker_item_id.take().is_some() {
+                cx.notify();
+            }
+        });
+    }
+
+    fn open_move_picker_for(
+        &mut self,
+        item_id: Uuid,
+        window: Option<&Window>,
+        cx: &mut Context<Self>,
+    ) {
+        let target = {
+            let insp = self.inspector_state.read(cx);
+            if let Some(ref d) = insp.detail
+                && d.item.id == item_id
+            {
+                MovePickerTarget {
+                    item_id,
+                    title: d.item.title.clone(),
+                    current_category: d.item.category_slug.clone(),
+                    original_filename: d.file.as_ref().map(|f| f.original_filename.clone()),
+                    original_ext: d.file.as_ref().and_then(|f| {
+                        infer_extension(f.ext.as_deref(), Some(&f.original_filename))
+                    }),
+                }
+            } else if let Some(entry) = self.catalog.read(cx).entry_by_id(item_id) {
+                MovePickerTarget {
+                    item_id,
+                    title: entry.item.title.clone(),
+                    current_category: entry.item.category_slug.clone(),
+                    original_filename: entry.file.as_ref().map(|f| f.original_filename.clone()),
+                    original_ext: entry.file.as_ref().and_then(|f| {
+                        infer_extension(f.ext.as_deref(), Some(&f.original_filename))
+                    }),
+                }
+            } else {
+                self.show_toast(false, "Selecione um item antes de corrigir pasta.", cx);
+                return;
+            }
+        };
+
+        self.move_picker.update(cx, |picker, cx| {
+            picker.open_for(target, window, cx);
+        });
+        self.nav.update(cx, |nav, cx| {
+            nav.capture_drawer_open = false;
+            nav.move_picker_item_id = Some(item_id);
+            cx.notify();
+        });
+    }
+
+    fn trigger_undo(&mut self, item_id: Option<Uuid>, cx: &mut Context<Self>) {
+        if self.inspector_state.read(cx).action_in_flight.is_some() {
+            return;
+        }
+        let Some(bridge) = self.bridge.clone() else {
+            self.show_toast(false, "casierd offline — Desfazer indisponível.", cx);
+            return;
+        };
+        let target_id = item_id.or_else(|| self.catalog.read(cx).selected_id);
+        self.inspector_state.update(cx, |insp, cx| {
+            insp.action_in_flight = Some(InspectorAction::Undo);
+            cx.notify();
+        });
+
+        let req = UndoRequest {
+            batch_id: None,
+            item_id: target_id,
+            last: target_id.is_none(),
+        };
+        let rx = bridge.undo(req);
+        cx.spawn(async move |this, cx| {
+            let outcome = rx
+                .recv()
+                .await
+                .unwrap_or_else(|_| Err("canal do casierd encerrado".to_owned()));
+            let _ = this.update(cx, |shell, cx| {
+                shell.inspector_state.update(cx, |insp, cx| {
+                    insp.action_in_flight = None;
+                    cx.notify();
+                });
+                match outcome {
+                    Ok(resp) => {
+                        shell.show_toast(
+                            true,
+                            format!(
+                                "Desfeito ({} operação(ões) revertida(s))",
+                                resp.reverted_ops
+                            ),
+                            cx,
+                        );
+                        if let Some(ref b) = shell.bridge {
+                            b.trigger_rehydrate();
+                        }
+                        shell.trigger_catalog_reload(false, true, cx);
+                        shell.sync_inspector_for_selection(true, cx);
+                    }
+                    Err(err) => {
+                        shell.show_toast(false, format!("Erro ao desfazer: {err}"), cx);
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn trigger_toggle_pin(
+        &mut self,
+        item_id: Uuid,
+        next_pinned: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.inspector_state.read(cx).action_in_flight.is_some() {
+            return;
+        }
+        let Some(bridge) = self.bridge.clone() else {
+            self.show_toast(false, "casierd offline — Pin/Unpin indisponível.", cx);
+            return;
+        };
+
+        self.inspector_state.update(cx, |insp, cx| {
+            insp.action_in_flight = Some(InspectorAction::Pin);
+            cx.notify();
+        });
+
+        let rx = bridge.set_pin(item_id, next_pinned);
+        cx.spawn(async move |this, cx| {
+            let outcome = rx
+                .recv()
+                .await
+                .unwrap_or_else(|_| Err("canal do casierd encerrado".to_owned()));
+            let _ = this.update(cx, |shell, cx| {
+                shell.inspector_state.update(cx, |insp, cx| {
+                    insp.action_in_flight = None;
+                    if let Ok(resp) = outcome {
+                        insp.set_pinned_local(resp.item_id, resp.pinned);
+                    }
+                    cx.notify();
+                });
+                match outcome {
+                    Ok(resp) => {
+                        shell.catalog.update(cx, |cat, cx| {
+                            if let Some(entry) =
+                                cat.entries.iter_mut().find(|e| e.item.id == resp.item_id)
+                            {
+                                entry.item.pinned = resp.pinned;
+                                cx.notify();
+                            }
+                        });
+                        let label = if resp.pinned {
+                            "Item fixado (protegido contra auto-movimento)"
+                        } else {
+                            "Item desafixado"
+                        };
+                        shell.show_toast(true, label, cx);
+                    }
+                    Err(err) => {
+                        shell.show_toast(false, format!("Erro no Pin: {err}"), cx);
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn trigger_reveal_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if self.inspector_state.read(cx).action_in_flight.is_some() {
+            return;
+        }
+        let Some(bridge) = self.bridge.clone() else {
+            self.show_toast(false, "casierd offline — bridge indisponível.", cx);
+            return;
+        };
+
+        self.inspector_state.update(cx, |insp, cx| {
+            insp.action_in_flight = Some(InspectorAction::Reveal);
+            cx.notify();
+        });
+
+        let rx = bridge.reveal_path(path);
+        cx.spawn(async move |this, cx| {
+            let outcome = rx
+                .recv()
+                .await
+                .unwrap_or_else(|_| Err("canal do casierd encerrado".to_owned()));
+            let _ = this.update(cx, |shell, cx| {
+                shell.inspector_state.update(cx, |insp, cx| {
+                    insp.action_in_flight = None;
+                    cx.notify();
+                });
+                match outcome {
+                    Ok(RevealOutcome::Shown { .. }) => {
+                        shell.show_toast(true, "Arquivo destacado no Thunar", cx);
+                    }
+                    Ok(RevealOutcome::Unavailable { reason, .. }) => {
+                        shell.show_toast(false, reason, cx);
+                    }
+                    Err(err) => {
+                        shell.show_toast(false, format!("Erro ao abrir pasta: {err}"), cx);
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Deterministic `Esc` precedence chain:
+    /// 1. Close `GpuPopover` (preserving `TextInput` focus)
+    /// 2. Close `MovePicker`
+    /// 3. Close `CaptureModal`
+    /// 4. Exit `Similares` mode
+    /// 5. Collapse `InspectorView`
+    pub fn dismiss_top_overlay(&mut self, cx: &mut Context<Self>) -> bool {
+        // Priority 1: GpuPopover
+        if self.gpu_pill.update(cx, GpuPillView::dismiss_popover) {
+            return true;
+        }
+        // Priority 2: MovePicker
+        if self.nav.read(cx).move_picker_item_id.is_some() {
+            self.close_move_picker(cx);
+            return true;
+        }
+        // Priority 3: CaptureModal
+        let closed_capture = self.nav.update(cx, |nav, cx| {
+            if nav.capture_drawer_open {
+                nav.capture_drawer_open = false;
+                cx.notify();
+                true
+            } else {
+                false
+            }
+        });
+        if closed_capture {
+            return true;
+        }
+        // Priority 4: Similares mode
+        let exited_similar = self.nav.update(cx, |nav, cx| {
+            if nav.exit_similar() {
+                cx.notify();
+                true
+            } else {
+                false
+            }
+        });
+        if exited_similar {
+            return true;
+        }
+        // Priority 5: Collapse InspectorView
+        self.nav.update(cx, |nav, cx| {
+            if nav.inspector_open {
+                nav.inspector_open = false;
+                cx.notify();
+                true
+            } else {
+                false
+            }
+        })
     }
 
     fn trigger_catalog_reload(
@@ -313,6 +834,9 @@ impl CasierShell {
                 }
                 // Preserve active search query AND selected item across background SSE updates.
                 shell.trigger_catalog_reload(false, true, cx);
+                if shell.nav.read(cx).inspector_open {
+                    shell.sync_inspector_for_selection(true, cx);
+                }
             });
         });
         self.sse_refresh_task = Some(task);
@@ -393,6 +917,12 @@ impl CasierShell {
         self.catalog.clone()
     }
 
+    /// Exposes the [`InspectorEntity`] handle.
+    #[must_use]
+    pub fn inspector_state(&self) -> Entity<InspectorEntity> {
+        self.inspector_state.clone()
+    }
+
     /// Exposes the [`ThumbCacheEntity`] handle.
     #[must_use]
     pub fn thumbs(&self) -> Entity<ThumbCacheEntity> {
@@ -403,6 +933,24 @@ impl CasierShell {
     #[must_use]
     pub fn search_input(&self) -> Entity<TextInput> {
         self.search_input.clone()
+    }
+
+    /// Exposes the [`CaptureModal`] handle.
+    #[must_use]
+    pub fn capture_modal(&self) -> Entity<CaptureModal> {
+        self.capture_modal.clone()
+    }
+
+    /// Exposes the [`MovePicker`] handle.
+    #[must_use]
+    pub fn move_picker(&self) -> Entity<MovePicker> {
+        self.move_picker.clone()
+    }
+
+    /// Exposes the [`GridView`] handle.
+    #[must_use]
+    pub fn grid(&self) -> Entity<GridView> {
+        self.grid.clone()
     }
 
     /// Exposes the isolated [`GpuPillView`] handle.
@@ -418,13 +966,21 @@ impl CasierShell {
     fn on_toggle_capture(
         &mut self,
         _: &ToggleCapture,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.nav.update(cx, |nav, cx| {
+        let now_open = self.nav.update(cx, |nav, cx| {
             nav.capture_drawer_open = !nav.capture_drawer_open;
+            if nav.capture_drawer_open {
+                nav.move_picker_item_id = None;
+            }
             cx.notify();
+            nav.capture_drawer_open
         });
+        if now_open {
+            self.capture_modal
+                .update(cx, |modal, cx| modal.focus_primary(window, cx));
+        }
     }
 
     fn on_toggle_inspector(
@@ -439,24 +995,89 @@ impl CasierShell {
         });
     }
 
+    fn on_undo_action(&mut self, _: &UndoAction, _window: &mut Window, cx: &mut Context<Self>) {
+        let selected = self.catalog.read(cx).selected_id;
+        self.trigger_undo(selected, cx);
+    }
+
+    fn on_open_move_picker(
+        &mut self,
+        _: &OpenMovePicker,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(id) = self.catalog.read(cx).selected_id {
+            self.open_move_picker_for(id, Some(window), cx);
+        } else {
+            self.show_toast(false, "Selecione um item antes de mover (m).", cx);
+        }
+    }
+
+    fn on_toggle_pin(&mut self, _: &TogglePin, _window: &mut Window, cx: &mut Context<Self>) {
+        let maybe_target = {
+            let cat = self.catalog.read(cx);
+            cat.selected_id
+                .and_then(|id| cat.entry_by_id(id).map(|e| (id, !e.item.pinned)))
+        };
+        if let Some((item_id, next_pinned)) = maybe_target {
+            self.trigger_toggle_pin(item_id, next_pinned, cx);
+        }
+    }
+
+    fn on_find_similar(&mut self, _: &FindSimilar, _window: &mut Window, cx: &mut Context<Self>) {
+        let maybe_anchor = {
+            let cat = self.catalog.read(cx);
+            cat.selected_id
+                .and_then(|id| cat.entry_by_id(id).map(|e| (id, e.item.title.clone())))
+        };
+        if let Some((item_id, title)) = maybe_anchor {
+            self.nav.update(cx, |nav, cx| {
+                nav.enter_similar(item_id, title);
+                cx.notify();
+            });
+        }
+    }
+
+    fn on_reveal_in_file_manager(
+        &mut self,
+        _: &RevealInFileManager,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let path = {
+            let selected_id = self.catalog.read(cx).selected_id;
+            let insp = self.inspector_state.read(cx);
+            if let Some(ref detail) = insp.detail
+                && selected_id.is_none_or(|id| id == detail.item.id)
+            {
+                select_reveal_path(detail)
+            } else if let Some(id) = selected_id
+                && let Some(entry) = self.catalog.read(cx).entry_by_id(id)
+            {
+                entry
+                    .file
+                    .as_ref()
+                    .map(|f| PathBuf::from(&f.current_path))
+                    .or_else(|| entry.item.mirror_md_path.as_ref().map(PathBuf::from))
+            } else {
+                None
+            }
+        };
+
+        if let Some(p) = path {
+            self.trigger_reveal_path(p, cx);
+        } else {
+            self.show_toast(false, "Item selecionado não possui arquivo local.", cx);
+        }
+    }
+
     fn on_dismiss_overlay(
         &mut self,
         _: &DismissOverlay,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.gpu_pill.update(cx, GpuPillView::dismiss_popover) {
-            return;
-        }
-        self.nav.update(cx, |nav, cx| {
-            if nav.capture_drawer_open {
-                nav.capture_drawer_open = false;
-                cx.notify();
-            } else if nav.inspector_open {
-                nav.inspector_open = false;
-                cx.notify();
-            }
-        });
+        self.dismiss_top_overlay(cx);
     }
 
     fn on_grid_up(&mut self, _: &GridUp, _window: &mut Window, cx: &mut Context<Self>) {
@@ -480,17 +1101,29 @@ impl CasierShell {
 
 impl Render for CasierShell {
     #[allow(clippy::too_many_lines)]
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if let Some(ref counter) = self.render_counter {
             counter.fetch_add(1, Ordering::SeqCst);
         }
+        if self.pending_capture_clear {
+            self.pending_capture_clear = false;
+            self.capture_modal
+                .update(cx, |modal, cx| modal.clear_fields(window, cx));
+        }
 
         let t = self.theme;
-        let nav = self.nav.read(cx);
-        let inspector_open = nav.inspector_open;
-        let capture_open = nav.capture_drawer_open;
+        let (inspector_open, capture_open, move_picker_open, toast) = {
+            let nav = self.nav.read(cx);
+            (
+                nav.inspector_open,
+                nav.capture_drawer_open,
+                nav.move_picker_item_id.is_some(),
+                nav.toast.clone(),
+            )
+        };
 
         div()
+            .relative()
             .flex()
             .flex_col()
             .size_full()
@@ -503,52 +1136,20 @@ impl Render for CasierShell {
             .on_action(cx.listener(Self::on_focus_search))
             .on_action(cx.listener(Self::on_toggle_capture))
             .on_action(cx.listener(Self::on_toggle_inspector))
+            .on_action(cx.listener(Self::on_undo_action))
+            .on_action(cx.listener(Self::on_open_move_picker))
+            .on_action(cx.listener(Self::on_toggle_pin))
+            .on_action(cx.listener(Self::on_find_similar))
+            .on_action(cx.listener(Self::on_reveal_in_file_manager))
             .on_action(cx.listener(Self::on_dismiss_overlay))
             .on_action(cx.listener(Self::on_grid_up))
             .on_action(cx.listener(Self::on_grid_down))
             .on_action(cx.listener(Self::on_grid_left))
             .on_action(cx.listener(Self::on_grid_right))
             .child(self.topbar.clone())
-            // Optional compact Capture drawer sheet (Ctrl+N)
-            .when(capture_open, |el| {
-                el.child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .px(px(14.0))
-                        .py(px(8.0))
-                        .bg(t.elevated)
-                        .border_b_1()
-                        .border_color(t.brass)
-                        .font_family(FONT_MONO)
-                        .text_size(px(font_size::XS))
-                        .child("CAPTURA RÁPIDA (Link / Nota / Compromisso .ics — formulário completo no Marco 9)")
-                        .child(
-                            div()
-                                .id("capture-drawer-close")
-                                .px(px(6.0))
-                                .py(px(2.0))
-                                .bg(t.card)
-                                .border_1()
-                                .border_color(t.border_hairline)
-                                .rounded(Theme::radius_control())
-                                .text_color(t.text_secondary)
-                                .hover(|s| s.bg(t.hover))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.nav.update(cx, |n, cx| {
-                                        n.capture_drawer_open = false;
-                                        cx.notify();
-                                    });
-                                }))
-                                .child("Esc"),
-                        ),
-                )
-            })
-            // Main 3-zone body: Sidebar and real GridView use `.cached(StyleRefinement)` so GPUI
-            // reuses their prepaint/paint subtrees with 0 `render()` or Taffy layout calls
-            // when sibling views (GpuPillView / StatusBarView) repaint on NVML SSE ticks.
+            // Main 3-zone body: Sidebar, GridView, and collapsible InspectorView all use
+            // `.cached(StyleRefinement)` so GPUI reuses their prepaint/paint subtrees with
+            // 0 `render()` calls when GpuPillView / StatusBarView repaint on NVML SSE ticks.
             .child(
                 div()
                     .flex_1()
@@ -569,41 +1170,54 @@ impl Render for CasierShell {
                     )
                     .when(inspector_open, |el| {
                         el.child(
-                            div()
-                                .w(px(layout::INSPECTOR_WIDTH))
-                                .h_full()
-                                .p(px(14.0))
-                                .bg(t.rail)
-                                .border_l_1()
-                                .border_color(t.border_hairline)
-                                .flex()
-                                .flex_col()
-                                .gap(px(8.0))
-                                .child(
-                                    div()
-                                        .font_family(FONT_MONO)
-                                        .text_size(px(font_size::XS))
-                                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                                        .text_color(t.text_secondary)
-                                        .child("INSPETOR (COLAPSÁVEL · I / ESC)"),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(font_size::SM))
-                                        .text_color(t.text_muted)
-                                        .child("Ações diretas, proveniência, análise VLM e histórico do ledger entram no Marco 9."),
-                                ),
+                            self.inspector_view.clone().cached(
+                                StyleRefinement::default()
+                                    .w(px(layout::INSPECTOR_WIDTH))
+                                    .h_full(),
+                            ),
                         )
                     }),
             )
             .child(self.statusbar.clone())
+            // Discrete floating toast notification
+            .when_some(toast, |el, msg| {
+                let border = if msg.ok { t.status_ok } else { t.status_error };
+                let text_col = if msg.ok { t.status_ok } else { t.status_error };
+                el.child(
+                    div()
+                        .id("casier-toast")
+                        .absolute()
+                        .bottom(px(layout::STATUSBAR_HEIGHT + 12.0))
+                        .right(px(16.0))
+                        .px(px(12.0))
+                        .py(px(7.0))
+                        .bg(t.elevated)
+                        .border_1()
+                        .border_color(border)
+                        .rounded(Theme::radius_panel())
+                        .font_family(FONT_MONO)
+                        .text_size(px(font_size::XS))
+                        .text_color(text_col)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.nav.update(cx, |n, cx| {
+                                n.toast = None;
+                                cx.notify();
+                            });
+                        }))
+                        .child(msg.text),
+                )
+            })
+            // CaptureModal overlay (Ctrl+N)
+            .when(capture_open, |el| el.child(self.capture_modal.clone()))
+            // MovePicker overlay (m)
+            .when(move_picker_open, |el| el.child(self.move_picker.clone()))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use casier_protocol::{
-        FileEntry, GpuState, GpuTelemetry, Item, ItemKind, ItemStatus, ItemSummary,
+        FileEntry, GpuState, GpuTelemetry, Item, ItemDetail, ItemKind, ItemStatus, ItemSummary,
         ListItemsResponse,
     };
     use gpui::{TestAppContext, VisualTestContext};
@@ -702,7 +1316,8 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn hundred_gpu_telemetry_ticks_cause_zero_real_grid_or_sidebar_rerenders(
+    #[allow(clippy::too_many_lines)]
+    async fn hundred_gpu_telemetry_ticks_cause_zero_real_grid_sidebar_or_open_inspector_rerenders(
         cx: &mut TestAppContext,
     ) {
         cx.update(register_shell_keybindings);
@@ -728,35 +1343,64 @@ mod tests {
         let mut cx = VisualTestContext::from_window(window.into(), cx);
         let shell = window.root(&mut cx).expect("root CasierShell");
 
-        // Populate real media + typographic items into CatalogEntity so real GridView renders cards.
+        let entries = sample_entries();
+        let first_item = entries[0].item.clone();
+        let first_file = entries[0].file.clone();
+
+        // Populate CatalogEntity + open InspectorView with a populated ItemDetail!
         let catalog = shell.read_with(&cx, |s, _| s.catalog());
+        let inspector_state = shell.read_with(&cx, |s, _| s.inspector_state());
+        let nav = shell.read_with(&cx, |s, _| s.nav());
+
         catalog.update(&mut cx, |cat, cx| {
             let req_gen = cat.bump_generation();
             cat.apply_list_result(
                 req_gen,
                 false,
                 Ok(ListItemsResponse {
-                    items: sample_entries(),
+                    items: entries,
                     next_cursor: None,
                 }),
                 false,
             );
+            cat.select_id(first_item.id);
+            cx.notify();
+        });
+        inspector_state.update(&mut cx, |insp, cx| {
+            insp.set_detail_direct(ItemDetail {
+                item: first_item,
+                file: first_file,
+                event: None,
+                tags: Vec::new(),
+                vectors: Vec::new(),
+                relations: Vec::new(),
+                ledger_ops: Vec::new(),
+                sidecars: Vec::new(),
+            });
+            cx.notify();
+        });
+        nav.update(&mut cx, |n, cx| {
+            n.inspector_open = true;
             cx.notify();
         });
         cx.run_until_parked();
 
         let grid_before = counters.grid_renders.load(Ordering::SeqCst);
         let sidebar_before = counters.sidebar_renders.load(Ordering::SeqCst);
+        let inspector_before = counters.inspector_renders.load(Ordering::SeqCst);
         let pill_before = counters.gpu_pill_renders.load(Ordering::SeqCst);
         let bar_before = counters.statusbar_renders.load(Ordering::SeqCst);
 
         assert!(grid_before >= 1, "real GridView must have painted cards");
         assert!(sidebar_before >= 1, "SidebarView must have painted");
+        assert!(
+            inspector_before >= 1,
+            "open InspectorView must have painted"
+        );
 
         let telemetry = shell.read_with(&cx, |s, _| s.telemetry());
-        let nav = shell.read_with(&cx, |s, _| s.nav());
 
-        // Deliver 100 consecutive GpuStateChanged ticks against the REAL GridView!
+        // Deliver 100 consecutive GpuStateChanged ticks with InspectorView OPEN!
         for tick in 1..=100_u32 {
             let state = if tick % 2 == 0 {
                 GpuState::ModelLoaded
@@ -772,6 +1416,7 @@ mod tests {
 
         let grid_after = counters.grid_renders.load(Ordering::SeqCst);
         let sidebar_after = counters.sidebar_renders.load(Ordering::SeqCst);
+        let inspector_after = counters.inspector_renders.load(Ordering::SeqCst);
         let pill_after = counters.gpu_pill_renders.load(Ordering::SeqCst);
         let bar_after = counters.statusbar_renders.load(Ordering::SeqCst);
 
@@ -784,6 +1429,11 @@ mod tests {
             sidebar_after - sidebar_before,
             0,
             "100 GpuStateChanged events must trigger 0 SidebarView re-renders"
+        );
+        assert_eq!(
+            inspector_after - inspector_before,
+            0,
+            "100 GpuStateChanged events must trigger 0 open InspectorView re-renders"
         );
         assert_eq!(
             pill_after - pill_before,
@@ -800,20 +1450,151 @@ mod tests {
             100
         );
 
-        // Sanity check: changing NavEntity MUST invalidate cached SidebarView and real GridView.
+        // Sanity check: changing NavEntity MUST invalidate cached SidebarView, GridView & InspectorView.
         nav.update(&mut cx, |n, cx| {
             n.select(NavDestination::Flow(casier_protocol::ListView::Inbox));
             cx.notify();
         });
         cx.run_until_parked();
+        assert!(counters.grid_renders.load(Ordering::SeqCst) > grid_after);
+        assert!(counters.sidebar_renders.load(Ordering::SeqCst) > sidebar_after);
+        assert!(counters.inspector_renders.load(Ordering::SeqCst) > inspector_after);
+    }
+
+    #[gpui::test]
+    #[allow(clippy::too_many_lines)]
+    async fn single_key_shortcuts_never_fire_inside_text_inputs_and_escape_follows_deterministic_precedence(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(register_shell_keybindings);
+        let counters = ShellCounters::default();
+
+        let window = cx
+            .update(|cx| {
+                cx.open_window(gpui::WindowOptions::default(), move |_window, cx| {
+                    cx.new(|cx| {
+                        CasierShell::new_for_test(
+                            PathBuf::from("/tmp/nonexistent-casier-test.sock"),
+                            None,
+                            counters,
+                            cx,
+                        )
+                    })
+                })
+            })
+            .await
+            .expect("open test shell window");
+
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        let shell = window.root(&mut cx).expect("root CasierShell");
+        let nav = shell.read_with(&cx, |s, _| s.nav());
+        let catalog = shell.read_with(&cx, |s, _| s.catalog());
+        let gpu_pill = shell.read_with(&cx, |s, _| s.gpu_pill());
+        let search_input = shell.read_with(&cx, |s, _| s.search_input());
+
+        // Populate catalog and select item 0 so shortcuts would have a valid target if they leaked.
+        let entries = sample_entries();
+        let selected_id = entries[0].item.id;
+        catalog.update(&mut cx, |cat, cx| {
+            let req_gen = cat.bump_generation();
+            cat.apply_list_result(
+                req_gen,
+                false,
+                Ok(ListItemsResponse {
+                    items: entries,
+                    next_cursor: None,
+                }),
+                false,
+            );
+            cat.select_id(selected_id);
+            cx.notify();
+        });
+
+        // 1) Focus Omni-Search TextInput and type every single-key shortcut (`u m p s o i /`).
+        search_input.update_in(&mut cx, |inp, window, cx| inp.focus(window, cx));
+        cx.run_until_parked();
+        cx.simulate_keystrokes("u m p s o i /");
+        cx.run_until_parked();
+
+        assert_eq!(search_input.read_with(&cx, |i, _| i.text().to_owned()), "umpsoi/");
+        assert!(!nav.read_with(&cx, |n, _| n.inspector_open));
+        assert!(nav.read_with(&cx, |n, _| n.move_picker_item_id.is_none()));
+        assert!(nav.read_with(&cx, |n, _| n.similar_source.is_none()));
+        assert!(!nav.read_with(&cx, |n, _| n.capture_drawer_open));
+
+        // 2) Focus CaptureModal TextInput and verify `i` / `m` / `s` type text instead of firing shell actions.
+        nav.update(&mut cx, |n, cx| {
+            n.capture_drawer_open = true;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let capture_input = shell.read_with(&cx, |s, cx| s.capture_modal().read(cx).primary_input());
+        capture_input.update_in(&mut cx, |inp, window, cx| inp.focus(window, cx));
+        cx.run_until_parked();
+        cx.simulate_keystrokes("i m s");
+        cx.run_until_parked();
+        assert_eq!(capture_input.read_with(&cx, |i, _| i.text().to_owned()), "ims");
+        assert!(!nav.read_with(&cx, |n, _| n.inspector_open));
+        assert!(nav.read_with(&cx, |n, _| n.move_picker_item_id.is_none()));
+        assert!(nav.read_with(&cx, |n, _| n.similar_source.is_none()));
+
+        // 3) Focus shell root (outside any TextInput) and verify `i` toggles Inspector!
+        let shell_focus = shell.read_with(&cx, Focusable::focus_handle);
+        cx.update(|window, app| window.focus(&shell_focus, app));
+        cx.run_until_parked();
+        cx.simulate_keystrokes("i");
+        cx.run_until_parked();
         assert!(
-            counters.grid_renders.load(Ordering::SeqCst) > grid_after,
-            "real GridView cache must invalidate on NavEntity update"
+            nav.read_with(&cx, |n, _| n.inspector_open),
+            "pressing `i` outside TextInput must open InspectorView"
         );
-        assert!(
-            counters.sidebar_renders.load(Ordering::SeqCst) > sidebar_after,
-            "SidebarView cache must invalidate on NavEntity update"
-        );
+
+        // 4) Full deterministic Esc precedence chain:
+        //    GpuPopover -> MovePicker -> CaptureModal -> Similares -> collapse InspectorView.
+        gpu_pill.update(&mut cx, GpuPillView::toggle_popover);
+        nav.update(&mut cx, |n, cx| {
+            n.move_picker_item_id = Some(selected_id);
+            n.capture_drawer_open = true;
+            n.enter_similar(selected_id, "clip_referencia".to_owned());
+            n.inspector_open = true;
+            cx.notify();
+        });
+        cx.run_until_parked();
+
+        // Esc #1 -> closes ONLY GpuPopover
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert!(!gpu_pill.read_with(&cx, |p, _| p.is_popover_open()));
+        assert!(nav.read_with(&cx, |n, _| n.move_picker_item_id.is_some()));
+        assert!(nav.read_with(&cx, |n, _| n.capture_drawer_open));
+        assert!(nav.read_with(&cx, |n, _| n.similar_source.is_some()));
+        assert!(nav.read_with(&cx, |n, _| n.inspector_open));
+
+        // Esc #2 -> closes ONLY MovePicker
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert!(nav.read_with(&cx, |n, _| n.move_picker_item_id.is_none()));
+        assert!(nav.read_with(&cx, |n, _| n.capture_drawer_open));
+        assert!(nav.read_with(&cx, |n, _| n.similar_source.is_some()));
+        assert!(nav.read_with(&cx, |n, _| n.inspector_open));
+
+        // Esc #3 -> closes ONLY CaptureModal
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert!(!nav.read_with(&cx, |n, _| n.capture_drawer_open));
+        assert!(nav.read_with(&cx, |n, _| n.similar_source.is_some()));
+        assert!(nav.read_with(&cx, |n, _| n.inspector_open));
+
+        // Esc #4 -> exits ONLY Similares mode
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert!(nav.read_with(&cx, |n, _| n.similar_source.is_none()));
+        assert!(nav.read_with(&cx, |n, _| n.inspector_open));
+
+        // Esc #5 -> collapses InspectorView
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert!(!nav.read_with(&cx, |n, _| n.inspector_open));
     }
 
     #[gpui::test]

@@ -99,7 +99,7 @@ fn main() {
                                     thumbs_cached = thumbs_before,
                                     thumbs_after_clear = thumbs_after,
                                     connection = ?conn,
-                                    "M8 Wayland/Vulkan live smoke test passed; quitting cleanly"
+                                    "Wayland/Vulkan live smoke test passed; quitting cleanly"
                                 );
                             });
                         }

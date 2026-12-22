@@ -1,6 +1,7 @@
 //! Navigation, active view, search mode, and sidebar metadata entity.
 
 use casier_protocol::{CategoryMeta, ListView, MetaResponse, SearchMode, ViewCounts};
+use uuid::Uuid;
 
 /// Active navigation destination in the left rail.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,17 +42,38 @@ impl ReviewSubfilter {
     }
 }
 
-/// GPUI entity owning sidebar selection, search parameters, and `GET /v1/meta` counters.
+/// Anchor describing an active `POST /v1/search/similar/{id}` view.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SimilarAnchor {
+    /// Seed item `UUIDv7`.
+    pub item_id: Uuid,
+    /// Display title shown in the contextual grid banner.
+    pub title: String,
+}
+
+/// Compact transient feedback toast rendered in the shell chrome.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToastMessage {
+    /// `true` for success (`#10B981`), `false` for error (`#EF4444`).
+    pub ok: bool,
+    /// Concise status message.
+    pub text: String,
+}
+
+/// GPUI entity owning sidebar selection, search parameters, overlays, and `GET /v1/meta` counters.
 #[derive(Debug, Clone)]
 pub struct NavEntity {
     pub destination: NavDestination,
     pub review_subfilter: ReviewSubfilter,
     pub search_query: String,
     pub search_mode: SearchMode,
+    pub similar_source: Option<SimilarAnchor>,
     pub categories: Vec<CategoryMeta>,
     pub counts: ViewCounts,
     pub inspector_open: bool,
     pub capture_drawer_open: bool,
+    pub move_picker_item_id: Option<Uuid>,
+    pub toast: Option<ToastMessage>,
 }
 
 impl Default for NavEntity {
@@ -61,10 +83,13 @@ impl Default for NavEntity {
             review_subfilter: ReviewSubfilter::default(),
             search_query: String::new(),
             search_mode: SearchMode::All,
+            similar_source: None,
             categories: Vec::new(),
             counts: ViewCounts::default(),
             inspector_open: false,
             capture_drawer_open: false,
+            move_picker_item_id: None,
+            toast: None,
         }
     }
 }
@@ -76,14 +101,36 @@ impl NavEntity {
         self.counts = meta.counts;
     }
 
-    /// Selects a workflow view or category destination.
+    /// Selects a workflow view or category destination, exiting any active Similar mode.
     pub fn select(&mut self, destination: NavDestination) {
         self.destination = destination;
+        self.similar_source = None;
+    }
+
+    /// Enters `Similares` mode anchored on `item_id`.
+    pub fn enter_similar(&mut self, item_id: Uuid, title: String) {
+        self.similar_source = Some(SimilarAnchor { item_id, title });
+    }
+
+    /// Exits `Similares` mode if active. Returns `true` if state changed.
+    pub fn exit_similar(&mut self) -> bool {
+        self.similar_source.take().is_some()
+    }
+
+    /// Records a concise feedback toast.
+    pub fn set_toast(&mut self, ok: bool, text: impl Into<String>) {
+        self.toast = Some(ToastMessage {
+            ok,
+            text: text.into(),
+        });
     }
 
     /// Returns the human-readable heading for the currently active view/category.
     #[must_use]
     pub fn active_heading(&self) -> String {
+        if let Some(ref sim) = self.similar_source {
+            return format!("SIMILARES A · {}", sim.title);
+        }
         if !self.search_query.trim().is_empty() {
             return format!(
                 "BUSCA {} · \"{}\"",
