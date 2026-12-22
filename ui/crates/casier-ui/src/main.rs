@@ -73,24 +73,43 @@ fn main() {
             };
 
             let sock = socket_path.clone();
-            cx.open_window(options, move |_window, cx| {
+            let window_task = cx.open_window(options, move |_window, cx| {
                 cx.new(|cx| CasierShell::new_live(sock, cx))
-            })
-            .detach_and_log_err(cx);
-            cx.activate(true);
+            });
 
             if let Some(ms) = smoke_exit_ms {
                 cx.spawn(async move |cx| {
+                    let handle = window_task.await.ok();
                     cx.background_executor()
                         .timer(Duration::from_millis(ms))
                         .await;
-                    tracing::info!(
-                        smoke_exit_ms = ms,
-                        "M7 Wayland/Vulkan shell smoke test passed; quitting"
-                    );
-                    cx.update(|app| app.quit());
+                    cx.update(|app| {
+                        if let Some(win) = handle {
+                            let _ = win.update(app, |shell, window, cx| {
+                                let entries = shell.catalog().read(cx).entries.len();
+                                let thumbs_before = shell.thumbs().read(cx).ready_len();
+                                let conn = shell.telemetry().read(cx).connection.clone();
+                                let thumbs_entity = shell.thumbs();
+                                thumbs_entity
+                                    .update(cx, |cache, cx| cache.clear_all(Some(window), cx));
+                                let thumbs_after = thumbs_entity.read(cx).ready_len();
+                                tracing::info!(
+                                    smoke_exit_ms = ms,
+                                    entries_loaded = entries,
+                                    thumbs_cached = thumbs_before,
+                                    thumbs_after_clear = thumbs_after,
+                                    connection = ?conn,
+                                    "M8 Wayland/Vulkan live smoke test passed; quitting cleanly"
+                                );
+                            });
+                        }
+                        app.quit();
+                    });
                 })
                 .detach();
+            } else {
+                window_task.detach_and_log_err(cx);
             }
+            cx.activate(true);
         });
 }

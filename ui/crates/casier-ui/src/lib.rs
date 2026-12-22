@@ -7,4 +7,5 @@ pub mod fonts;
 pub mod single_instance;
 pub mod state;
 pub mod theme;
+pub mod thumbs;
 pub mod views;

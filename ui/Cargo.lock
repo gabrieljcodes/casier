@@ -825,6 +825,7 @@ dependencies = [
  "clap",
  "gpui",
  "gpui_platform",
+ "image",
  "serde",
  "serde_json",
  "tokio",

@@ -17,6 +17,7 @@ casier-protocol = { path = "../../../crates/casier-protocol" }
 clap = { version = "4", features = ["derive"] }
 gpui = "0.3.0"
 gpui_platform = { version = "0.3.0", features = ["wayland", "x11"] }
+image = { version = "0.25", default-features = false, features = ["webp"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "net", "io-util"] }

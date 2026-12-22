@@ -1,0 +1,621 @@
+//! Catalog and Omni-Search state entity with debounce, `AbortHandle` cancellation,
+//! monotonic `request_gen: u64` race protection, cursor pagination, and keyboard selection.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use casier_protocol::{
+    FileEntry, Item, ItemKind, ItemStatus, ItemSummary, ListItemsQuery, ListItemsResponse,
+    ListView, SearchHit, SearchMatchSource, SearchQuery, SearchResponse,
+};
+use gpui::{Context, Task};
+use uuid::Uuid;
+
+use crate::bridge::{CancellableOp, DaemonBridge};
+use crate::state::{NavDestination, NavEntity, ReviewSubfilter};
+
+/// Debounce interval for Omni-Search typing before hitting `GET /v1/search`.
+pub const SEARCH_DEBOUNCE_MS: u64 = 180;
+
+/// Default page size for `GET /v1/items` cursor pagination.
+pub const PAGE_LIMIT: usize = 60;
+
+/// Default hit limit for `GET /v1/search`.
+pub const SEARCH_LIMIT: usize = 60;
+
+/// Unified display record for both browsed `ItemSummary` rows and ranked `SearchHit` results.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CatalogEntry {
+    pub item: Item,
+    pub file: Option<FileEntry>,
+    pub tags: Vec<String>,
+    pub sidecar_exts: Vec<String>,
+    /// Populated ONLY during active search (`Some(score)`).
+    pub match_score: Option<f32>,
+    /// Populated ONLY during active search (`visual`, `fts`, `text`, ...).
+    pub match_sources: Vec<SearchMatchSource>,
+    /// Optional highlighted excerpt snippet from FTS5.
+    pub snippet: Option<String>,
+}
+
+impl From<ItemSummary> for CatalogEntry {
+    fn from(summary: ItemSummary) -> Self {
+        Self {
+            item: summary.item,
+            file: summary.file,
+            tags: summary.tags,
+            sidecar_exts: summary.sidecar_exts,
+            match_score: None,
+            match_sources: Vec::new(),
+            snippet: None,
+        }
+    }
+}
+
+impl From<SearchHit> for CatalogEntry {
+    fn from(hit: SearchHit) -> Self {
+        Self {
+            item: hit.item,
+            file: hit.file,
+            tags: hit.tags,
+            sidecar_exts: Vec::new(),
+            match_score: Some(hit.score),
+            match_sources: hit.sources,
+            snippet: hit.snippet,
+        }
+    }
+}
+
+impl CatalogEntry {
+    /// Returns whether this entry should render as a visual media card.
+    #[must_use]
+    pub fn is_media_card(&self) -> bool {
+        if self.item.kind != ItemKind::File {
+            return false;
+        }
+        let Some(ref file) = self.file else {
+            return false;
+        };
+        if file
+            .thumb_key
+            .as_deref()
+            .is_some_and(|k| !k.trim().is_empty())
+        {
+            return true;
+        }
+        file.mime_type.as_deref().is_some_and(|mime| {
+            mime.starts_with("image/") || mime.starts_with("video/") || mime == "application/pdf"
+        })
+    }
+
+    /// Formats the compact sidecar badge (e.g. `"MP4 + SRT"`) when sidecars are attached.
+    #[must_use]
+    pub fn sidecar_badge(&self) -> Option<String> {
+        if self.sidecar_exts.is_empty() {
+            return None;
+        }
+        let primary = self
+            .file
+            .as_ref()
+            .and_then(|f| f.ext.as_deref())
+            .filter(|e| !e.trim().is_empty())
+            .unwrap_or("FILE")
+            .to_ascii_uppercase();
+        let exts: Vec<String> = self
+            .sidecar_exts
+            .iter()
+            .map(|e| e.to_ascii_uppercase())
+            .collect();
+        Some(format!("{primary} + {}", exts.join(" + ")))
+    }
+}
+
+/// Builds a [`ListItemsQuery`] reflecting the active sidebar destination and sub-filter.
+#[must_use]
+pub fn build_list_query(nav: &NavEntity, cursor: Option<String>) -> ListItemsQuery {
+    let mut query = ListItemsQuery {
+        exclude_sidecars: Some(true),
+        limit: Some(PAGE_LIMIT),
+        cursor,
+        ..ListItemsQuery::default()
+    };
+
+    match &nav.destination {
+        NavDestination::Flow(ListView::Review) => match nav.review_subfilter {
+            ReviewSubfilter::All => query.view = Some(ListView::Review),
+            ReviewSubfilter::Cooling => query.status = Some(ItemStatus::Cooling),
+            ReviewSubfilter::NeedsReview => query.status = Some(ItemStatus::NeedsReview),
+        },
+        NavDestination::Flow(view) => {
+            query.view = Some(*view);
+        }
+        NavDestination::Category(slug) => {
+            query.category = Some(slug.clone());
+        }
+    }
+    query
+}
+
+/// Builds a [`SearchQuery`] reflecting the active Omni-Search text, mode, and optional category scope.
+#[must_use]
+pub fn build_search_query(nav: &NavEntity) -> SearchQuery {
+    let category_slug = match &nav.destination {
+        NavDestination::Category(slug) => Some(slug.clone()),
+        NavDestination::Flow(_) => None,
+    };
+    SearchQuery {
+        q: nav.search_query.trim().to_owned(),
+        mode: nav.search_mode,
+        kind: None,
+        status: None,
+        category_slug,
+        tag: None,
+        limit: SEARCH_LIMIT,
+        cursor: None,
+    }
+}
+
+/// GPUI entity owning the active catalog items or Omni-Search hits, selection, and pagination.
+pub struct CatalogEntity {
+    pub entries: Vec<CatalogEntry>,
+    pub next_cursor: Option<String>,
+    pub loading: bool,
+    pub loading_more: bool,
+    pub error: Option<String>,
+    pub selected_id: Option<Uuid>,
+    pub is_search_active: bool,
+    pub last_took_ms: Option<u64>,
+    request_gen: u64,
+    active_op: Option<CancellableOp>,
+    load_more_op: Option<CancellableOp>,
+    debounce_task: Option<Task<()>>,
+}
+
+impl Default for CatalogEntity {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CatalogEntity {
+    /// Creates an empty [`CatalogEntity`].
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+            next_cursor: None,
+            loading: false,
+            loading_more: false,
+            error: None,
+            selected_id: None,
+            is_search_active: false,
+            last_took_ms: None,
+            request_gen: 0,
+            active_op: None,
+            load_more_op: None,
+            debounce_task: None,
+        }
+    }
+
+    /// Returns the current monotonic request generation counter.
+    #[must_use]
+    pub const fn request_gen(&self) -> u64 {
+        self.request_gen
+    }
+
+    /// Advances the monotonic generation counter, cancelling any pending debounce or in-flight ops.
+    pub fn bump_generation(&mut self) -> u64 {
+        self.request_gen = self.request_gen.saturating_add(1);
+        self.active_op = None;
+        self.load_more_op = None;
+        self.debounce_task = None;
+        self.loading_more = false;
+        self.request_gen
+    }
+
+    /// Reloads items or executes hybrid Omni-Search for `nav`.
+    ///
+    /// When `debounce` is `true` and a search query is non-empty, delays dispatch by
+    /// `SEARCH_DEBOUNCE_MS` (~180ms); any newer reload cancels the timer and aborts prior HTTP ops.
+    pub fn reload_for_nav(
+        &mut self,
+        nav: NavEntity,
+        bridge: Option<Arc<DaemonBridge>>,
+        debounce: bool,
+        preserve_selection: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let req_gen = self.bump_generation();
+        let search_trimmed = nav.search_query.trim().to_owned();
+        self.is_search_active = !search_trimmed.is_empty();
+        self.error = None;
+
+        let Some(bridge) = bridge else {
+            self.loading = false;
+            cx.notify();
+            return;
+        };
+
+        self.loading = true;
+        cx.notify();
+
+        if debounce && self.is_search_active {
+            let task = cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(SEARCH_DEBOUNCE_MS))
+                    .await;
+                let _ = this.update(cx, |cat, cx| {
+                    if cat.request_gen != req_gen {
+                        return;
+                    }
+                    cat.dispatch_query(req_gen, &nav, &bridge, preserve_selection, cx);
+                });
+            });
+            self.debounce_task = Some(task);
+        } else {
+            self.dispatch_query(req_gen, &nav, &bridge, preserve_selection, cx);
+        }
+    }
+
+    fn dispatch_query(
+        &mut self,
+        req_gen: u64,
+        nav: &NavEntity,
+        bridge: &Arc<DaemonBridge>,
+        preserve_selection: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_search_active {
+            let query = build_search_query(nav);
+            let (op, rx) = bridge.fetch_search(query);
+            self.active_op = op;
+            cx.spawn(async move |this, cx| {
+                let Ok(outcome) = rx.recv().await else {
+                    return; // Aborted by newer request.
+                };
+                let _ = this.update(cx, |cat, cx| {
+                    if cat.apply_search_result(req_gen, outcome, preserve_selection) {
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        } else {
+            let query = build_list_query(nav, None);
+            let (op, rx) = bridge.fetch_list(query);
+            self.active_op = op;
+            cx.spawn(async move |this, cx| {
+                let Ok(outcome) = rx.recv().await else {
+                    return; // Aborted by newer request.
+                };
+                let _ = this.update(cx, |cat, cx| {
+                    if cat.apply_list_result(req_gen, false, outcome, preserve_selection) {
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
+    }
+
+    /// Loads the next cursor page for list views when `next_cursor` is present and not already loading.
+    pub fn load_more(
+        &mut self,
+        nav: &NavEntity,
+        bridge: Option<&Arc<DaemonBridge>>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_search_active || self.loading || self.loading_more {
+            return;
+        }
+        let Some(cursor) = self.next_cursor.clone() else {
+            return;
+        };
+        let Some(bridge) = bridge else {
+            return;
+        };
+
+        let req_gen = self.request_gen;
+        self.loading_more = true;
+        let query = build_list_query(nav, Some(cursor));
+        let (op, rx) = bridge.fetch_list(query);
+        self.load_more_op = op;
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let Ok(outcome) = rx.recv().await else {
+                return;
+            };
+            let _ = this.update(cx, |cat, cx| {
+                if cat.apply_list_result(req_gen, true, outcome, true) {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Applies a `GET /v1/items` response only if `req_gen == self.request_gen`.
+    ///
+    /// Returns `true` when applied, or `false` when discarded as stale.
+    pub fn apply_list_result(
+        &mut self,
+        req_gen: u64,
+        append: bool,
+        res: Result<ListItemsResponse, String>,
+        preserve_selection: bool,
+    ) -> bool {
+        if req_gen != self.request_gen {
+            return false;
+        }
+        if append {
+            self.loading_more = false;
+            self.load_more_op = None;
+        } else {
+            self.loading = false;
+            self.active_op = None;
+            self.last_took_ms = None;
+        }
+
+        match res {
+            Ok(resp) => {
+                self.error = None;
+                self.next_cursor = resp.next_cursor;
+                let incoming: Vec<CatalogEntry> =
+                    resp.items.into_iter().map(CatalogEntry::from).collect();
+                if append {
+                    for entry in incoming {
+                        if !self.entries.iter().any(|e| e.item.id == entry.item.id) {
+                            self.entries.push(entry);
+                        }
+                    }
+                } else {
+                    self.entries = incoming;
+                    self.reconcile_selection(preserve_selection);
+                }
+            }
+            Err(err) => {
+                self.error = Some(err);
+            }
+        }
+        true
+    }
+
+    /// Applies a `GET /v1/search` response only if `req_gen == self.request_gen`.
+    ///
+    /// Returns `true` when applied, or `false` when discarded as stale.
+    pub fn apply_search_result(
+        &mut self,
+        req_gen: u64,
+        res: Result<SearchResponse, String>,
+        preserve_selection: bool,
+    ) -> bool {
+        if req_gen != self.request_gen {
+            return false;
+        }
+        self.loading = false;
+        self.active_op = None;
+
+        match res {
+            Ok(resp) => {
+                self.error = None;
+                self.next_cursor = resp.next_cursor;
+                self.last_took_ms = Some(resp.took_ms);
+                self.entries = resp.hits.into_iter().map(CatalogEntry::from).collect();
+                self.reconcile_selection(preserve_selection);
+            }
+            Err(err) => {
+                self.error = Some(err);
+            }
+        }
+        true
+    }
+
+    /// Selects a specific item UUID.
+    pub fn select_id(&mut self, id: Uuid) {
+        self.selected_id = Some(id);
+    }
+
+    /// Moves selection by `delta` items (`-1` left, `+1` right, `-cols` up, `+cols` down).
+    ///
+    /// Returns the index of the newly selected entry so the grid can scroll it into view.
+    pub fn move_selection(&mut self, delta: isize) -> Option<usize> {
+        if self.entries.is_empty() {
+            self.selected_id = None;
+            return None;
+        }
+        let len = self.entries.len();
+        let current_idx = self
+            .selected_id
+            .and_then(|id| self.entries.iter().position(|e| e.item.id == id));
+
+        let next_idx = match current_idx {
+            None => {
+                if delta < 0 {
+                    len - 1
+                } else {
+                    0
+                }
+            }
+            Some(idx) => {
+                let signed = isize::try_from(idx).unwrap_or(0).saturating_add(delta);
+                let max_signed = isize::try_from(len - 1).unwrap_or(0);
+                usize::try_from(signed.clamp(0, max_signed)).unwrap_or(0)
+            }
+        };
+        self.selected_id = Some(self.entries[next_idx].item.id);
+        Some(next_idx)
+    }
+
+    fn reconcile_selection(&mut self, preserve_selection: bool) {
+        if !preserve_selection {
+            self.selected_id = None;
+            return;
+        }
+        if let Some(sel) = self.selected_id
+            && !self.entries.iter().any(|e| e.item.id == sel)
+        {
+            self.selected_id = None;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use casier_protocol::SearchMode;
+
+    use super::*;
+
+    fn sample_summary(id: Uuid, title: &str) -> ItemSummary {
+        ItemSummary {
+            item: Item {
+                id,
+                kind: ItemKind::File,
+                status: ItemStatus::Archived,
+                title: title.to_owned(),
+                summary: String::new(),
+                body_text: String::new(),
+                origin_url: None,
+                referrer_url: None,
+                origin_domain: Some("example.com".to_owned()),
+                category_slug: Some("references-visual".to_owned()),
+                ai_confidence: Some(0.92),
+                pinned: false,
+                mirror_md_path: None,
+                metadata_json: serde_json::json!({}),
+                created_at: 1_700_000_000,
+                updated_at: 1_700_000_000,
+            },
+            file: Some(FileEntry {
+                item_id: id,
+                group_id: None,
+                is_sidecar_of: None,
+                original_filename: format!("{title}.mp4"),
+                suggested_filename: None,
+                current_path: format!("/tmp/{title}.mp4"),
+                recent_symlink_path: None,
+                mirror_md_path: None,
+                mime_type: Some("video/mp4".to_owned()),
+                ext: Some("mp4".to_owned()),
+                size_bytes: 2_048_000,
+                blake3: None,
+                phash: None,
+                dev_id: None,
+                inode: None,
+                thumb_key: Some("aa/thumb.webp".to_owned()),
+                cooling_until: None,
+                archived_at: None,
+            }),
+            tags: vec!["video".to_owned()],
+            sidecar_exts: vec!["srt".to_owned()],
+        }
+    }
+
+    #[test]
+    fn stale_generation_responses_and_pages_are_discarded() {
+        let mut cat = CatalogEntity::new();
+        let id1 = Uuid::now_v7();
+        let id2 = Uuid::now_v7();
+
+        let gen1 = cat.bump_generation();
+        let gen2 = cat.bump_generation();
+
+        // Stale gen1 list response arrives after gen2 started -> must be ignored.
+        let applied_stale = cat.apply_list_result(
+            gen1,
+            false,
+            Ok(ListItemsResponse {
+                items: vec![sample_summary(id1, "stale")],
+                next_cursor: Some("cur_stale".to_owned()),
+            }),
+            false,
+        );
+        assert!(!applied_stale);
+        assert_eq!(cat.entries.len(), 0);
+
+        // Current gen2 search response applies cleanly.
+        let hit = SearchHit {
+            item: sample_summary(id2, "fresh").item,
+            file: sample_summary(id2, "fresh").file,
+            tags: vec!["visual".to_owned()],
+            score: 0.94,
+            sources: vec![SearchMatchSource::Visual, SearchMatchSource::Fts],
+            snippet: Some("matched".to_owned()),
+        };
+        let applied_fresh = cat.apply_search_result(
+            gen2,
+            Ok(SearchResponse {
+                query: "fresh".to_owned(),
+                mode: SearchMode::Visual,
+                hits: vec![hit],
+                total_returned: 1,
+                next_cursor: None,
+                took_ms: 9,
+            }),
+            false,
+        );
+        assert!(applied_fresh);
+        assert_eq!(cat.entries.len(), 1);
+        assert_eq!(cat.entries[0].item.id, id2);
+        assert_eq!(cat.entries[0].match_score, Some(0.94));
+        assert_eq!(cat.last_took_ms, Some(9));
+
+        // Stale pagination append from gen1 is also discarded.
+        assert!(!cat.apply_list_result(
+            gen1,
+            true,
+            Ok(ListItemsResponse {
+                items: vec![sample_summary(id1, "stale_page")],
+                next_cursor: None,
+            }),
+            true,
+        ));
+        assert_eq!(cat.entries.len(), 1);
+    }
+
+    #[test]
+    fn keyboard_selection_navigation_and_sidecar_badge_work() {
+        let mut cat = CatalogEntity::new();
+        let ids: Vec<Uuid> = (0..6).map(|_| Uuid::now_v7()).collect();
+        let req_gen = cat.bump_generation();
+        cat.apply_list_result(
+            req_gen,
+            false,
+            Ok(ListItemsResponse {
+                items: ids
+                    .iter()
+                    .enumerate()
+                    .map(|(i, id)| sample_summary(*id, &format!("clip_{i}")))
+                    .collect(),
+                next_cursor: None,
+            }),
+            false,
+        );
+
+        assert_eq!(cat.entries[0].sidecar_badge().as_deref(), Some("MP4 + SRT"));
+        assert_eq!(cat.move_selection(1), Some(0));
+        assert_eq!(cat.selected_id, Some(ids[0]));
+        assert_eq!(cat.move_selection(1), Some(1));
+        assert_eq!(cat.move_selection(3), Some(4)); // Down 1 row in 3-col grid
+        assert_eq!(cat.selected_id, Some(ids[4]));
+        assert_eq!(cat.move_selection(-3), Some(1)); // Up 1 row
+        assert_eq!(cat.selected_id, Some(ids[1]));
+
+        // Refresh preserving selection retains selected_id if still present.
+        let gen2 = cat.bump_generation();
+        cat.apply_list_result(
+            gen2,
+            false,
+            Ok(ListItemsResponse {
+                items: ids
+                    .iter()
+                    .enumerate()
+                    .map(|(i, id)| sample_summary(*id, &format!("clip_{i}")))
+                    .collect(),
+                next_cursor: None,
+            }),
+            true,
+        );
+        assert_eq!(cat.selected_id, Some(ids[1]));
+    }
+}

@@ -16,14 +16,42 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use casier_client::{CasierClient, ClientError};
-use casier_protocol::{GpuActionResponse, GpuTelemetry, MetaResponse, SseEvent, StatusResponse};
-use tokio::sync::{Notify, watch};
+use casier_protocol::{
+    GpuActionResponse, GpuTelemetry, ListItemsQuery, ListItemsResponse, MetaResponse, SearchQuery,
+    SearchResponse, SseEvent, StatusResponse,
+};
+use gpui::RenderImage;
+use tokio::sync::{Notify, Semaphore, watch};
+use uuid::Uuid;
 
 use crate::state::ConnectionState;
+use crate::thumbs::decode_webp_to_render_image;
 
 const BACKOFF_SCHEDULE_MS: &[u64] = &[250, 500, 1_000, 2_000, 5_000];
 const EVENT_CHANNEL_CAPACITY: usize = 64;
 const SHUTDOWN_TIMEOUT_MS: u64 = 300;
+const MAX_CONCURRENT_THUMB_DECODES: usize = 3;
+
+/// Handle that aborts its backing Tokio request/decode task immediately when dropped.
+#[derive(Debug)]
+pub struct CancellableOp {
+    abort: tokio::task::AbortHandle,
+}
+
+impl Drop for CancellableOp {
+    fn drop(&mut self) {
+        self.abort.abort();
+    }
+}
+
+/// Outcome error for thumbnail fetch + decode requests.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ThumbFetchError {
+    /// Daemon returned `404 Not Found` (cached negatively).
+    NotFound,
+    /// Temporary transport or decode error (eligible for later retry).
+    Transient(String),
+}
 
 /// Non-telemetry events pushed from the Tokio I/O runtime into GPUI's foreground executor.
 #[derive(Debug, Clone)]
@@ -81,6 +109,7 @@ pub struct DaemonBridge {
     reconnect_notify: Arc<Notify>,
     rehydrate_in_flight: Arc<AtomicBool>,
     event_tx: async_channel::Sender<BridgeEvent>,
+    thumb_decode_sem: Arc<Semaphore>,
 }
 
 impl DaemonBridge {
@@ -127,6 +156,7 @@ impl DaemonBridge {
             reconnect_notify,
             rehydrate_in_flight,
             event_tx,
+            thumb_decode_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_THUMB_DECODES)),
         };
         let receivers = BridgeReceivers {
             events: event_rx,
@@ -167,6 +197,130 @@ impl DaemonBridge {
             self.event_tx.clone(),
             self.shutdown_tx.subscribe(),
         );
+    }
+
+    /// Executes an abortable `GET /v1/items` request on the Tokio runtime.
+    #[must_use]
+    pub fn fetch_list(
+        &self,
+        query: ListItemsQuery,
+    ) -> (
+        Option<CancellableOp>,
+        async_channel::Receiver<Result<ListItemsResponse, String>>,
+    ) {
+        let (tx, rx) = async_channel::bounded(1);
+        let Some(ref rt) = self.runtime else {
+            let _ = tx.try_send(Err("daemon bridge stopped".to_owned()));
+            return (None, rx);
+        };
+        let client = self.client.clone();
+        let handle = rt.spawn(async move {
+            let res = client.list_items(&query).await.map_err(|err| err.to_string());
+            let _ = tx.send(res).await;
+        });
+        (
+            Some(CancellableOp {
+                abort: handle.abort_handle(),
+            }),
+            rx,
+        )
+    }
+
+    /// Executes an abortable `GET /v1/search` request on the Tokio runtime.
+    #[must_use]
+    pub fn fetch_search(
+        &self,
+        query: SearchQuery,
+    ) -> (
+        Option<CancellableOp>,
+        async_channel::Receiver<Result<SearchResponse, String>>,
+    ) {
+        let (tx, rx) = async_channel::bounded(1);
+        let Some(ref rt) = self.runtime else {
+            let _ = tx.try_send(Err("daemon bridge stopped".to_owned()));
+            return (None, rx);
+        };
+        let client = self.client.clone();
+        let handle = rt.spawn(async move {
+            let res = client.search(&query).await.map_err(|err| err.to_string());
+            let _ = tx.send(res).await;
+        });
+        (
+            Some(CancellableOp {
+                abort: handle.abort_handle(),
+            }),
+            rx,
+        )
+    }
+
+    /// Fetches `GET /v1/thumbs/{id}` over the keep-alive UDS pool and decodes WebP → BGRA
+    /// `RenderImage` off the UI thread, bounded by `MAX_CONCURRENT_THUMB_DECODES`.
+    #[must_use]
+    pub fn fetch_thumb_decoded(
+        &self,
+        item_id: Uuid,
+        max_edge: u32,
+    ) -> (
+        CancellableOp,
+        async_channel::Receiver<Result<Arc<RenderImage>, ThumbFetchError>>,
+    ) {
+        let (tx, rx) = async_channel::bounded(1);
+        let Some(ref rt) = self.runtime else {
+            let _ = tx.try_send(Err(ThumbFetchError::Transient(
+                "daemon bridge stopped".to_owned(),
+            )));
+            let dummy = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .expect("dummy rt")
+                .spawn(async {});
+            return (
+                CancellableOp {
+                    abort: dummy.abort_handle(),
+                },
+                rx,
+            );
+        };
+        let client = self.client.clone();
+        let sem = self.thumb_decode_sem.clone();
+        let handle = rt.spawn(async move {
+            let Ok(_permit) = sem.acquire_owned().await else {
+                let _ = tx
+                    .send(Err(ThumbFetchError::Transient(
+                        "thumb decode semaphore closed".to_owned(),
+                    )))
+                    .await;
+                return;
+            };
+            let bytes = match client.thumb_bytes(item_id).await {
+                Ok(b) => b,
+                Err(ClientError::Api { status, .. }) if status.as_u16() == 404 => {
+                    let _ = tx.send(Err(ThumbFetchError::NotFound)).await;
+                    return;
+                }
+                Err(err) => {
+                    let _ = tx
+                        .send(Err(ThumbFetchError::Transient(err.to_string())))
+                        .await;
+                    return;
+                }
+            };
+            let decoded = tokio::task::spawn_blocking(move || {
+                decode_webp_to_render_image(&bytes, max_edge)
+            })
+            .await;
+            let res = match decoded {
+                Ok(Ok(img)) => Ok(img),
+                Ok(Err(err)) => Err(ThumbFetchError::Transient(err)),
+                Err(join_err) => Err(ThumbFetchError::Transient(join_err.to_string())),
+            };
+            let _ = tx.send(res).await;
+        });
+        (
+            CancellableOp {
+                abort: handle.abort_handle(),
+            },
+            rx,
+        )
     }
 
     /// Executes `POST /v1/gpu/drain` on the Tokio runtime and returns a one-shot async receiver.
