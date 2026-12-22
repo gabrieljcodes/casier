@@ -1796,3 +1796,300 @@ fn systemd_notify_to_socket_sends_ready_and_stopping() {
         assert_eq!(&buf[..n3], b"READY=1");
     }
 }
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn m6_meta_views_sidecars_and_keepalive_client_work_over_uds() {
+    use casier_client::CasierClient;
+    use casier_protocol::api::{ListItemsQuery, ListView};
+    use casier_protocol::domain::FileEntry;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let cfg = test_config(tmp.path());
+    let sock_path = cfg.server.uds_path.clone();
+    let cache_dir = cfg.paths.cache_dir.clone();
+    let (state, shutdown_tx) = test_state(cfg, None);
+
+    // Seed primary MP4 + SRT sidecar, a cooling item, a duplicate item, and an inbox link + event.
+    let mp4_id = uuid::Uuid::now_v7();
+    let srt_id = uuid::Uuid::now_v7();
+    let cool_id = uuid::Uuid::now_v7();
+    let dup_id = uuid::Uuid::now_v7();
+    let link_id = uuid::Uuid::now_v7();
+    let event_id = uuid::Uuid::now_v7();
+    let shared_hash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+    let thumb_dir = cache_dir.join("thumbs/aa");
+    fs::create_dir_all(&thumb_dir).expect("create thumb dir");
+    let thumb_payload = b"RIFF\x0c\x00\x00\x00WEBPVP8 ";
+    fs::write(thumb_dir.join(format!("{shared_hash}.webp")), thumb_payload).expect("write thumb");
+
+    {
+        let db = state.db.lock().expect("lock db");
+        let conn = db.conn();
+
+        let make_item = |id, kind, status, cat: Option<&str>, pinned, ts| Item {
+            id,
+            kind,
+            status,
+            title: format!("Item {id}"),
+            summary: String::new(),
+            body_text: String::new(),
+            origin_url: None,
+            referrer_url: None,
+            origin_domain: None,
+            category_slug: cat.map(str::to_owned),
+            ai_confidence: None,
+            pinned,
+            mirror_md_path: None,
+            metadata_json: serde_json::json!({}),
+            created_at: ts,
+            updated_at: ts,
+        };
+
+        item_repo::insert(
+            conn,
+            &make_item(
+                mp4_id,
+                ItemKind::File,
+                ItemStatus::Archived,
+                Some("videos-clips"),
+                true,
+                100,
+            ),
+        )
+        .expect("insert mp4");
+        file_repo::upsert(
+            conn,
+            &FileEntry {
+                item_id: mp4_id,
+                group_id: None,
+                is_sidecar_of: None,
+                original_filename: "clip.mp4".to_owned(),
+                suggested_filename: None,
+                current_path: "/tmp/lib/clip.mp4".to_owned(),
+                recent_symlink_path: None,
+                mirror_md_path: None,
+                mime_type: Some("video/mp4".to_owned()),
+                ext: Some("mp4".to_owned()),
+                size_bytes: 1024,
+                blake3: Some(shared_hash.to_owned()),
+                phash: None,
+                dev_id: None,
+                inode: None,
+                thumb_key: Some(format!("aa/{shared_hash}.webp")),
+                cooling_until: None,
+                archived_at: Some(100),
+            },
+        )
+        .expect("upsert mp4 file");
+
+        item_repo::insert(
+            conn,
+            &make_item(
+                srt_id,
+                ItemKind::File,
+                ItemStatus::Archived,
+                Some("videos-clips"),
+                false,
+                101,
+            ),
+        )
+        .expect("insert srt");
+        file_repo::upsert(
+            conn,
+            &FileEntry {
+                item_id: srt_id,
+                group_id: None,
+                is_sidecar_of: Some(mp4_id),
+                original_filename: "clip.srt".to_owned(),
+                suggested_filename: None,
+                current_path: "/tmp/lib/clip.srt".to_owned(),
+                recent_symlink_path: None,
+                mirror_md_path: None,
+                mime_type: Some("text/plain".to_owned()),
+                ext: Some("srt".to_owned()),
+                size_bytes: 64,
+                blake3: None,
+                phash: None,
+                dev_id: None,
+                inode: None,
+                thumb_key: None,
+                cooling_until: None,
+                archived_at: Some(101),
+            },
+        )
+        .expect("upsert srt file");
+
+        item_repo::insert(
+            conn,
+            &make_item(
+                cool_id,
+                ItemKind::File,
+                ItemStatus::Cooling,
+                Some("documents-pdfs"),
+                false,
+                102,
+            ),
+        )
+        .expect("insert cooling");
+
+        item_repo::insert(
+            conn,
+            &make_item(
+                dup_id,
+                ItemKind::File,
+                ItemStatus::Duplicate,
+                None,
+                false,
+                103,
+            ),
+        )
+        .expect("insert dup");
+        file_repo::upsert(
+            conn,
+            &FileEntry {
+                item_id: dup_id,
+                group_id: None,
+                is_sidecar_of: None,
+                original_filename: "clip_copy.mp4".to_owned(),
+                suggested_filename: None,
+                current_path: "/tmp/quarantine/clip_copy.mp4".to_owned(),
+                recent_symlink_path: None,
+                mirror_md_path: None,
+                mime_type: Some("video/mp4".to_owned()),
+                ext: Some("mp4".to_owned()),
+                size_bytes: 1024,
+                blake3: Some(shared_hash.to_owned()),
+                phash: None,
+                dev_id: None,
+                inode: None,
+                thumb_key: None,
+                cooling_until: None,
+                archived_at: None,
+            },
+        )
+        .expect("upsert dup file");
+
+        item_repo::insert(
+            conn,
+            &make_item(link_id, ItemKind::Link, ItemStatus::Archived, None, false, 104),
+        )
+        .expect("insert link");
+        item_repo::insert(
+            conn,
+            &make_item(
+                event_id,
+                ItemKind::Event,
+                ItemStatus::Archived,
+                None,
+                false,
+                105,
+            ),
+        )
+        .expect("insert event");
+    }
+
+    let (listener, _uds_guard) = bind_uds_exclusively(&sock_path).expect("bind uds");
+    let app = build_router(state);
+    let mut rx = shutdown_tx.subscribe();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app)
+            .with_graceful_shutdown(async move {
+                let _ = rx.changed().await;
+            })
+            .await;
+    });
+
+    let client = CasierClient::new(&sock_path);
+
+    // 1. GET /v1/meta excludes sidecars from counts and preserves category order.
+    let meta = client.meta().await.expect("GET /v1/meta");
+    assert_eq!(meta.counts.total, 5);
+    assert_eq!(meta.counts.recent, 4);
+    assert_eq!(meta.counts.cooling, 1);
+    assert_eq!(meta.counts.needs_review, 0);
+    assert_eq!(meta.counts.inbox, 2);
+    assert_eq!(meta.counts.duplicates, 1);
+    assert_eq!(meta.counts.events, 1);
+    let videos_cat = meta
+        .categories
+        .iter()
+        .find(|c| c.slug == "videos-clips")
+        .expect("videos-clips category");
+    assert_eq!(videos_cat.count, 1);
+
+    // 2. View filters + exclude_sidecars + sidecar_exts badge.
+    let recent = client
+        .list_items(&ListItemsQuery {
+            view: Some(ListView::Recent),
+            exclude_sidecars: Some(true),
+            ..ListItemsQuery::default()
+        })
+        .await
+        .expect("list recent");
+    assert_eq!(recent.items.len(), 4);
+    assert!(!recent.items.iter().any(|s| s.item.id == srt_id));
+    let mp4_summary = recent
+        .items
+        .iter()
+        .find(|s| s.item.id == mp4_id)
+        .expect("mp4 present");
+    assert_eq!(mp4_summary.sidecar_exts, vec!["srt".to_owned()]);
+
+    let inbox = client
+        .list_items(&ListItemsQuery {
+            view: Some(ListView::Inbox),
+            ..ListItemsQuery::default()
+        })
+        .await
+        .expect("list inbox");
+    assert_eq!(inbox.items.len(), 2);
+
+    let review = client
+        .list_items(&ListItemsQuery {
+            view: Some(ListView::Review),
+            ..ListItemsQuery::default()
+        })
+        .await
+        .expect("list review");
+    assert_eq!(review.items.len(), 1);
+    assert_eq!(review.items[0].item.id, cool_id);
+
+    let pinned = client
+        .list_items(&ListItemsQuery {
+            pinned: Some(true),
+            ..ListItemsQuery::default()
+        })
+        .await
+        .expect("list pinned");
+    assert_eq!(pinned.items.len(), 1);
+    assert_eq!(pinned.items[0].item.id, mp4_id);
+
+    let by_hash = client
+        .list_items(&ListItemsQuery {
+            blake3: Some(shared_hash.to_owned()),
+            ..ListItemsQuery::default()
+        })
+        .await
+        .expect("list by blake3");
+    assert_eq!(by_hash.items.len(), 2);
+
+    // 3. ItemDetail exposes sidecars list.
+    let detail = client.get_item(mp4_id).await.expect("get_item mp4");
+    assert_eq!(detail.sidecars.len(), 1);
+    assert_eq!(detail.sidecars[0].item_id, srt_id);
+
+    // 4. Thumbnail fetch burst reuses pooled HTTP/1.1 keep-alive connections.
+    for _ in 0..8 {
+        let bytes = client.thumb_bytes(mp4_id).await.expect("thumb_bytes");
+        assert_eq!(bytes.as_ref(), thumb_payload);
+    }
+    assert!(
+        client.idle_connections().await >= 1,
+        "keep-alive pool should retain idle UDS connection after GET burst"
+    );
+
+    let _ = shutdown_tx.send(true);
+    let _ = server.await;
+}

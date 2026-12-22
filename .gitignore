@@ -1,4 +1,5 @@
 /target
+/ui/target
 **/*.rs.bk
 *.db
 *.db-wal

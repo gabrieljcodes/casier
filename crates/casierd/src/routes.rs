@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::convert::Infallible;
 use std::io::ErrorKind;
 use std::path::{Component, Path};
@@ -25,11 +26,11 @@ use casier_core::search::rrf::{
     SimilarFilter, find_similar_to_image, find_similar_with_filters, hybrid_search,
 };
 use casier_protocol::api::{
-    ApiError, DryRunResponse, ErrorCode, GpuActionResponse, InboxRequest, InboxResponse,
-    IngestRequest, IngestResponse, ItemDetail, ItemSummary, ListItemsQuery, ListItemsResponse,
-    ModelStatusResponse, MoveRequest, MoveResponse, PinRequest, PinResponse, SearchQuery,
-    SearchResponse, SimilarFileRequest, SimilarQuery, SseEvent, StatusResponse, UndoRequest,
-    UndoResponse,
+    ApiError, CategoryMeta, DryRunResponse, ErrorCode, GpuActionResponse, InboxRequest,
+    InboxResponse, IngestRequest, IngestResponse, ItemDetail, ItemSummary, ListItemsQuery,
+    ListItemsResponse, ListView, MetaResponse, ModelStatusResponse, MoveRequest, MoveResponse,
+    PinRequest, PinResponse, SearchQuery, SearchResponse, SimilarFileRequest, SimilarQuery,
+    SseEvent, StatusResponse, UndoRequest, UndoResponse, ViewCounts,
 };
 use casier_protocol::domain::{GpuState, ItemKind, ItemStatus, JobStatus, SearchMode};
 use chrono::Utc;
@@ -50,6 +51,7 @@ const SSE_KEEP_ALIVE_SECS: u64 = 15;
 pub fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/v1/status", get(get_status))
+        .route("/v1/meta", get(get_meta))
         .route("/v1/search", get(search_items))
         .route("/v1/search/similar/{id}", post(search_similar_item))
         .route("/v1/search/similar-file", post(search_similar_file))
@@ -317,6 +319,97 @@ async fn get_status(State(state): State<AppState>) -> Result<Json<StatusResponse
         watcher_active: state.is_watcher_active(),
         cpu_ai: Some(state.cpu_runtime_status()),
     }))
+}
+
+async fn get_meta(State(state): State<AppState>) -> Result<Json<MetaResponse>, HttpApiError> {
+    let categories_cfg = state.config.categories.clone();
+    let (counts, cat_counts) = run_db(&state, move |db| {
+        let conn = db.conn();
+        let mut counts = ViewCounts::default();
+
+        let mut stmt = conn.prepare(
+            "SELECT i.kind, i.status, COUNT(*)
+             FROM items i
+             WHERE NOT EXISTS (
+                 SELECT 1 FROM file_entries f
+                 WHERE f.item_id = i.id AND f.is_sidecar_of IS NOT NULL
+             )
+             GROUP BY i.kind, i.status",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+            ))
+        })?;
+        for row in rows {
+            let (kind, status, count_i64) = row?;
+            let count = u64::try_from(count_i64).unwrap_or(0);
+            counts.total = counts.total.saturating_add(count);
+
+            if status != ItemStatus::Duplicate.as_str()
+                && status != ItemStatus::Missing.as_str()
+                && status != ItemStatus::Ignored.as_str()
+            {
+                counts.recent = counts.recent.saturating_add(count);
+            }
+            if status == ItemStatus::Cooling.as_str() {
+                counts.cooling = counts.cooling.saturating_add(count);
+            } else if status == ItemStatus::NeedsReview.as_str() {
+                counts.needs_review = counts.needs_review.saturating_add(count);
+            } else if status == ItemStatus::Duplicate.as_str() {
+                counts.duplicates = counts.duplicates.saturating_add(count);
+            }
+
+            if kind == ItemKind::Link.as_str()
+                || kind == ItemKind::Note.as_str()
+                || kind == ItemKind::Event.as_str()
+            {
+                counts.inbox = counts.inbox.saturating_add(count);
+            }
+            if kind == ItemKind::Event.as_str() {
+                counts.events = counts.events.saturating_add(count);
+            }
+        }
+
+        let mut cat_counts: HashMap<String, u64> = HashMap::new();
+        let mut cat_stmt = conn.prepare(
+            "SELECT i.category_slug, COUNT(*)
+             FROM items i
+             WHERE i.category_slug IS NOT NULL
+               AND NOT EXISTS (
+                   SELECT 1 FROM file_entries f
+                   WHERE f.item_id = i.id AND f.is_sidecar_of IS NOT NULL
+               )
+             GROUP BY i.category_slug",
+        )?;
+        let cat_rows = cat_stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })?;
+        for row in cat_rows {
+            let (slug, count_i64) = row?;
+            cat_counts.insert(slug, u64::try_from(count_i64).unwrap_or(0));
+        }
+
+        Ok((counts, cat_counts))
+    })
+    .await?;
+
+    let categories = categories_cfg
+        .into_iter()
+        .map(|cat| {
+            let count = cat_counts.get(&cat.slug).copied().unwrap_or(0);
+            CategoryMeta {
+                slug: cat.slug,
+                folder: cat.folder,
+                description: cat.description,
+                count,
+            }
+        })
+        .collect();
+
+    Ok(Json(MetaResponse { categories, counts }))
 }
 
 async fn search_items(
@@ -593,12 +686,51 @@ async fn list_items(
         .unwrap_or(DEFAULT_LIST_LIMIT)
         .min(MAX_QUERY_LIMIT);
 
+    let (view_kinds, view_statuses, view_exclude_statuses) = match query.view {
+        Some(ListView::Recent) => (
+            None,
+            None,
+            Some(vec![
+                ItemStatus::Duplicate,
+                ItemStatus::Missing,
+                ItemStatus::Ignored,
+            ]),
+        ),
+        Some(ListView::Review) => (
+            None,
+            Some(vec![
+                ItemStatus::Cooling,
+                ItemStatus::NeedsReview,
+                ItemStatus::Stabilizing,
+                ItemStatus::QueuedVlm,
+            ]),
+            None,
+        ),
+        Some(ListView::Inbox) => (
+            Some(vec![ItemKind::Link, ItemKind::Note, ItemKind::Event]),
+            None,
+            None,
+        ),
+        Some(ListView::Duplicates) => (None, Some(vec![ItemStatus::Duplicate]), None),
+        None => (None, None, None),
+    };
+
+    let blake3 = query
+        .blake3
+        .map(|raw| raw.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+
     let filter = ItemListFilter {
         kind: query.kind,
+        kinds: view_kinds,
         status: query.status,
+        statuses: view_statuses,
+        exclude_statuses: view_exclude_statuses,
         category_slug: query.category,
         tag: query.tag,
-        pinned: None,
+        pinned: query.pinned,
+        blake3,
+        exclude_sidecars: query.exclude_sidecars.unwrap_or(false),
         cursor,
         limit,
     };
@@ -606,6 +738,13 @@ async fn list_items(
     let (summaries, next_cursor) = run_db(&state, move |db| {
         let conn = db.conn();
         let (rows, next) = items::list(conn, &filter)?;
+        let file_ids: Vec<Uuid> = rows
+            .iter()
+            .filter(|item| item.kind == ItemKind::File)
+            .map(|item| item.id)
+            .collect();
+        let mut sidecar_map = files::list_sidecar_exts_for_items(conn, &file_ids)?;
+
         let mut summaries = Vec::with_capacity(rows.len());
         for item in rows {
             let file = if item.kind == ItemKind::File {
@@ -617,10 +756,12 @@ async fn list_items(
                 .into_iter()
                 .map(|t| t.slug)
                 .collect();
+            let sidecar_exts = sidecar_map.remove(&item.id).unwrap_or_default();
             summaries.push(ItemSummary {
                 item,
                 file,
                 tags: item_tags,
+                sidecar_exts,
             });
         }
         Ok((summaries, next))

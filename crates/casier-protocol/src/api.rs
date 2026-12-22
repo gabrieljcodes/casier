@@ -401,10 +401,106 @@ pub struct ModelStatusResponse {
     pub models: Vec<ModelStatusEntry>,
 }
 
+/// High-level UI flow view accepted by `GET /v1/items`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ListView {
+    /// Recent active items (excludes duplicates, missing, and ignored entries).
+    Recent,
+    /// Items in cooling, needs-review, stabilizing, or queued-VLM triage states.
+    Review,
+    /// Chat-Inbox stream (`link`, `note`, and `event` items).
+    Inbox,
+    /// Exact `BLAKE3` duplicate items in reversible quarantine.
+    Duplicates,
+}
+
+impl ListView {
+    /// All variants in declaration order.
+    pub const ALL: &'static [Self] = &[Self::Recent, Self::Review, Self::Inbox, Self::Duplicates];
+
+    /// Returns the canonical `snake_case` identifier.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Recent => "recent",
+            Self::Review => "review",
+            Self::Inbox => "inbox",
+            Self::Duplicates => "duplicates",
+        }
+    }
+}
+
+impl fmt::Display for ListView {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for ListView {
+    type Err = ProtocolError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "recent" => Ok(Self::Recent),
+            "review" => Ok(Self::Review),
+            "inbox" => Ok(Self::Inbox),
+            "duplicates" => Ok(Self::Duplicates),
+            other => Err(ProtocolError::InvalidEnumValue {
+                enum_name: "ListView",
+                value: other.to_owned(),
+            }),
+        }
+    }
+}
+
+/// Configured library category metadata and live item count returned by `GET /v1/meta`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CategoryMeta {
+    /// Canonical lowercase category slug.
+    pub slug: String,
+    /// Display folder name under `paths.library_dir`.
+    pub folder: String,
+    /// Human-readable category description.
+    pub description: String,
+    /// Number of non-sidecar items currently assigned to this category.
+    pub count: u64,
+}
+
+/// Aggregated sidebar view counters returned by `GET /v1/meta`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewCounts {
+    /// Total non-sidecar tracked items.
+    pub total: u64,
+    /// Active recent items (excluding duplicate, missing, and ignored).
+    pub recent: u64,
+    /// Items currently in cooling period.
+    pub cooling: u64,
+    /// Items awaiting manual review.
+    pub needs_review: u64,
+    /// Items in Chat-Inbox (`link`, `note`, `event`).
+    pub inbox: u64,
+    /// Items marked as exact `BLAKE3` duplicates.
+    pub duplicates: u64,
+    /// Calendar event items.
+    pub events: u64,
+}
+
+/// Navigation metadata and sidebar counters returned by `GET /v1/meta`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MetaResponse {
+    /// Configured categories in daemon configuration order.
+    pub categories: Vec<CategoryMeta>,
+    /// Aggregated counts per flow view.
+    pub counts: ViewCounts,
+}
+
 /// Query parameters for `GET /v1/items`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ListItemsQuery {
+    /// Optional high-level UI flow view (`recent`, `review`, `inbox`, `duplicates`).
+    pub view: Option<ListView>,
     /// Optional filter by item kind.
     pub kind: Option<ItemKind>,
     /// Optional filter by item status.
@@ -413,6 +509,12 @@ pub struct ListItemsQuery {
     pub category: Option<String>,
     /// Optional filter by canonical tag slug.
     pub tag: Option<String>,
+    /// Optional filter by pinned flag.
+    pub pinned: Option<bool>,
+    /// Optional filter by exact `BLAKE3` digest (for duplicate grouping/inspection).
+    pub blake3: Option<String>,
+    /// When `true`, omits sidecar file rows (`is_sidecar_of IS NOT NULL`) from results.
+    pub exclude_sidecars: Option<bool>,
     /// Optional maximum number of items to return.
     pub limit: Option<usize>,
     /// Optional opaque pagination cursor.
@@ -428,6 +530,9 @@ pub struct ItemSummary {
     pub file: Option<FileEntry>,
     /// Canonical tag slugs attached to this item.
     pub tags: Vec<String>,
+    /// Uppercase/lowercase extensions of sidecar files attached to this primary file (e.g. `["srt"]`).
+    #[serde(default)]
+    pub sidecar_exts: Vec<String>,
 }
 
 /// Response payload for `GET /v1/items`.
@@ -480,6 +585,9 @@ pub struct ItemDetail {
     pub relations: Vec<ItemRelation>,
     /// Reversible filesystem ledger history for this item.
     pub ledger_ops: Vec<LedgerOp>,
+    /// Sidecar file entries attached to this primary file (e.g. `.srt`, `.xmp`).
+    #[serde(default)]
+    pub sidecars: Vec<FileEntry>,
 }
 
 /// Optional calendar event metadata supplied via [`InboxRequest`].

@@ -1,0 +1,27 @@
+[package]
+name = "casier-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Native Linux/Wayland GPUI thin-client desktop application for casier."
+
+[[bin]]
+name = "casier-ui"
+path = "src/main.rs"
+
+[dependencies]
+casier-client = { path = "../../../crates/casier-client" }
+casier-protocol = { path = "../../../crates/casier-protocol" }
+clap = { version = "4", features = ["derive"] }
+gpui = "0.3.0"
+gpui_platform = { version = "0.3.0", features = ["wayland", "x11"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "net"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+uuid = { version = "1.22", features = ["v7", "serde"] }
+
+[lints]
+workspace = true

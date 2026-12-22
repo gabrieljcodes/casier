@@ -22,14 +22,24 @@ pub struct ItemCursor {
 pub struct ItemListFilter {
     /// Restrict results to a specific item kind.
     pub kind: Option<ItemKind>,
+    /// Restrict results to any of these item kinds.
+    pub kinds: Option<Vec<ItemKind>>,
     /// Restrict results to a specific item status.
     pub status: Option<ItemStatus>,
+    /// Restrict results to any of these item statuses.
+    pub statuses: Option<Vec<ItemStatus>>,
+    /// Exclude items having any of these statuses.
+    pub exclude_statuses: Option<Vec<ItemStatus>>,
     /// Restrict results to a specific category slug.
     pub category_slug: Option<String>,
     /// Restrict results to items carrying this tag slug.
     pub tag: Option<String>,
     /// Restrict results by pinned flag.
     pub pinned: Option<bool>,
+    /// Restrict results to file items matching this exact `BLAKE3` digest.
+    pub blake3: Option<String>,
+    /// When `true`, exclude sidecar file rows (`file_entries.is_sidecar_of IS NOT NULL`).
+    pub exclude_sidecars: bool,
     /// Resume after this cursor.
     pub cursor: Option<ItemCursor>,
     /// Maximum number of items per page.
@@ -207,41 +217,7 @@ pub fn list(
          WHERE 1 = 1",
     );
     let mut bind: Vec<Value> = Vec::new();
-
-    if let Some(kind) = filter.kind {
-        sql.push_str(" AND i.kind = ?");
-        bind.push(Value::Text(kind.as_str().to_owned()));
-    }
-    if let Some(status) = filter.status {
-        sql.push_str(" AND i.status = ?");
-        bind.push(Value::Text(status.as_str().to_owned()));
-    }
-    if let Some(category_slug) = &filter.category_slug {
-        sql.push_str(" AND i.category_slug = ?");
-        bind.push(Value::Text(category_slug.clone()));
-    }
-    if let Some(tag) = &filter.tag {
-        sql.push_str(
-            " AND EXISTS (
-                SELECT 1
-                FROM item_tags it
-                JOIN tags t ON t.id = it.tag_id
-                WHERE it.item_id = i.id AND t.slug = ?
-            )",
-        );
-        bind.push(Value::Text(tag.clone()));
-    }
-    if let Some(pinned) = filter.pinned {
-        sql.push_str(" AND i.pinned = ?");
-        bind.push(Value::Integer(bool_to_i64(pinned)));
-    }
-    if let Some(cursor) = filter.cursor {
-        let cursor_id = cursor.id.to_string();
-        sql.push_str(" AND (i.created_at < ? OR (i.created_at = ? AND i.id < ?))");
-        bind.push(Value::Integer(cursor.created_at));
-        bind.push(Value::Integer(cursor.created_at));
-        bind.push(Value::Text(cursor_id));
-    }
+    append_list_filters(&mut sql, &mut bind, filter);
 
     sql.push_str(" ORDER BY i.created_at DESC, i.id DESC LIMIT ?");
     let fetch_limit = filter.limit.saturating_add(1);
@@ -268,6 +244,95 @@ pub fn list(
     };
 
     Ok((items, next_cursor))
+}
+
+fn append_list_filters(sql: &mut String, bind: &mut Vec<Value>, filter: &ItemListFilter) {
+    if let Some(kind) = filter.kind {
+        sql.push_str(" AND i.kind = ?");
+        bind.push(Value::Text(kind.as_str().to_owned()));
+    }
+    if let Some(kinds) = &filter.kinds
+        && !kinds.is_empty()
+    {
+        let placeholders = vec!["?"; kinds.len()].join(", ");
+        sql.push_str(" AND i.kind IN (");
+        sql.push_str(&placeholders);
+        sql.push(')');
+        for kind in kinds {
+            bind.push(Value::Text(kind.as_str().to_owned()));
+        }
+    }
+    if let Some(status) = filter.status {
+        sql.push_str(" AND i.status = ?");
+        bind.push(Value::Text(status.as_str().to_owned()));
+    }
+    if let Some(statuses) = &filter.statuses
+        && !statuses.is_empty()
+    {
+        let placeholders = vec!["?"; statuses.len()].join(", ");
+        sql.push_str(" AND i.status IN (");
+        sql.push_str(&placeholders);
+        sql.push(')');
+        for status in statuses {
+            bind.push(Value::Text(status.as_str().to_owned()));
+        }
+    }
+    if let Some(excluded) = &filter.exclude_statuses
+        && !excluded.is_empty()
+    {
+        let placeholders = vec!["?"; excluded.len()].join(", ");
+        sql.push_str(" AND i.status NOT IN (");
+        sql.push_str(&placeholders);
+        sql.push(')');
+        for status in excluded {
+            bind.push(Value::Text(status.as_str().to_owned()));
+        }
+    }
+    if let Some(category_slug) = &filter.category_slug {
+        sql.push_str(" AND i.category_slug = ?");
+        bind.push(Value::Text(category_slug.clone()));
+    }
+    if let Some(tag) = &filter.tag {
+        sql.push_str(
+            " AND EXISTS (
+                SELECT 1
+                FROM item_tags it
+                JOIN tags t ON t.id = it.tag_id
+                WHERE it.item_id = i.id AND t.slug = ?
+            )",
+        );
+        bind.push(Value::Text(tag.clone()));
+    }
+    if let Some(pinned) = filter.pinned {
+        sql.push_str(" AND i.pinned = ?");
+        bind.push(Value::Integer(bool_to_i64(pinned)));
+    }
+    if let Some(blake3) = &filter.blake3 {
+        sql.push_str(
+            " AND EXISTS (
+                SELECT 1
+                FROM file_entries f
+                WHERE f.item_id = i.id AND f.blake3 = ?
+            )",
+        );
+        bind.push(Value::Text(blake3.clone()));
+    }
+    if filter.exclude_sidecars {
+        sql.push_str(
+            " AND NOT EXISTS (
+                SELECT 1
+                FROM file_entries f
+                WHERE f.item_id = i.id AND f.is_sidecar_of IS NOT NULL
+            )",
+        );
+    }
+    if let Some(cursor) = filter.cursor {
+        let cursor_id = cursor.id.to_string();
+        sql.push_str(" AND (i.created_at < ? OR (i.created_at = ? AND i.id < ?))");
+        bind.push(Value::Integer(cursor.created_at));
+        bind.push(Value::Integer(cursor.created_at));
+        bind.push(Value::Text(cursor_id));
+    }
 }
 
 /// Sets or clears the `pinned` flag on an item.

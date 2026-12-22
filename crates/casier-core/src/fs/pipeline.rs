@@ -128,6 +128,7 @@ impl OrganizerService {
                 vectors: Vec::new(),
                 relations: Vec::new(),
                 ledger_ops: Vec::new(),
+                sidecars: Vec::new(),
             };
             return Ok(IngestResponse {
                 item: detail,
@@ -801,6 +802,11 @@ pub fn build_item_detail(conn: &Connection, item_id: Uuid) -> CoreResult<Option<
     }
     let rels = relations::list_for_item(conn, item_id)?;
     let ops = ledger::list_by_item(conn, item_id)?;
+    let sidecars = if file.is_some() {
+        files::list_sidecars_for_item(conn, item_id)?
+    } else {
+        Vec::new()
+    };
 
     Ok(Some(ItemDetail {
         item,
@@ -810,6 +816,7 @@ pub fn build_item_detail(conn: &Connection, item_id: Uuid) -> CoreResult<Option<
         vectors: vec_meta,
         relations: rels,
         ledger_ops: ops,
+        sidecars,
     }))
 }
 

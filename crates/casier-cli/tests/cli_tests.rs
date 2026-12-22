@@ -96,6 +96,7 @@ fn sample_detail(id: Uuid) -> ItemDetail {
             undone_at: None,
             created_at: 1_700_000_020,
         }],
+        sidecars: Vec::new(),
     }
 }
 
@@ -489,6 +490,7 @@ fn formatters_core_views_produce_clean_output_and_valid_json() {
             item: sample_item(id, "Lighting Reference", ItemStatus::Cooling),
             file: Some(sample_file(id)),
             tags: vec!["lighting".to_owned()],
+            sidecar_exts: Vec::new(),
         }],
         next_cursor: Some("cur1".to_owned()),
     };

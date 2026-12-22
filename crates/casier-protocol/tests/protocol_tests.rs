@@ -560,6 +560,7 @@ fn status_search_and_detail_roundtrip_json() {
         vectors: vec![vec_meta],
         relations: vec![],
         ledger_ops: vec![],
+        sidecars: vec![],
     });
 }
 
@@ -636,6 +637,7 @@ fn marco1_dtos_roundtrip_json() {
             item: item.clone(),
             file: Some(file.clone()),
             tags: vec!["video-code".to_owned()],
+            sidecar_exts: vec!["srt".to_owned()],
         }],
         next_cursor: Some("cursor_1".to_owned()),
     });
@@ -659,6 +661,7 @@ fn marco1_dtos_roundtrip_json() {
         vectors: vec![],
         relations: vec![],
         ledger_ops: vec![],
+        sidecars: vec![],
     };
     let op = LedgerOp {
         id: 1,
@@ -954,6 +957,7 @@ dry_run = false
         vectors: vec![],
         relations: vec![],
         ledger_ops: vec![],
+        sidecars: vec![],
     };
     let related = RelatedItemSummary {
         item_id: related_id,
@@ -1048,4 +1052,58 @@ fn marco5_doctor_and_thunar_dtos_roundtrip() {
         dry_run: false,
         xml_preview: None,
     });
+}
+
+#[test]
+fn marco6_meta_views_and_backwards_compat_dtos() {
+    use casier_protocol::{CategoryMeta, ListView, MetaResponse, ViewCounts};
+
+    for view in ListView::ALL {
+        let parsed: ListView = view.as_str().parse().expect("parse ListView");
+        assert_eq!(parsed, *view);
+        assert_json_roundtrip(view);
+    }
+
+    let meta = MetaResponse {
+        categories: vec![CategoryMeta {
+            slug: "videos-clips".to_owned(),
+            folder: "Vídeos & Clipes".to_owned(),
+            description: "Videos and clips".to_owned(),
+            count: 7,
+        }],
+        counts: ViewCounts {
+            total: 12,
+            recent: 10,
+            cooling: 2,
+            needs_review: 1,
+            inbox: 3,
+            duplicates: 2,
+            events: 1,
+        },
+    };
+    assert_json_roundtrip(&meta);
+
+    // Backwards compatibility: legacy ItemSummary without sidecar_exts deserializes cleanly.
+    let item_id = Uuid::now_v7();
+    let item = sample_item(item_id);
+    let legacy_summary_json = serde_json::json!({
+        "item": item,
+        "file": null,
+        "tags": ["archival"]
+    });
+    let summary: ItemSummary = serde_json::from_value(legacy_summary_json).expect("legacy summary");
+    assert_eq!(summary.sidecar_exts, Vec::<String>::new());
+
+    // Backwards compatibility: legacy ItemDetail without sidecars deserializes cleanly.
+    let legacy_detail_json = serde_json::json!({
+        "item": summary.item,
+        "file": null,
+        "event": null,
+        "tags": [],
+        "vectors": [],
+        "relations": [],
+        "ledger_ops": []
+    });
+    let detail: ItemDetail = serde_json::from_value(legacy_detail_json).expect("legacy detail");
+    assert_eq!(detail.sidecars, Vec::new());
 }

@@ -3,19 +3,34 @@
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+    rust-overlay = {
+      url = "github:oxalica/rust-overlay";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
   };
 
   outputs =
-    { nixpkgs, ... }:
+    { nixpkgs, rust-overlay, ... }:
     let
       system = "x86_64-linux";
       pkgs = import nixpkgs {
         inherit system;
+        overlays = [ rust-overlay.overlays.default ];
         # Keep onnxruntime strictly CPU-only inside the dev shell;
         # GPU inference runs in an isolated llama-server subprocess.
         config = {
           cudaSupport = false;
         };
+      };
+
+      # GPUI 0.3.0 requires Rust >= 1.100.0 (stabilized `str::trim_prefix`).
+      uiRustToolchain = pkgs.rust-bin.stable.latest.default.override {
+        extensions = [
+          "clippy"
+          "rustfmt"
+          "rust-analyzer"
+          "rust-src"
+        ];
       };
 
       tesseractPkg = pkgs.tesseract.override {
@@ -24,47 +39,101 @@
           "por"
         ];
       };
-    in
-    {
-      devShells.${system}.default = pkgs.mkShell {
-        packages = with pkgs; [
-          # Rust toolchain
+
+      baseNativeDeps = with pkgs; [
+        # Build / native dependencies
+        pkg-config
+        openssl
+        sqlite
+        cmake
+        clang
+        libclang
+        gcc
+
+        # CPU AI, OCR, media & PDF extraction tools
+        onnxruntime
+        ffmpeg
+        poppler-utils
+        tesseractPkg
+      ];
+
+      basePackages =
+        (with pkgs; [
+          # Rust toolchain (Phase 1)
           rustc
           cargo
           clippy
           rustfmt
           rust-analyzer
+        ])
+        ++ baseNativeDeps;
 
-          # Build / native dependencies
-          pkg-config
-          openssl
-          sqlite
-          cmake
-          clang
-          libclang
-          gcc
+      uiRuntimeLibs = with pkgs; [
+        wayland
+        libxkbcommon
+        vulkan-loader
+        fontconfig
+        freetype
+        libxcb
+        libx11
+        libxcursor
+        libxi
+        libxrandr
+        libGL
+      ];
 
-          # CPU AI, OCR, media & PDF extraction tools
-          onnxruntime
-          ffmpeg
-          poppler-utils
-          tesseractPkg
+      uiFontsDir = pkgs.symlinkJoin {
+        name = "casier-ui-fonts";
+        paths = [
+          pkgs.inter
+          pkgs.jetbrains-mono
         ];
+      };
+    in
+    {
+      devShells.${system} = {
+        default = pkgs.mkShell {
+          packages = basePackages;
 
-        ORT_DYLIB_PATH = "${pkgs.onnxruntime}/lib/libonnxruntime.so";
-        LIBCLANG_PATH = "${pkgs.libclang.lib}/lib";
-        RUST_BACKTRACE = "1";
+          ORT_DYLIB_PATH = "${pkgs.onnxruntime}/lib/libonnxruntime.so";
+          LIBCLANG_PATH = "${pkgs.libclang.lib}/lib";
+          RUST_BACKTRACE = "1";
 
-        shellHook = ''
-          echo "casier devShell ready"
-          echo "  rustc:       $(rustc --version)"
-          echo "  cargo:       $(cargo --version)"
-          echo "  onnxruntime: ${pkgs.onnxruntime.version} (CPU, ORT_DYLIB_PATH=$ORT_DYLIB_PATH)"
-          echo "  tesseract:   $(tesseract --version 2>&1 | head -n1) [$(tesseract --list-langs 2>/dev/null | tail -n +2 | paste -sd, -)]"
-          echo "  ffmpeg:      $(ffmpeg -version 2>&1 | head -n1)"
-          echo "  pdftoppm:    $(pdftoppm -v 2>&1 | head -n1)"
-          echo "  sqlite:      $(sqlite3 --version)"
-        '';
+          shellHook = ''
+            echo "casier devShell ready"
+            echo "  rustc:       $(rustc --version)"
+            echo "  cargo:       $(cargo --version)"
+            echo "  onnxruntime: ${pkgs.onnxruntime.version} (CPU, ORT_DYLIB_PATH=$ORT_DYLIB_PATH)"
+            echo "  tesseract:   $(tesseract --version 2>&1 | head -n1) [$(tesseract --list-langs 2>/dev/null | tail -n +2 | paste -sd, -)]"
+            echo "  ffmpeg:      $(ffmpeg -version 2>&1 | head -n1)"
+            echo "  pdftoppm:    $(pdftoppm -v 2>&1 | head -n1)"
+            echo "  sqlite:      $(sqlite3 --version)"
+          '';
+        };
+
+        ui = pkgs.mkShell {
+          packages =
+            [ uiRustToolchain ]
+            ++ baseNativeDeps
+            ++ uiRuntimeLibs
+            ++ [
+              pkgs.inter
+              pkgs.jetbrains-mono
+            ];
+
+          ORT_DYLIB_PATH = "${pkgs.onnxruntime}/lib/libonnxruntime.so";
+          LIBCLANG_PATH = "${pkgs.libclang.lib}/lib";
+          CASIER_UI_FONTS_DIR = "${uiFontsDir}/share/fonts";
+          LD_LIBRARY_PATH = "/run/opengl-driver/lib:${pkgs.lib.makeLibraryPath uiRuntimeLibs}";
+          RUST_BACKTRACE = "1";
+
+          shellHook = ''
+            echo "casier UI devShell ready (Wayland + Vulkan + GPUI)"
+            echo "  rustc:               $(rustc --version)"
+            echo "  cargo:               $(cargo --version)"
+            echo "  CASIER_UI_FONTS_DIR: $CASIER_UI_FONTS_DIR"
+          '';
+        };
       };
 
       # Optional Home Manager module (zero home-manager flake input required).

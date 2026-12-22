@@ -6,13 +6,14 @@ pub mod domain;
 pub mod error;
 
 pub use api::{
-    ApiError, CpuRuntimeStatus, DoctorCheck, DoctorReport, DoctorStatus, DryRunAction,
-    DryRunResponse, ErrorCode, EventInput, GpuActionResponse, GpuTelemetry, InboxRequest,
-    InboxResponse, IngestRequest, IngestResponse, ItemDetail, ItemSummary, ListItemsQuery,
-    ListItemsResponse, ModelKind, ModelStatusEntry, ModelStatusResponse, MoveRequest, MoveResponse,
-    PinRequest, PinResponse, RelatedItemSummary, SearchHit, SearchMatchSource, SearchQuery,
-    SearchResponse, SimilarFileRequest, SimilarQuery, SseEvent, StatusResponse, ThunarActionMode,
-    ThunarActionResult, UndoRequest, UndoResponse,
+    ApiError, CategoryMeta, CpuRuntimeStatus, DoctorCheck, DoctorReport, DoctorStatus,
+    DryRunAction, DryRunResponse, ErrorCode, EventInput, GpuActionResponse, GpuTelemetry,
+    InboxRequest, InboxResponse, IngestRequest, IngestResponse, ItemDetail, ItemSummary,
+    ListItemsQuery, ListItemsResponse, ListView, MetaResponse, ModelKind, ModelStatusEntry,
+    ModelStatusResponse, MoveRequest, MoveResponse, PinRequest, PinResponse, RelatedItemSummary,
+    SearchHit, SearchMatchSource, SearchQuery, SearchResponse, SimilarFileRequest, SimilarQuery,
+    SseEvent, StatusResponse, ThunarActionMode, ThunarActionResult, UndoRequest, UndoResponse,
+    ViewCounts,
 };
 pub use config::{
     AiCpuConfig, AiGpuConfig, CasierConfig, CategoryConfig, GeneralConfig, InboxConfig,

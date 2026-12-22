@@ -1,5 +1,8 @@
+use std::collections::HashMap;
+
 use casier_protocol::domain::{FileEntry, ItemStatus};
-use rusqlite::{Connection, OptionalExtension, Row, params};
+use rusqlite::types::Value;
+use rusqlite::{Connection, OptionalExtension, Row, params, params_from_iter};
 use uuid::Uuid;
 
 use crate::db::fts::sync_item_fts;
@@ -147,6 +150,78 @@ pub fn list_cooling_ready(conn: &Connection, now_unix: i64) -> CoreResult<Vec<Fi
         read_raw_file,
     )?;
     rows.map(|r| map_raw_file(r?)).collect()
+}
+
+/// Lists all sidecar file entries attached to `primary_item_id`.
+///
+/// # Errors
+/// Returns `CoreError::Sqlite` or `CoreError::InvalidInput` on malformed UUIDs.
+pub fn list_sidecars_for_item(
+    conn: &Connection,
+    primary_item_id: Uuid,
+) -> CoreResult<Vec<FileEntry>> {
+    let sql = format!(
+        "SELECT {SELECT_FILE_COLS}
+         FROM file_entries
+         WHERE is_sidecar_of = ?1
+         ORDER BY COALESCE(ext, '') ASC, original_filename ASC, item_id ASC"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(params![primary_item_id.to_string()], read_raw_file)?;
+    rows.map(|r| map_raw_file(r?)).collect()
+}
+
+/// Batch-fetches deduplicated sorted sidecar extensions for a slice of primary file item IDs.
+///
+/// # Errors
+/// Returns `CoreError::Sqlite` or `CoreError::InvalidInput` on malformed UUIDs.
+pub fn list_sidecar_exts_for_items(
+    conn: &Connection,
+    primary_ids: &[Uuid],
+) -> CoreResult<HashMap<Uuid, Vec<String>>> {
+    let mut out: HashMap<Uuid, Vec<String>> = HashMap::new();
+    if primary_ids.is_empty() {
+        return Ok(out);
+    }
+
+    let placeholders = vec!["?"; primary_ids.len()].join(", ");
+    let sql = format!(
+        "SELECT is_sidecar_of, ext, original_filename
+         FROM file_entries
+         WHERE is_sidecar_of IN ({placeholders})
+         ORDER BY COALESCE(ext, '') ASC, original_filename ASC"
+    );
+    let bind: Vec<Value> = primary_ids
+        .iter()
+        .map(|id| Value::Text(id.to_string()))
+        .collect();
+
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(params_from_iter(bind), |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, Option<String>>(1)?,
+            row.get::<_, String>(2)?,
+        ))
+    })?;
+    for row in rows {
+        let (parent_raw, ext_opt, orig_name) = row?;
+        let parent_id = parse_uuid(&parent_raw)?;
+        let ext = ext_opt
+            .filter(|e| !e.trim().is_empty())
+            .or_else(|| {
+                std::path::Path::new(&orig_name)
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(str::to_ascii_lowercase)
+            })
+            .unwrap_or_else(|| "sidecar".to_owned());
+        let entry = out.entry(parent_id).or_default();
+        if !entry.contains(&ext) {
+            entry.push(ext);
+        }
+    }
+    Ok(out)
 }
 
 /// Lists all file entries belonging to a logical burst/archive `group_id`.

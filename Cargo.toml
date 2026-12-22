@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/casier-protocol",
+    "crates/casier-client",
     "crates/casier-core",
     "crates/casierd",
     "crates/casier-cli",
@@ -16,6 +17,7 @@ authors = ["gabrieljcodes"]
 
 [workspace.dependencies]
 casier-protocol = { path = "crates/casier-protocol" }
+casier-client = { path = "crates/casier-client" }
 casier-core = { path = "crates/casier-core" }
 
 serde = { version = "1.0", features = ["derive"] }

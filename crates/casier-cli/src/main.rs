@@ -118,7 +118,7 @@ async fn run_client_command(
                 category: args.category,
                 tag: args.tag,
                 limit: args.limit,
-                cursor: None,
+                ..ListItemsQuery::default()
             };
             let resp = client.list_items(&query).await?;
             emit(&resp, json_output, format::format_item_list)

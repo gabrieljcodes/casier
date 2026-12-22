@@ -314,17 +314,31 @@ checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
 name = "casier-cli"
 version = "0.1.0"
 dependencies = [
- "bytes",
+ "casier-client",
  "casier-core",
  "casier-protocol",
  "clap",
+ "http",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
+name = "casier-client"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "casier-protocol",
  "http",
  "http-body-util",
  "hyper",
  "hyper-util",
  "serde",
  "serde_json",
- "tempfile",
  "thiserror",
  "tokio",
  "uuid",
@@ -387,6 +401,7 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "bytes",
+ "casier-client",
  "casier-core",
  "casier-protocol",
  "chrono",

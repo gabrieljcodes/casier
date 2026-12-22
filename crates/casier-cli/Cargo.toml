@@ -12,14 +12,11 @@ name = "casier"
 path = "src/main.rs"
 
 [dependencies]
-bytes.workspace = true
+casier-client.workspace = true
 casier-core.workspace = true
 casier-protocol.workspace = true
 clap.workspace = true
 http.workspace = true
-http-body-util.workspace = true
-hyper.workspace = true
-hyper-util.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
