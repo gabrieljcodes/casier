@@ -28,7 +28,7 @@ use crate::worker::{OCR_MARKER, embed_text_for_item, load_visual_images};
 
 const GPU_SSE_THROTTLE: Duration = Duration::from_secs(3);
 const WATCHDOG_POLL_INTERVAL: Duration = Duration::from_millis(200);
-const VLM_MAX_TOKENS: u32 = 512;
+const VLM_MAX_TOKENS: u32 = 1024;
 
 struct GpuLoopState {
     last_sse_emit: Option<Instant>,

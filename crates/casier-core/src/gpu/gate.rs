@@ -133,10 +133,20 @@ impl VramGate {
             return GateDecision::DenyBlockedProcess(blocked);
         }
 
-        if snap.free_vram_mib < required_free_mib {
+        // On cold start (`own_pid_pgid == None`), require full `required_free_mib` to fit the VLM.
+        // Once our own `llama-server` is already loaded in VRAM (`own_pid_pgid.is_some()`), do NOT
+        // demand another `required_free_mib` on top of our own allocation — only enforce the
+        // emergency compositor floor (mid-batch external spikes remain guarded separately).
+        let effective_required_mib = if own_pid_pgid.is_some() {
+            self.emergency_floor_vram_mib
+        } else {
+            required_free_mib
+        };
+
+        if snap.free_vram_mib < effective_required_mib {
             return GateDecision::DenyInsufficientVram {
                 free_mib: snap.free_vram_mib,
-                required_mib: required_free_mib,
+                required_mib: effective_required_mib,
             };
         }
 

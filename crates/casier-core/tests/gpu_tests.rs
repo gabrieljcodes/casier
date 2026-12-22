@@ -261,6 +261,57 @@ fn vram_gate_never_self_preempts_but_enforces_emergency_floor_and_external_trigg
 }
 
 #[test]
+fn vram_gate_allows_next_job_when_own_vlm_is_already_loaded() {
+    let mut gate = VramGate::new(
+        Duration::from_secs(8),
+        48,
+        550,
+        vec!["blender".to_owned()],
+        1024,
+    );
+    let now = Instant::now();
+    let loaded_snap = snap(
+        2550,
+        20,
+        vec![proc_info(500, Some(500), "llama-server", None, 3500)],
+    );
+
+    // Cold start (own_pid_pgid == None): 2550 < 4200 must deny.
+    assert_eq!(
+        gate.evaluate_start(&loaded_snap, now, 4200, None),
+        GateDecision::DenyInsufficientVram {
+            free_mib: 2550,
+            required_mib: 4200,
+        }
+    );
+
+    // Already loaded (own_pid_pgid == Some): 2550 >= 550 emergency floor must allow!
+    assert_eq!(
+        gate.evaluate_start(&loaded_snap, now + Duration::from_secs(1), 4200, Some((500, 500))),
+        GateDecision::Allow
+    );
+
+    // Below emergency floor (540 < 550) still denies even when already loaded.
+    let floor_breach = snap(
+        540,
+        20,
+        vec![proc_info(500, Some(500), "llama-server", None, 7600)],
+    );
+    assert_eq!(
+        gate.evaluate_start(
+            &floor_breach,
+            now + Duration::from_secs(2),
+            4200,
+            Some((500, 500))
+        ),
+        GateDecision::DenyInsufficientVram {
+            free_mib: 540,
+            required_mib: 550,
+        }
+    );
+}
+
+#[test]
 fn llama_server_args_match_verified_flags_and_loopback_policy() {
     let profile = default_fast_profile();
     let args = build_llama_server_args(
