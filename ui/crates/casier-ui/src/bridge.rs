@@ -1,0 +1,662 @@
+//! Dedicated Tokio <-> GPUI bridge over `casier-client` (UDS keep-alive + SSE).
+//!
+//! GPUI runs on its own foreground/background executor (not Tokio), so all `tokio`/`hyper`
+//! Unix Domain Socket I/O executes on a compact 2-thread Tokio runtime owned by [`DaemonBridge`].
+//!
+//! Key guarantees:
+//! - Dropping [`DaemonBridge`] immediately cancels the SSE reconnect loop and shuts down the
+//!   Tokio runtime within a bounded timeout (zero hanging exits or leaked threads in tests).
+//! - Reconnecting (`SseEvent::Connected`) triggers a single coalesced `status + meta` hydration.
+//! - `SseEvent::GpuStateChanged` uses a latest-wins slot + capacity-1 wakeup signal so bursts
+//!   never accumulate stale telemetry backlog.
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use casier_client::{CasierClient, ClientError};
+use casier_protocol::{GpuActionResponse, GpuTelemetry, MetaResponse, SseEvent, StatusResponse};
+use tokio::sync::{Notify, watch};
+
+use crate::state::ConnectionState;
+
+const BACKOFF_SCHEDULE_MS: &[u64] = &[250, 500, 1_000, 2_000, 5_000];
+const EVENT_CHANNEL_CAPACITY: usize = 64;
+const SHUTDOWN_TIMEOUT_MS: u64 = 300;
+
+/// Non-telemetry events pushed from the Tokio I/O runtime into GPUI's foreground executor.
+#[derive(Debug, Clone)]
+pub enum BridgeEvent {
+    /// UDS / SSE connection state changed.
+    ConnectionChanged(ConnectionState),
+    /// Coalesced initial or post-reconnect hydration finished.
+    Hydrated {
+        status: StatusResponse,
+        meta: MetaResponse,
+    },
+    /// Item/ledger/job mutation observed on SSE (consumable by M8 catalog/meta refresh).
+    CatalogSignal(SseEvent),
+}
+
+/// Latest-wins receiver for live `GpuStateChanged` telemetry ticks (zero backlog).
+#[derive(Clone)]
+pub struct LatestGpuReceiver {
+    wakeup_rx: async_channel::Receiver<()>,
+    slot: Arc<Mutex<Option<GpuTelemetry>>>,
+}
+
+impl LatestGpuReceiver {
+    /// Waits for the next GPU telemetry update and takes the newest snapshot.
+    ///
+    /// Returns `None` once the bridge shuts down.
+    pub async fn recv_latest(&self) -> Option<GpuTelemetry> {
+        loop {
+            self.wakeup_rx.recv().await.ok()?;
+            let maybe = self
+                .slot
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take();
+            if let Some(telemetry) = maybe {
+                return Some(telemetry);
+            }
+        }
+    }
+}
+
+/// Receivers handed to GPUI foreground tasks upon starting [`DaemonBridge`].
+pub struct BridgeReceivers {
+    /// Stream of connection, hydration, and catalog SSE events.
+    pub events: async_channel::Receiver<BridgeEvent>,
+    /// Latest-wins stream of `GpuStateChanged` snapshots.
+    pub gpu_latest: LatestGpuReceiver,
+}
+
+/// Thin-client Tokio bridge managing UDS keep-alive requests and resilient SSE streaming.
+pub struct DaemonBridge {
+    client: CasierClient,
+    runtime: Option<tokio::runtime::Runtime>,
+    shutdown_tx: watch::Sender<bool>,
+    reconnect_notify: Arc<Notify>,
+    rehydrate_in_flight: Arc<AtomicBool>,
+    event_tx: async_channel::Sender<BridgeEvent>,
+}
+
+impl DaemonBridge {
+    /// Starts the dedicated 2-thread Tokio runtime and spawns the resilient SSE loop.
+    ///
+    /// # Panics
+    /// Panics only if the OS refuses to spawn a 2-thread Tokio runtime.
+    #[must_use]
+    pub fn start(socket_path: impl Into<PathBuf>) -> (Self, BridgeReceivers) {
+        let socket_path = socket_path.into();
+        let client = CasierClient::new(&socket_path);
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_name("casier-ui-io")
+            .enable_all()
+            .build()
+            .expect("build casier-ui Tokio I/O runtime");
+
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let reconnect_notify = Arc::new(Notify::new());
+        let rehydrate_in_flight = Arc::new(AtomicBool::new(false));
+
+        let (event_tx, event_rx) = async_channel::bounded(EVENT_CHANNEL_CAPACITY);
+        let (gpu_wake_tx, gpu_wake_rx) = async_channel::bounded(1);
+        let gpu_slot = Arc::new(Mutex::new(None));
+
+        let ctx = SseLoopContext {
+            socket_path,
+            client: client.clone(),
+            shutdown_rx,
+            reconnect_notify: reconnect_notify.clone(),
+            rehydrate_in_flight: rehydrate_in_flight.clone(),
+            event_tx: event_tx.clone(),
+            gpu_wake_tx,
+            gpu_slot: gpu_slot.clone(),
+        };
+        runtime.spawn(run_sse_loop(ctx));
+
+        let bridge = Self {
+            client,
+            runtime: Some(runtime),
+            shutdown_tx,
+            reconnect_notify,
+            rehydrate_in_flight,
+            event_tx,
+        };
+        let receivers = BridgeReceivers {
+            events: event_rx,
+            gpu_latest: LatestGpuReceiver {
+                wakeup_rx: gpu_wake_rx,
+                slot: gpu_slot,
+            },
+        };
+        (bridge, receivers)
+    }
+
+    /// Returns the shared keep-alive [`CasierClient`].
+    #[must_use]
+    pub const fn client(&self) -> &CasierClient {
+        &self.client
+    }
+
+    /// Returns the configured daemon UDS socket path.
+    #[must_use]
+    pub fn socket_path(&self) -> &Path {
+        self.client.socket_path()
+    }
+
+    /// Wakes the SSE backoff timer immediately to attempt reconnection now.
+    pub fn trigger_reconnect(&self) {
+        self.reconnect_notify.notify_one();
+    }
+
+    /// Triggers a single coalesced `GET /v1/status` + `GET /v1/meta` hydration if none is running.
+    pub fn trigger_rehydrate(&self) {
+        let Some(ref rt) = self.runtime else {
+            return;
+        };
+        spawn_coalesced_rehydrate(
+            rt.handle(),
+            self.client.clone(),
+            self.rehydrate_in_flight.clone(),
+            self.event_tx.clone(),
+            self.shutdown_tx.subscribe(),
+        );
+    }
+
+    /// Executes `POST /v1/gpu/drain` on the Tokio runtime and returns a one-shot async receiver.
+    #[must_use]
+    pub fn gpu_drain(&self) -> async_channel::Receiver<Result<GpuActionResponse, String>> {
+        let (tx, rx) = async_channel::bounded(1);
+        let Some(ref rt) = self.runtime else {
+            let _ = tx.try_send(Err("daemon bridge stopped".to_owned()));
+            return rx;
+        };
+        let client = self.client.clone();
+        rt.spawn(async move {
+            let res = client.gpu_drain().await.map_err(|err| err.to_string());
+            let _ = tx.send(res).await;
+        });
+        rx
+    }
+
+    /// Executes `POST /v1/gpu/evict` on the Tokio runtime and returns a one-shot async receiver.
+    #[must_use]
+    pub fn gpu_evict(&self) -> async_channel::Receiver<Result<GpuActionResponse, String>> {
+        let (tx, rx) = async_channel::bounded(1);
+        let Some(ref rt) = self.runtime else {
+            let _ = tx.try_send(Err("daemon bridge stopped".to_owned()));
+            return rx;
+        };
+        let client = self.client.clone();
+        rt.spawn(async move {
+            let res = client.gpu_evict().await.map_err(|err| err.to_string());
+            let _ = tx.send(res).await;
+        });
+        rx
+    }
+
+    /// Explicitly signals shutdown and terminates worker threads immediately.
+    pub fn shutdown(&mut self) {
+        let _ = self.shutdown_tx.send(true);
+        self.reconnect_notify.notify_waiters();
+        self.event_tx.close();
+        if let Some(rt) = self.runtime.take() {
+            rt.shutdown_timeout(Duration::from_millis(SHUTDOWN_TIMEOUT_MS));
+        }
+    }
+}
+
+impl Drop for DaemonBridge {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+struct SseLoopContext {
+    socket_path: PathBuf,
+    client: CasierClient,
+    shutdown_rx: watch::Receiver<bool>,
+    reconnect_notify: Arc<Notify>,
+    rehydrate_in_flight: Arc<AtomicBool>,
+    event_tx: async_channel::Sender<BridgeEvent>,
+    gpu_wake_tx: async_channel::Sender<()>,
+    gpu_slot: Arc<Mutex<Option<GpuTelemetry>>>,
+}
+
+async fn run_sse_loop(mut ctx: SseLoopContext) {
+    let mut attempt: u32 = 0;
+
+    loop {
+        if *ctx.shutdown_rx.borrow() {
+            break;
+        }
+
+        let stream_client = ctx.client.clone();
+        let event_tx = ctx.event_tx.clone();
+        let gpu_wake_tx = ctx.gpu_wake_tx.clone();
+        let gpu_slot = ctx.gpu_slot.clone();
+        let rehydrate_flag = ctx.rehydrate_in_flight.clone();
+        let rehydrate_client = ctx.client.clone();
+        let rehydrate_shutdown = ctx.shutdown_rx.clone();
+        let handle = tokio::runtime::Handle::current();
+
+        let stream_fut = stream_client.stream_events(move |ev| -> Result<bool, ClientError> {
+            if *rehydrate_shutdown.borrow() {
+                return Ok(false);
+            }
+            match ev {
+                SseEvent::Connected { version } => {
+                    let _ = event_tx.try_send(BridgeEvent::ConnectionChanged(
+                        ConnectionState::Connected { version },
+                    ));
+                    spawn_coalesced_rehydrate(
+                        &handle,
+                        rehydrate_client.clone(),
+                        rehydrate_flag.clone(),
+                        event_tx.clone(),
+                        rehydrate_shutdown.clone(),
+                    );
+                }
+                SseEvent::GpuStateChanged { telemetry } => {
+                    // Latest-wins overwrite + capacity-1 wakeup: zero stale backlog.
+                    *gpu_slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(telemetry);
+                    let _ = gpu_wake_tx.try_send(());
+                }
+                SseEvent::Heartbeat { .. } => {}
+                other => {
+                    let _ = event_tx.try_send(BridgeEvent::CatalogSignal(other));
+                }
+            }
+            Ok(true)
+        });
+
+        let outcome = tokio::select! {
+            biased;
+            () = wait_for_shutdown(&mut ctx.shutdown_rx) => break,
+            res = stream_fut => res,
+        };
+
+        if *ctx.shutdown_rx.borrow() {
+            break;
+        }
+
+        let next_state = match outcome {
+            Ok(()) => {
+                attempt = attempt.saturating_add(1);
+                ConnectionState::Reconnecting {
+                    attempt,
+                    last_error: "SSE stream closed by casierd".to_owned(),
+                }
+            }
+            Err(ClientError::DaemonUnavailable { socket, source }) => {
+                attempt = attempt.saturating_add(1);
+                if attempt == 1 {
+                    ConnectionState::Offline {
+                        socket_path: socket,
+                        reason: source.to_string(),
+                    }
+                } else {
+                    ConnectionState::Reconnecting {
+                        attempt,
+                        last_error: format!("socket {}: {source}", ctx.socket_path.display()),
+                    }
+                }
+            }
+            Err(err) => {
+                attempt = attempt.saturating_add(1);
+                ConnectionState::Reconnecting {
+                    attempt,
+                    last_error: err.to_string(),
+                }
+            }
+        };
+
+        let _ = ctx
+            .event_tx
+            .try_send(BridgeEvent::ConnectionChanged(next_state));
+
+        let idx = usize::try_from(attempt.saturating_sub(1))
+            .unwrap_or(BACKOFF_SCHEDULE_MS.len() - 1)
+            .min(BACKOFF_SCHEDULE_MS.len() - 1);
+        let delay = Duration::from_millis(BACKOFF_SCHEDULE_MS[idx]);
+
+        tokio::select! {
+            biased;
+            () = wait_for_shutdown(&mut ctx.shutdown_rx) => break,
+            () = ctx.reconnect_notify.notified() => {
+                attempt = 0;
+            }
+            () = tokio::time::sleep(delay) => {}
+        }
+    }
+}
+
+fn spawn_coalesced_rehydrate(
+    handle: &tokio::runtime::Handle,
+    client: CasierClient,
+    in_flight: Arc<AtomicBool>,
+    event_tx: async_channel::Sender<BridgeEvent>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    if in_flight
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+
+    handle.spawn(async move {
+        struct Guard(Arc<AtomicBool>);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        let _guard = Guard(in_flight);
+
+        let fetch_fut = async {
+            let (status_res, meta_res) = tokio::join!(client.status(), client.meta());
+            match (status_res, meta_res) {
+                (Ok(status), Ok(meta)) => Some(BridgeEvent::Hydrated { status, meta }),
+                (Err(err), _) | (_, Err(err)) => {
+                    tracing::debug!(error = %err, "coalesced re-hydration failed");
+                    None
+                }
+            }
+        };
+
+        let maybe_event = tokio::select! {
+            biased;
+            () = wait_for_shutdown(&mut shutdown_rx) => None,
+            ev = fetch_fut => ev,
+        };
+
+        if let Some(ev) = maybe_event {
+            let _ = event_tx.send(ev).await;
+        }
+    });
+}
+
+async fn wait_for_shutdown(rx: &mut watch::Receiver<bool>) {
+    if *rx.borrow() {
+        return;
+    }
+    while rx.changed().await.is_ok() {
+        if *rx.borrow() {
+            return;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicUsize;
+    use std::time::Instant;
+
+    use casier_protocol::{CategoryMeta, GpuState, ViewCounts};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::UnixListener;
+
+    use super::*;
+
+    fn sample_telemetry(free_mib: u32) -> GpuTelemetry {
+        GpuTelemetry {
+            state: GpuState::Idle,
+            device_name: Some("RTX 4060".to_owned()),
+            free_vram_mib: Some(free_mib),
+            total_vram_mib: Some(8192),
+            util_instant_pct: Some(5),
+            util_avg_pct: Some(4.5),
+            util_window_secs: 8,
+            active_profile: "fast".to_owned(),
+            loaded_model: None,
+            blocked_by_process: None,
+            child_pid: None,
+            preemptions: 0,
+        }
+    }
+
+    fn sample_status() -> StatusResponse {
+        StatusResponse {
+            version: "0.1.0-test".to_owned(),
+            dry_run: false,
+            uptime_secs: 42,
+            gpu: sample_telemetry(7800),
+            queued_jobs: 0,
+            running_jobs: 0,
+            failed_jobs: 0,
+            total_items: 12,
+            cooling_items: 2,
+            needs_review_items: 1,
+            watcher_active: true,
+            cpu_ai: None,
+        }
+    }
+
+    fn sample_meta() -> MetaResponse {
+        MetaResponse {
+            categories: vec![CategoryMeta {
+                slug: "references-visual".to_owned(),
+                folder: "Referências Visuais".to_owned(),
+                description: "Visual refs".to_owned(),
+                count: 5,
+            }],
+            counts: ViewCounts {
+                total: 12,
+                recent: 10,
+                cooling: 2,
+                needs_review: 1,
+                inbox: 3,
+                duplicates: 1,
+                events: 1,
+            },
+        }
+    }
+
+    #[test]
+    fn bridge_drops_cleanly_without_hanging_when_offline() {
+        let sock = std::env::temp_dir().join(format!(
+            "casier-ui-bridge-offline-{}.sock",
+            uuid::Uuid::now_v7()
+        ));
+        let (bridge, receivers) = DaemonBridge::start(&sock);
+        let started = Instant::now();
+        drop(bridge);
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "DaemonBridge drop must terminate Tokio runtime promptly"
+        );
+        // Channel closes once bridge shuts down.
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            while receivers.events.recv().await.is_ok() {}
+            assert!(receivers.gpu_latest.recv_latest().await.is_none());
+        });
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn bridge_hydrates_on_connect_coalesces_gpu_latest_wins_and_reconnects() {
+        use std::fmt::Write as _;
+        let sock = std::env::temp_dir().join(format!(
+            "casier-ui-bridge-mock-{}.sock",
+            uuid::Uuid::now_v7()
+        ));
+        let _ = std::fs::remove_file(&sock);
+
+        let status_hits = Arc::new(AtomicUsize::new(0));
+        let meta_hits = Arc::new(AtomicUsize::new(0));
+        let sse_connections = Arc::new(AtomicUsize::new(0));
+
+        let server_rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+
+        let sock_server = sock.clone();
+        let status_hits_srv = status_hits.clone();
+        let meta_hits_srv = meta_hits.clone();
+        let sse_conns_srv = sse_connections.clone();
+
+        server_rt.spawn(async move {
+            let listener = UnixListener::bind(&sock_server).expect("bind mock uds");
+            let status_json = serde_json::to_string(&sample_status()).unwrap();
+            let meta_json = serde_json::to_string(&sample_meta()).unwrap();
+
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let status_json = status_json.clone();
+                let meta_json = meta_json.clone();
+                let status_hits_srv = status_hits_srv.clone();
+                let meta_hits_srv = meta_hits_srv.clone();
+                let sse_conns_srv = sse_conns_srv.clone();
+
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let Ok(n) = stream.read(&mut buf).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+
+                    if first_line.starts_with("GET /v1/events") {
+                        let conn_num = sse_conns_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                        let headers = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n\r\n";
+                        let _ = stream.write_all(headers.as_bytes()).await;
+
+                        let connected = serde_json::to_string(&SseEvent::Connected {
+                            version: format!("0.1.0-conn{conn_num}"),
+                        })
+                        .unwrap();
+                        let _ = stream
+                            .write_all(format!("event: connected\ndata: {connected}\n\n").as_bytes())
+                            .await;
+
+                        // Emit a burst of 20 GPU telemetry updates in one write so latest-wins
+                        // deterministically coalesces them without a per-frame syscall race.
+                        let mut burst = String::new();
+                        for idx in 1..=20_u32 {
+                            let ev = serde_json::to_string(&SseEvent::GpuStateChanged {
+                                telemetry: sample_telemetry(7000 + idx),
+                            })
+                            .unwrap();
+                            let _ = write!(burst, "event: gpu_state_changed\ndata: {ev}\n\n");
+                        }
+                        let _ = stream.write_all(burst.as_bytes()).await;
+                        let _ = stream.flush().await;
+                        if conn_num == 1 {
+                            // Force disconnect after first burst to test automatic SSE reconnect.
+                            tokio::time::sleep(Duration::from_millis(60)).await;
+                        } else {
+                            tokio::time::sleep(Duration::from_secs(5)).await;
+                        }
+                    } else if first_line.starts_with("GET /v1/status") {
+                        status_hits_srv.fetch_add(1, Ordering::SeqCst);
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
+                            status_json.len(),
+                            status_json
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                    } else if first_line.starts_with("GET /v1/meta") {
+                        meta_hits_srv.fetch_add(1, Ordering::SeqCst);
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
+                            meta_json.len(),
+                            meta_json
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                    }
+                });
+            }
+        });
+
+        let (mut bridge, receivers) = DaemonBridge::start(&sock);
+
+        let verify_rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        verify_rt.block_on(async {
+            let mut saw_conn1 = false;
+            let mut saw_hydrated = false;
+            let mut saw_reconnected_conn2 = false;
+
+            let deadline = Instant::now() + Duration::from_secs(4);
+            while Instant::now() < deadline && !(saw_conn1 && saw_hydrated && saw_reconnected_conn2)
+            {
+                if let Ok(Ok(ev)) =
+                    tokio::time::timeout(Duration::from_millis(200), receivers.events.recv()).await
+                {
+                    match ev {
+                        BridgeEvent::ConnectionChanged(ConnectionState::Connected { version }) => {
+                            if version == "0.1.0-conn1" {
+                                saw_conn1 = true;
+                            } else if version == "0.1.0-conn2" {
+                                saw_reconnected_conn2 = true;
+                            }
+                        }
+                        BridgeEvent::Hydrated { status, meta } => {
+                            assert_eq!(status.total_items, 12);
+                            assert_eq!(meta.counts.inbox, 3);
+                            saw_hydrated = true;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+
+            assert!(saw_conn1, "should observe initial SSE Connected");
+            assert!(saw_hydrated, "should hydrate status + meta on Connected");
+            assert!(
+                saw_reconnected_conn2,
+                "should automatically reconnect SSE after disconnect"
+            );
+
+            // Latest-wins GPU slot should deliver the final value (7020) in at most 2 wakes
+            // (never accumulating a 20-item backlog).
+            let mut wakes = 0_u32;
+            let mut last_free = None;
+            let gpu_deadline = Instant::now() + Duration::from_millis(500);
+            while Instant::now() < gpu_deadline && last_free != Some(7020) {
+                if let Ok(Some(tel)) = tokio::time::timeout(
+                    Duration::from_millis(200),
+                    receivers.gpu_latest.recv_latest(),
+                )
+                .await
+                {
+                    wakes += 1;
+                    last_free = tel.free_vram_mib;
+                }
+            }
+            assert_eq!(last_free, Some(7020));
+            assert!(
+                wakes <= 3,
+                "latest-wins channel must coalesce 20-event bursts (got {wakes} wakes)"
+            );
+        });
+
+        assert!(status_hits.load(Ordering::SeqCst) >= 1);
+        assert!(meta_hits.load(Ordering::SeqCst) >= 1);
+        assert!(sse_connections.load(Ordering::SeqCst) >= 2);
+
+        bridge.shutdown();
+        server_rt.shutdown_timeout(Duration::from_millis(200));
+        let _ = std::fs::remove_file(&sock);
+    }
+}
