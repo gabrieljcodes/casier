@@ -31,12 +31,36 @@ pub struct CatalogEntry {
     pub file: Option<FileEntry>,
     pub tags: Vec<String>,
     pub sidecar_exts: Vec<String>,
+    /// Compact AI summary / OCR snippet provided by `casierd` for cards and detailed list rows.
+    pub summary_snippet: Option<String>,
     /// Populated ONLY during active search (`Some(score)`).
     pub match_score: Option<f32>,
+    /// Calibrated percentage (`1..=100`) derived from RRF or cosine score for human-readable badges.
+    pub calibrated_pct: Option<u8>,
     /// Populated ONLY during active search (`visual`, `fts`, `text`, ...).
     pub match_sources: Vec<SearchMatchSource>,
     /// Optional highlighted excerpt snippet from FTS5.
     pub snippet: Option<String>,
+}
+
+/// Converts a raw hybrid RRF (`~0.015..0.06`) or direct cosine (`0.15..1.0`) score into a
+/// calibrated human-readable percentage (`0..=100`) so search cards never display confusing
+/// raw RRF decimals like `match: 0.02`.
+#[must_use]
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+pub fn calibrate_search_score_pct(raw: f32, top_score: f32) -> u8 {
+    if !raw.is_finite() || raw <= 0.0 {
+        return 0;
+    }
+    let pct = if top_score.is_finite() && top_score > 0.0 && top_score <= 0.15 {
+        // RRF score range (`1 / (60 + rank)`): normalize proportionally against the best hit
+        // with a realistic 98% ceiling so relative match quality is immediately legible.
+        let ratio = (raw / top_score).clamp(0.0, 1.0);
+        (ratio * 98.0).round().clamp(1.0, 98.0)
+    } else {
+        (raw.clamp(0.0, 1.0) * 100.0).round().clamp(1.0, 100.0)
+    };
+    pct as u8
 }
 
 impl From<ItemSummary> for CatalogEntry {
@@ -46,7 +70,9 @@ impl From<ItemSummary> for CatalogEntry {
             file: summary.file,
             tags: summary.tags,
             sidecar_exts: summary.sidecar_exts,
+            summary_snippet: summary.summary_snippet,
             match_score: None,
+            calibrated_pct: None,
             match_sources: Vec::new(),
             snippet: None,
         }
@@ -55,12 +81,19 @@ impl From<ItemSummary> for CatalogEntry {
 
 impl From<SearchHit> for CatalogEntry {
     fn from(hit: SearchHit) -> Self {
+        let summary_snippet = if hit.item.summary.trim().is_empty() {
+            hit.snippet.clone()
+        } else {
+            Some(hit.item.summary.trim().to_owned())
+        };
         Self {
             item: hit.item,
             file: hit.file,
             tags: hit.tags,
             sidecar_exts: Vec::new(),
+            summary_snippet,
             match_score: Some(hit.score),
+            calibrated_pct: None,
             match_sources: hit.sources,
             snippet: hit.snippet,
         }
@@ -111,13 +144,14 @@ impl CatalogEntry {
     }
 }
 
-/// Builds a [`ListItemsQuery`] reflecting the active sidebar destination and sub-filter.
+/// Builds a [`ListItemsQuery`] reflecting the active sidebar destination, sub-filter, and tag.
 #[must_use]
 pub fn build_list_query(nav: &NavEntity, cursor: Option<String>) -> ListItemsQuery {
     let mut query = ListItemsQuery {
         exclude_sidecars: Some(true),
         limit: Some(PAGE_LIMIT),
         cursor,
+        tag: nav.active_tag.clone(),
         ..ListItemsQuery::default()
     };
 
@@ -137,7 +171,7 @@ pub fn build_list_query(nav: &NavEntity, cursor: Option<String>) -> ListItemsQue
     query
 }
 
-/// Builds a [`SearchQuery`] reflecting the active Omni-Search text, mode, and optional category scope.
+/// Builds a [`SearchQuery`] reflecting the active Omni-Search text, mode, category, and tag scope.
 #[must_use]
 pub fn build_search_query(nav: &NavEntity) -> SearchQuery {
     let category_slug = match &nav.destination {
@@ -150,7 +184,7 @@ pub fn build_search_query(nav: &NavEntity) -> SearchQuery {
         kind: None,
         status: None,
         category_slug,
-        tag: None,
+        tag: nav.active_tag.clone(),
         limit: SEARCH_LIMIT,
         cursor: None,
     }
@@ -173,6 +207,9 @@ pub struct CatalogEntity {
     pub entries: Vec<CatalogEntry>,
     pub next_cursor: Option<String>,
     pub loading: bool,
+    /// `true` once at least one response for the current query lifecycle has settled.
+    /// Prevents empty-state flicker during initial load or SSE stale-while-revalidate refreshes.
+    pub has_settled: bool,
     pub loading_more: bool,
     pub error: Option<String>,
     pub selected_id: Option<Uuid>,
@@ -202,6 +239,7 @@ impl CatalogEntity {
             entries: Vec::new(),
             next_cursor: None,
             loading: false,
+            has_settled: false,
             loading_more: false,
             error: None,
             selected_id: None,
@@ -215,6 +253,13 @@ impl CatalogEntity {
             load_more_op: None,
             debounce_task: None,
         }
+    }
+
+    /// Returns `true` ONLY when no fetch is running, at least one response has settled, and
+    /// there are genuinely zero items (guarantees zero empty-state flicker during SSE refreshes).
+    #[must_use]
+    pub fn is_truly_empty(&self) -> bool {
+        !self.loading && self.has_settled && self.entries.is_empty()
     }
 
     /// Returns the canonical non-duplicate item sharing `blake3`, if resolved.
@@ -499,6 +544,7 @@ impl CatalogEntity {
             self.load_more_op = None;
         } else {
             self.loading = false;
+            self.has_settled = true;
             self.active_op = None;
             self.last_took_ms = None;
         }
@@ -540,6 +586,7 @@ impl CatalogEntity {
             return false;
         }
         self.loading = false;
+        self.has_settled = true;
         self.active_op = None;
 
         match res {
@@ -547,7 +594,22 @@ impl CatalogEntity {
                 self.error = None;
                 self.next_cursor = resp.next_cursor;
                 self.last_took_ms = Some(resp.took_ms);
-                self.entries = resp.hits.into_iter().map(CatalogEntry::from).collect();
+                let top_score = resp
+                    .hits
+                    .iter()
+                    .map(|h| h.score)
+                    .filter(|s| s.is_finite())
+                    .fold(0.0_f32, f32::max);
+                self.entries = resp
+                    .hits
+                    .into_iter()
+                    .map(|hit| {
+                        let raw = hit.score;
+                        let mut entry = CatalogEntry::from(hit);
+                        entry.calibrated_pct = Some(calibrate_search_score_pct(raw, top_score));
+                        entry
+                    })
+                    .collect();
                 self.reconcile_selection(preserve_selection);
             }
             Err(err) => {
@@ -654,6 +716,7 @@ mod tests {
             }),
             tags: vec!["video".to_owned()],
             sidecar_exts: vec!["srt".to_owned()],
+            summary_snippet: Some("Night street reference".to_owned()),
         }
     }
 
@@ -763,5 +826,66 @@ mod tests {
             true,
         );
         assert_eq!(cat.selected_id, Some(ids[1]));
+    }
+
+    #[test]
+    fn stale_while_revalidate_prevents_empty_flicker_and_calibrates_rrf_scores() {
+        let mut cat = CatalogEntity::new();
+        // Before first response settles, catalog must NOT show empty state.
+        assert!(!cat.is_truly_empty());
+
+        let id1 = Uuid::now_v7();
+        let id2 = Uuid::now_v7();
+        let gen1 = cat.bump_generation();
+        cat.apply_list_result(
+            gen1,
+            false,
+            Ok(ListItemsResponse {
+                items: vec![sample_summary(id1, "alpha")],
+                next_cursor: None,
+            }),
+            false,
+        );
+        assert!(cat.has_settled);
+        assert!(!cat.is_truly_empty());
+
+        // Starting a background SSE refresh (loading=true) keeps previous entries intact!
+        let _gen2 = cat.bump_generation();
+        cat.loading = true;
+        assert_eq!(cat.entries.len(), 1);
+        assert!(!cat.is_truly_empty());
+
+        // Settling an empty list finally flips is_truly_empty() to true.
+        let gen3 = cat.bump_generation();
+        cat.apply_list_result(
+            gen3,
+            false,
+            Ok(ListItemsResponse {
+                items: Vec::new(),
+                next_cursor: None,
+            }),
+            false,
+        );
+        assert!(cat.is_truly_empty());
+
+        // RRF scores (~0.016..0.032) calibrate cleanly to readable percentages.
+        assert_eq!(calibrate_search_score_pct(0.032, 0.032), 98);
+        assert_eq!(calibrate_search_score_pct(0.016, 0.032), 49);
+        // Direct cosine scores (>0.15) keep natural percentage.
+        assert_eq!(calibrate_search_score_pct(0.91, 0.91), 91);
+
+        // Active tag propagates into both list and search queries.
+        let mut nav = NavEntity::default();
+        nav.set_tag_filter(Some("#character-design".to_owned()));
+        nav.search_query = "anime".to_owned();
+        assert_eq!(
+            build_list_query(&nav, None).tag.as_deref(),
+            Some("character-design")
+        );
+        assert_eq!(
+            build_search_query(&nav).tag.as_deref(),
+            Some("character-design")
+        );
+        let _ = id2;
     }
 }

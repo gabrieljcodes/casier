@@ -26,9 +26,11 @@ use gpui::RenderImage;
 use tokio::sync::{Notify, Semaphore, watch};
 use uuid::Uuid;
 
-use crate::desktop::{FileRevealer, RevealOutcome, ZbusFileRevealer};
+use crate::desktop::{
+    FileOpener, FileRevealer, OpenOutcome, RevealOutcome, XdgFileOpener, ZbusFileRevealer,
+};
 use crate::state::ConnectionState;
-use crate::thumbs::decode_webp_to_render_image;
+use crate::thumbs::{decode_webp_preview_uncropped, decode_webp_to_render_image};
 
 const BACKOFF_SCHEDULE_MS: &[u64] = &[250, 500, 1_000, 2_000, 5_000];
 const EVENT_CHANNEL_CAPACITY: usize = 64;
@@ -63,8 +65,8 @@ pub enum BridgeEvent {
     ConnectionChanged(ConnectionState),
     /// Coalesced initial or post-reconnect hydration finished.
     Hydrated {
-        status: StatusResponse,
-        meta: MetaResponse,
+        status: Box<StatusResponse>,
+        meta: Box<MetaResponse>,
     },
     /// Item/ledger/job mutation observed on SSE (consumable by M8 catalog/meta refresh).
     CatalogSignal(SseEvent),
@@ -108,6 +110,7 @@ pub struct BridgeReceivers {
 pub struct DaemonBridge {
     client: CasierClient,
     revealer: Arc<dyn FileRevealer>,
+    opener: Arc<dyn FileOpener>,
     runtime: Option<tokio::runtime::Runtime>,
     shutdown_tx: watch::Sender<bool>,
     reconnect_notify: Arc<Notify>,
@@ -131,6 +134,16 @@ impl DaemonBridge {
     pub fn start_with_revealer(
         socket_path: impl Into<PathBuf>,
         revealer: Arc<dyn FileRevealer>,
+    ) -> (Self, BridgeReceivers) {
+        Self::start_with_desktop(socket_path, revealer, Arc::new(XdgFileOpener))
+    }
+
+    /// Starts [`DaemonBridge`] with custom [`FileRevealer`] and [`FileOpener`] implementations.
+    #[must_use]
+    pub fn start_with_desktop(
+        socket_path: impl Into<PathBuf>,
+        revealer: Arc<dyn FileRevealer>,
+        opener: Arc<dyn FileOpener>,
     ) -> (Self, BridgeReceivers) {
         let socket_path = socket_path.into();
         let client = CasierClient::new(&socket_path);
@@ -165,6 +178,7 @@ impl DaemonBridge {
         let bridge = Self {
             client,
             revealer,
+            opener,
             runtime: Some(runtime),
             shutdown_tx,
             reconnect_notify,
@@ -320,6 +334,80 @@ impl DaemonBridge {
             };
             let decoded = tokio::task::spawn_blocking(move || {
                 decode_webp_to_render_image(&bytes, max_edge)
+            })
+            .await;
+            let res = match decoded {
+                Ok(Ok(img)) => Ok(img),
+                Ok(Err(err)) => Err(ThumbFetchError::Transient(err)),
+                Err(join_err) => Err(ThumbFetchError::Transient(join_err.to_string())),
+            };
+            let _ = tx.send(res).await;
+        });
+        (
+            CancellableOp {
+                abort: handle.abort_handle(),
+            },
+            rx,
+        )
+    }
+
+    /// Fetches high-resolution `GET /v1/items/{id}/preview?max_edge=&frame=` over UDS and
+    /// decodes it uncropped off the UI thread for Quick Look / Lightbox.
+    #[must_use]
+    pub fn fetch_preview_decoded(
+        &self,
+        item_id: Uuid,
+        max_edge: u32,
+        frame: Option<u8>,
+    ) -> (
+        CancellableOp,
+        async_channel::Receiver<Result<Arc<RenderImage>, ThumbFetchError>>,
+    ) {
+        let (tx, rx) = async_channel::bounded(1);
+        let Some(ref rt) = self.runtime else {
+            let _ = tx.try_send(Err(ThumbFetchError::Transient(
+                "daemon bridge stopped".to_owned(),
+            )));
+            let dummy = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .expect("dummy rt")
+                .spawn(async {});
+            return (
+                CancellableOp {
+                    abort: dummy.abort_handle(),
+                },
+                rx,
+            );
+        };
+        let client = self.client.clone();
+        let sem = self.thumb_decode_sem.clone();
+        let handle = rt.spawn(async move {
+            let Ok(_permit) = sem.acquire_owned().await else {
+                let _ = tx
+                    .send(Err(ThumbFetchError::Transient(
+                        "preview decode semaphore closed".to_owned(),
+                    )))
+                    .await;
+                return;
+            };
+            let bytes = match client
+                .preview_bytes(item_id, Some(max_edge), frame.map(usize::from))
+                .await
+            {
+                Ok(b) => b,
+                Err(ClientError::Api { status, .. }) if status.as_u16() == 404 => {
+                    let _ = tx.send(Err(ThumbFetchError::NotFound)).await;
+                    return;
+                }
+                Err(err) => {
+                    let _ = tx
+                        .send(Err(ThumbFetchError::Transient(err.to_string())))
+                        .await;
+                    return;
+                }
+            };
+            let decoded = tokio::task::spawn_blocking(move || {
+                decode_webp_preview_uncropped(&bytes, max_edge)
             })
             .await;
             let res = match decoded {
@@ -589,6 +677,25 @@ impl DaemonBridge {
         rx
     }
 
+    /// Launches a local file or URL in the default desktop app (`xdg-open`) via the Tokio runtime.
+    #[must_use]
+    pub fn open_external(
+        &self,
+        target: String,
+    ) -> async_channel::Receiver<Result<OpenOutcome, String>> {
+        let (tx, rx) = async_channel::bounded(1);
+        let Some(ref rt) = self.runtime else {
+            let _ = tx.try_send(Err("daemon bridge stopped".to_owned()));
+            return rx;
+        };
+        let opener = self.opener.clone();
+        rt.spawn(async move {
+            let res = opener.open(&target).await;
+            let _ = tx.send(res).await;
+        });
+        rx
+    }
+
     /// Executes `POST /v1/gpu/drain` on the Tokio runtime and returns a one-shot async receiver.
     #[must_use]
     pub fn gpu_drain(&self) -> async_channel::Receiver<Result<GpuActionResponse, String>> {
@@ -783,7 +890,10 @@ fn spawn_coalesced_rehydrate(
         let fetch_fut = async {
             let (status_res, meta_res) = tokio::join!(client.status(), client.meta());
             match (status_res, meta_res) {
-                (Ok(status), Ok(meta)) => Some(BridgeEvent::Hydrated { status, meta }),
+                (Ok(status), Ok(meta)) => Some(BridgeEvent::Hydrated {
+                    status: Box::new(status),
+                    meta: Box::new(meta),
+                }),
                 (Err(err), _) | (_, Err(err)) => {
                     tracing::debug!(error = %err, "coalesced re-hydration failed");
                     None
@@ -876,6 +986,7 @@ mod tests {
                 duplicates: 1,
                 events: 1,
             },
+            top_tags: Vec::new(),
         }
     }
 

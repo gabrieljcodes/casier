@@ -8,9 +8,13 @@ pub mod inspector;
 pub mod nav;
 pub mod telemetry;
 
-pub use catalog::{CatalogEntity, CatalogEntry, build_list_query, build_search_query};
+pub use catalog::{
+    CatalogEntity, CatalogEntry, CatalogQueryKind, build_list_query, build_search_query,
+    calibrate_search_score_pct,
+};
 pub use inspector::{InspectorAction, InspectorEntity};
 pub use nav::{
     NavDestination, NavEntity, ReviewSubfilter, SimilarAnchor, SimilarSeed, ToastMessage,
+    ViewLayoutMode,
 };
 pub use telemetry::{ConnectionState, GpuControlAction, TelemetryEntity};

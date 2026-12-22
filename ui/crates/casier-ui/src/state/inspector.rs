@@ -25,6 +25,8 @@ pub enum InspectorAction {
     Move,
     /// `org.freedesktop.FileManager1.ShowItems`
     Reveal,
+    /// Detached `xdg-open` in default desktop app
+    OpenExternal,
 }
 
 /// GPUI entity storing the selected item's [`ItemDetail`] and action lock state.

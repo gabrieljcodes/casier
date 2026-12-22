@@ -18,7 +18,7 @@ use uuid::Uuid;
 
 use crate::bridge::DaemonBridge;
 use crate::components::format_bytes;
-use crate::desktop::select_reveal_path;
+use crate::desktop::{select_open_target, select_reveal_path};
 use crate::state::{CatalogEntity, InspectorAction, InspectorEntity, NavEntity};
 use crate::theme::{FONT_MONO, FONT_SANS, Theme, font_size, tabular_nums};
 use crate::thumbs::{ThumbCacheEntity, ThumbCacheKey, ThumbLookup};
@@ -34,8 +34,14 @@ pub enum InspectorViewEvent {
     TogglePin { item_id: Uuid, next_pinned: bool },
     /// Enter `Similares` mode anchored on `item_id` (`s`).
     FindSimilar { item_id: Uuid, title: String },
+    /// Launch local file or URL in the default desktop app (`xdg-open`).
+    OpenExternal(String),
     /// Reveal a local filesystem path in Thunar (`o` / `FileManager1.ShowItems`).
     RevealPath(PathBuf),
+    /// Open Quick Look / Lightbox on `item_id`.
+    OpenQuickLook(Uuid),
+    /// Filter catalog by clicking a tag chip.
+    TagClicked(String),
     /// Jump Inspector directly to another item (e.g. canonical duplicate or relation).
     InspectItem(Uuid),
     /// Close the Inspector pane.
@@ -50,6 +56,7 @@ pub struct InspectorView {
     thumbs: Entity<ThumbCacheEntity>,
     bridge: Option<Arc<DaemonBridge>>,
     theme: Theme,
+    ocr_expanded: bool,
     _subs: Vec<Subscription>,
     render_counter: Option<Arc<AtomicUsize>>,
 }
@@ -80,6 +87,7 @@ impl InspectorView {
             thumbs,
             bridge,
             theme: Theme::archival_dark(),
+            ocr_expanded: false,
             _subs: subs,
             render_counter: None,
         }
@@ -120,8 +128,10 @@ impl InspectorView {
             ThumbLookup::Missing => return None,
         };
 
+        let item_id = detail.item.id;
         Some(
             div()
+                .id(SharedString::from(format!("insp-preview-{item_id}")))
                 .w_full()
                 .h(px(176.0))
                 .bg(t.canvas)
@@ -129,6 +139,12 @@ impl InspectorView {
                 .border_color(t.border_hairline)
                 .rounded(Theme::radius_panel())
                 .overflow_hidden()
+                .hover(move |s| s.border_color(t.border_strong))
+                .on_click(cx.listener(move |_, ev: &gpui::ClickEvent, _, cx| {
+                    if ev.click_count() >= 2 {
+                        cx.emit(InspectorViewEvent::OpenQuickLook(item_id));
+                    }
+                }))
                 .child(inner)
                 .into_any_element(),
         )
@@ -147,8 +163,14 @@ impl InspectorView {
         let title = detail.item.title.clone();
         let pinned = detail.item.pinned;
         let has_undoable_ledger = detail.ledger_ops.iter().any(|op| op.undone_at.is_none());
+        let open_target = select_open_target(detail);
         let reveal_path = select_reveal_path(detail);
 
+        let open_label = if in_flight == Some(InspectorAction::OpenExternal) {
+            "Abrindo..."
+        } else {
+            "Abrir no app padrão"
+        };
         let pin_label = if in_flight == Some(InspectorAction::Pin) {
             "Salvando..."
         } else if pinned {
@@ -167,6 +189,30 @@ impl InspectorView {
             .flex_row()
             .flex_wrap()
             .gap(px(6.0))
+            .when_some(open_target, |el, target| {
+                el.child(action_chip(
+                    "insp-act-open",
+                    open_label,
+                    true,
+                    busy,
+                    &t,
+                    cx.listener(move |_, _, _, cx| {
+                        if !busy {
+                            cx.emit(InspectorViewEvent::OpenExternal(target.clone()));
+                        }
+                    }),
+                ))
+            })
+            .child(action_chip(
+                "insp-act-quicklook",
+                "Quick Look (Space)",
+                false,
+                busy,
+                &t,
+                cx.listener(move |_, _, _, cx| {
+                    cx.emit(InspectorViewEvent::OpenQuickLook(item_id));
+                }),
+            ))
             .child(action_chip(
                 "insp-act-move",
                 "Corrigir pasta (m)",
@@ -413,9 +459,180 @@ impl InspectorView {
             content = content.child(dup_box);
         }
 
-        // Proveniência section
+        // 1) Descrição da IA + Confiança
+        let mut ai_desc = section_card("DESCRIÇÃO DA IA", &t);
+        if detail.item.summary.trim().is_empty() {
+            ai_desc = ai_desc.child(
+                div()
+                    .text_size(px(font_size::XS))
+                    .text_color(t.text_muted)
+                    .child("Sem descrição da IA gerada ainda."),
+            );
+        } else {
+            ai_desc = ai_desc.child(
+                div()
+                    .font_family(FONT_SANS)
+                    .text_size(px(font_size::SM))
+                    .text_color(t.text_primary)
+                    .child(detail.item.summary.clone()),
+            );
+        }
+        if let Some(conf) = detail.item.ai_confidence {
+            let pct = (conf * 100.0).clamp(0.0, 100.0);
+            ai_desc = ai_desc.child(
+                div()
+                    .pt(px(2.0))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .font_family(FONT_MONO)
+                    .text_size(px(font_size::XS))
+                    .font_features(tabular_nums())
+                    .child(div().text_color(t.text_muted).child("CONFIANÇA VLM"))
+                    .child(
+                        div()
+                            .px(px(6.0))
+                            .py(px(1.0))
+                            .bg(t.rail)
+                            .border_1()
+                            .border_color(if pct >= 78.0 { t.status_ok } else { t.brass })
+                            .rounded(Theme::radius_control())
+                            .text_color(if pct >= 78.0 { t.status_ok } else { t.brass })
+                            .child(format!("{pct:.0}%")),
+                    ),
+            );
+        }
+        content = content.child(ai_desc);
+
+        // 2) Tags clicáveis (com origem vlm / user / rule)
+        let mut tags_box = section_card("TAGS CLICÁVEIS", &t);
+        if detail.tags.is_empty() {
+            tags_box = tags_box.child(
+                div()
+                    .text_size(px(font_size::XS))
+                    .text_color(t.text_muted)
+                    .child("Nenhuma tag atribuída."),
+            );
+        } else {
+            let mut tag_wrap = div().flex().flex_row().flex_wrap().gap(px(4.0));
+            for (idx, tag) in detail.tags.iter().enumerate() {
+                let slug = tag.slug.clone();
+                let source_color = match tag.source {
+                    TagSource::User => t.brass,
+                    TagSource::Vlm => t.status_ok,
+                    TagSource::Rule | TagSource::Extractor => t.text_muted,
+                };
+                tag_wrap = tag_wrap.child(
+                    div()
+                        .id(SharedString::from(format!("insp-tag-{idx}-{}", tag.slug)))
+                        .px(px(6.0))
+                        .py(px(2.0))
+                        .bg(t.rail)
+                        .border_1()
+                        .border_color(t.border_hairline)
+                        .rounded(Theme::radius_control())
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(4.0))
+                        .hover(move |s| s.bg(t.hover).border_color(t.brass))
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            cx.emit(InspectorViewEvent::TagClicked(slug.clone()));
+                        }))
+                        .child(
+                            div()
+                                .font_family(FONT_MONO)
+                                .text_size(px(10.0))
+                                .text_color(t.text_primary)
+                                .child(format!("#{}", tag.slug)),
+                        )
+                        .child(
+                            div()
+                                .font_family(FONT_MONO)
+                                .text_size(px(9.0))
+                                .text_color(source_color)
+                                .child(tag.source.as_str()),
+                        ),
+                );
+            }
+            tags_box = tags_box.child(tag_wrap);
+        }
+        content = content.child(tags_box);
+
+        // 3) OCR / Texto expansível
+        if !detail.item.body_text.trim().is_empty() {
+            let expanded = self.ocr_expanded;
+            let body_trimmed = detail.item.body_text.trim();
+            let preview_text: String = if expanded {
+                body_trimmed.chars().take(4000).collect()
+            } else {
+                let mut s: String = body_trimmed.chars().take(180).collect();
+                if body_trimmed.chars().count() > 180 {
+                    s.push('…');
+                }
+                s
+            };
+            content = content.child(
+                div()
+                    .p(px(10.0))
+                    .bg(t.card)
+                    .border_1()
+                    .border_color(t.border_hairline)
+                    .rounded(Theme::radius_panel())
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .font_family(FONT_MONO)
+                                    .text_size(px(10.0))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(t.text_muted)
+                                    .child("OCR / TEXTO"),
+                            )
+                            .child(
+                                div()
+                                    .id("insp-ocr-toggle")
+                                    .px(px(6.0))
+                                    .py(px(1.0))
+                                    .bg(t.rail)
+                                    .border_1()
+                                    .border_color(t.border_hairline)
+                                    .rounded(Theme::radius_control())
+                                    .font_family(FONT_MONO)
+                                    .text_size(px(9.5))
+                                    .text_color(t.text_secondary)
+                                    .hover(|s| s.bg(t.hover))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.ocr_expanded = !this.ocr_expanded;
+                                        cx.notify();
+                                    }))
+                                    .child(if expanded { "Recolher" } else { "Expandir" }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .font_family(FONT_MONO)
+                            .text_size(px(font_size::XS))
+                            .text_color(t.text_secondary)
+                            .child(preview_text),
+                    ),
+            );
+        }
+
+        // 4) Proveniência técnica (JetBrains Mono)
         let mut prov = section_card("PROVENIÊNCIA", &t);
         prov = prov.child(kv_row("status", detail.item.status.as_str(), &t));
+        if let Some(ref folder) = category_folder {
+            prov = prov.child(kv_row("categoria", folder, &t));
+        }
         if let Some(ref url) = detail.item.origin_url {
             prov = prov.child(kv_row("origin_url", url, &t));
         }
@@ -447,76 +664,7 @@ impl InspectorView {
         if let Some(ref mirror) = detail.item.mirror_md_path {
             prov = prov.child(kv_row("mirror_md", mirror, &t));
         }
-        if let Some(conf) = detail.item.ai_confidence {
-            prov = prov.child(kv_row("confiança", &format!("{:.0}%", conf * 100.0), &t));
-        }
         content = content.child(prov);
-
-        // Análise Local & Tags section
-        let mut analysis = section_card("ANÁLISE LOCAL & TAGS", &t);
-        if !detail.item.summary.trim().is_empty() {
-            analysis = analysis.child(
-                div()
-                    .text_size(px(font_size::SM))
-                    .text_color(t.text_primary)
-                    .child(detail.item.summary.clone()),
-            );
-        } else if !detail.item.body_text.trim().is_empty() {
-            let excerpt: String = detail.item.body_text.chars().take(260).collect();
-            analysis = analysis.child(
-                div()
-                    .text_size(px(font_size::SM))
-                    .text_color(t.text_secondary)
-                    .child(excerpt),
-            );
-        } else {
-            analysis = analysis.child(
-                div()
-                    .text_size(px(font_size::XS))
-                    .text_color(t.text_muted)
-                    .child("Sem resumo ou texto extraído."),
-            );
-        }
-
-        if !detail.tags.is_empty() {
-            let mut tag_wrap = div().flex().flex_row().flex_wrap().gap(px(4.0)).pt(px(4.0));
-            for tag in &detail.tags {
-                let source_color = match tag.source {
-                    TagSource::User => t.brass,
-                    TagSource::Vlm => t.status_ok,
-                    TagSource::Rule | TagSource::Extractor => t.text_muted,
-                };
-                tag_wrap = tag_wrap.child(
-                    div()
-                        .px(px(6.0))
-                        .py(px(2.0))
-                        .bg(t.rail)
-                        .border_1()
-                        .border_color(t.border_hairline)
-                        .rounded(Theme::radius_control())
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(4.0))
-                        .child(
-                            div()
-                                .font_family(FONT_MONO)
-                                .text_size(px(10.0))
-                                .text_color(t.text_primary)
-                                .child(format!("#{}", tag.slug)),
-                        )
-                        .child(
-                            div()
-                                .font_family(FONT_MONO)
-                                .text_size(px(9.0))
-                                .text_color(source_color)
-                                .child(tag.source.as_str()),
-                        ),
-                );
-            }
-            analysis = analysis.child(tag_wrap);
-        }
-        content = content.child(analysis);
 
         // Sidecars section
         if !detail.sidecars.is_empty() {

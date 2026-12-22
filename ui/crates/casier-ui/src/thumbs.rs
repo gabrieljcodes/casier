@@ -39,11 +39,43 @@ impl ThumbCacheKey {
 }
 
 /// Decodes raw `.webp` bytes into a GPUI [`RenderImage`] in **BGRA8** pixel order,
-/// downscaling to `max_edge` when larger so GPU texture memory stays strictly bounded.
+/// applying an upper-focal crop for tall portraits (`h/w > 1.15`, e.g. 9:16 stories) so
+/// card thumbnails preserve faces instead of center-cropping them off, and downscaling to
+/// `max_edge` so GPU texture memory stays strictly bounded.
 pub fn decode_webp_to_render_image(bytes: &[u8], max_edge: u32) -> Result<Arc<RenderImage>, String> {
     let img = image::load_from_memory_with_format(bytes, ImageFormat::WebP)
         .map_err(|err| format!("webp decode failed: {err}"))?;
+    let framed = apply_portrait_upper_focal_crop(img);
+    Ok(encode_dynamic_to_bgra_render_image(framed, max_edge))
+}
 
+/// Decodes high-resolution preview bytes (WebP or standard image formats) into a GPUI
+/// [`RenderImage`] in **BGRA8** pixel order **without** cropping, preserving the full aspect
+/// ratio for Quick Look / Lightbox (`ObjectFit::Contain`).
+pub fn decode_webp_preview_uncropped(
+    bytes: &[u8],
+    max_edge: u32,
+) -> Result<Arc<RenderImage>, String> {
+    let img = image::load_from_memory_with_format(bytes, ImageFormat::WebP)
+        .or_else(|_| image::load_from_memory(bytes))
+        .map_err(|err| format!("preview decode failed: {err}"))?;
+    Ok(encode_dynamic_to_bgra_render_image(img, max_edge))
+}
+
+fn apply_portrait_upper_focal_crop(img: image::DynamicImage) -> image::DynamicImage {
+    let (w, h) = (img.width(), img.height());
+    if w == 0 || h == 0 || u64::from(h) * 100 <= u64::from(w) * 115 {
+        return img;
+    }
+    // Crop tall portraits to an ~1.18:1 landscape-friendly region anchored ~18% from the top
+    // so faces/upper torsos stay framed when `ObjectFit::Cover` fills a card stage.
+    let target_h = u32::try_from(((u64::from(w) * 85) / 100).clamp(1, u64::from(h))).unwrap_or(h);
+    let slack = h.saturating_sub(target_h);
+    let y_offset = u32::try_from((u64::from(slack) * 18) / 100).unwrap_or(0);
+    img.crop_imm(0, y_offset, w, target_h)
+}
+
+fn encode_dynamic_to_bgra_render_image(img: image::DynamicImage, max_edge: u32) -> Arc<RenderImage> {
     let max_edge = max_edge.max(1);
     let resized = if img.width() > max_edge || img.height() > max_edge {
         img.resize(max_edge, max_edge, FilterType::Triangle)
@@ -57,7 +89,7 @@ pub fn decode_webp_to_render_image(bytes: &[u8], max_edge: u32) -> Result<Arc<Re
         pixel.swap(0, 2);
     }
 
-    Ok(Arc::new(RenderImage::new(vec![Frame::new(rgba)])))
+    Arc::new(RenderImage::new(vec![Frame::new(rgba)]))
 }
 
 /// Lookup status returned by [`LruThumbStore`] / [`ThumbCacheEntity`].
@@ -190,6 +222,24 @@ impl<T: Clone> LruThumbStore<T> {
         self.in_flight.remove(key);
     }
 
+    /// Invalidates any negative (`Missing` / 404) cache entries for `item_id` so newly
+    /// generated thumbnails (e.g. once a `PROCESSANDO` item finishes Tier 1) are fetched
+    /// automatically without clearing valid textures.
+    pub fn invalidate_missing_for_item(&mut self, item_id: Uuid) -> usize {
+        let before = self.entries.len();
+        self.entries
+            .retain(|k, v| !(k.item_id == item_id && matches!(v, StoredEntry::Missing { .. })));
+        before.saturating_sub(self.entries.len())
+    }
+
+    /// Invalidates all negative (`Missing` / 404) entries across the store (e.g. on reconnect).
+    pub fn invalidate_all_missing(&mut self) -> usize {
+        let before = self.entries.len();
+        self.entries
+            .retain(|_, v| !matches!(v, StoredEntry::Missing { .. }));
+        before.saturating_sub(self.entries.len())
+    }
+
     /// Evicts all cached textures (e.g. on view/search switch or window hide), returning every
     /// `Ready` handle for explicit GPU `drop_image` release.
     pub fn clear_all(&mut self) -> Vec<T> {
@@ -280,6 +330,26 @@ impl ThumbCacheEntity {
     /// Updates protected viewport keys so visible thumbnails are never evicted mid-scroll.
     pub fn set_viewport_keys(&mut self, keys: HashSet<ThumbCacheKey>) {
         self.store.set_viewport_keys(keys);
+    }
+
+    /// Invalidates any cached 404 (`Missing`) entry for `item_id` and notifies observers so
+    /// cards stuck on a placeholder re-fetch as soon as `casierd` finishes generating the `.webp`.
+    pub fn invalidate_missing_for_item(&mut self, item_id: Uuid, cx: &mut Context<Self>) -> bool {
+        if self.store.invalidate_missing_for_item(item_id) > 0 {
+            cx.notify();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Invalidates all cached 404 (`Missing`) entries (e.g. after SSE reconnect or batch refresh).
+    pub fn invalidate_all_missing(&mut self, cx: &mut Context<Self>) -> usize {
+        let removed = self.store.invalidate_all_missing();
+        if removed > 0 {
+            cx.notify();
+        }
+        removed
     }
 
     /// Looks up a thumbnail or schedules a deduplicated background fetch+decode via `bridge`.
@@ -491,5 +561,72 @@ mod tests {
             assert_eq!(dropped_count.load(Ordering::SeqCst), 3);
             assert_eq!(c.ready_len(), 0);
         });
+    }
+
+    #[test]
+    fn decode_webp_portrait_uses_upper_focal_crop_while_preview_stays_uncropped() {
+        // 9:16 portrait (100x200): upper half is red (#FF0000), bottom 40% is blue (#0000FF).
+        let mut rgba = RgbaImage::new(100, 200);
+        for (x, y, pixel) in rgba.enumerate_pixels_mut() {
+            let _ = x;
+            *pixel = if y < 120 {
+                Rgba([255, 0, 0, 255])
+            } else {
+                Rgba([0, 0, 255, 255])
+            };
+        }
+        let mut buf = Cursor::new(Vec::new());
+        DynamicImage::ImageRgba8(rgba)
+            .write_to(&mut buf, ImageFormat::WebP)
+            .expect("encode portrait webp");
+        let bytes = buf.into_inner();
+
+        // Card thumbnail decode applies upper-focal crop (100x85 anchored ~18% from top -> y=20..105, all red).
+        let card_img = decode_webp_to_render_image(&bytes, 384).expect("decode card thumb");
+        let card_sz = card_img.size(0);
+        assert_eq!(card_sz.width.0, 100);
+        assert_eq!(card_sz.height.0, 85);
+        let card_bytes = card_img.as_bytes(0).expect("card frame");
+        // Bottom row of cropped card should still be red (BGRA [0, 0, 255, 255]), NOT blue!
+        let last_px = &card_bytes[card_bytes.len() - 4..];
+        assert_eq!(last_px, &[0, 0, 255, 255]);
+
+        // Quick Look preview decode keeps full uncropped portrait aspect (100x200) including bottom blue.
+        let preview_img = decode_webp_preview_uncropped(&bytes, 1600).expect("decode preview");
+        let prev_sz = preview_img.size(0);
+        assert_eq!(prev_sz.width.0, 100);
+        assert_eq!(prev_sz.height.0, 200);
+        let prev_bytes = preview_img.as_bytes(0).expect("preview frame");
+        // Bottom pixel of uncropped preview is blue -> BGRA [255, 0, 0, 255].
+        let prev_last_px = &prev_bytes[prev_bytes.len() - 4..];
+        assert_eq!(prev_last_px, &[255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn invalidate_missing_for_item_clears_negative_404_cache_without_dropping_ready() {
+        let mut store: LruThumbStore<u32> = LruThumbStore::new(4);
+        let item_pending = Uuid::now_v7();
+        let item_ready = Uuid::now_v7();
+        let k_pending = ThumbCacheKey::new(item_pending, "pending.webp");
+        let k_ready = ThumbCacheKey::new(item_ready, "ready.webp");
+
+        let (_, spawn1) = store.lookup_or_begin(&k_pending);
+        assert!(spawn1);
+        store.finish_missing(k_pending.clone());
+        let (st, spawn2) = store.lookup_or_begin(&k_pending);
+        assert!(matches!(st, ThumbLookup::Missing));
+        assert!(!spawn2);
+
+        let (_, _) = store.lookup_or_begin(&k_ready);
+        let _ = store.finish_ready(k_ready.clone(), 42);
+
+        // SSE ItemUpdated invalidates the 404 negative cache for item_pending only.
+        assert_eq!(store.invalidate_missing_for_item(item_pending), 1);
+        assert_eq!(store.ready_len(), 1);
+
+        // Next lookup re-triggers fetch!
+        let (st_after, spawn_after) = store.lookup_or_begin(&k_pending);
+        assert!(matches!(st_after, ThumbLookup::Loading));
+        assert!(spawn_after);
     }
 }

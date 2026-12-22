@@ -126,7 +126,7 @@ impl Render for StatusBarView {
                         )
                     }),
             )
-            // Right: active view count + keyboard legend
+            // Right: active view / search result count + keyboard legend
             .child(
                 div()
                     .flex()
@@ -134,8 +134,12 @@ impl Render for StatusBarView {
                     .items_center()
                     .gap(px(12.0))
                     .text_color(t.text_muted)
-                    .child(format!("visão: {}", nav.active_count()))
-                    .child("Ctrl+K / Busca · Ctrl+N Capturar · I Inspetor · Esc Fechar"),
+                    .child(if nav.is_search_or_similar_active() {
+                        format!("resultados: {}", nav.search_result_count.unwrap_or(0))
+                    } else {
+                        format!("visão: {}", nav.active_count())
+                    })
+                    .child("Space Quick Look · Ctrl+K / Busca · Ctrl+N Capturar · I Inspetor · Esc Fechar"),
             )
     }
 }

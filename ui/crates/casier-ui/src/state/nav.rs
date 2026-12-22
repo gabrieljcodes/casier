@@ -2,8 +2,18 @@
 
 use std::path::PathBuf;
 
-use casier_protocol::{CategoryMeta, ListView, MetaResponse, SearchMode, ViewCounts};
+use casier_protocol::{CategoryMeta, ListView, MetaResponse, SearchMode, TagMeta, ViewCounts};
 use uuid::Uuid;
+
+/// Layout presentation mode for the central catalog pane.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ViewLayoutMode {
+    /// Responsive multi-column card mosaic (`uniform_list`).
+    #[default]
+    Mosaic,
+    /// Detailed single-column list rows with 2-line AI descriptions, clickable tags, and metadata.
+    List,
+}
 
 /// Active navigation destination in the left rail.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -76,12 +86,17 @@ pub struct ToastMessage {
 pub struct NavEntity {
     pub destination: NavDestination,
     pub review_subfilter: ReviewSubfilter,
+    pub layout_mode: ViewLayoutMode,
+    pub active_tag: Option<String>,
     pub search_query: String,
     pub search_mode: SearchMode,
     pub similar_source: Option<SimilarAnchor>,
     pub categories: Vec<CategoryMeta>,
+    pub top_tags: Vec<TagMeta>,
     pub counts: ViewCounts,
+    pub search_result_count: Option<usize>,
     pub inspector_open: bool,
+    pub quick_look_item_id: Option<Uuid>,
     pub capture_drawer_open: bool,
     pub move_picker_item_id: Option<Uuid>,
     pub toast: Option<ToastMessage>,
@@ -92,12 +107,17 @@ impl Default for NavEntity {
         Self {
             destination: NavDestination::default(),
             review_subfilter: ReviewSubfilter::default(),
+            layout_mode: ViewLayoutMode::default(),
+            active_tag: None,
             search_query: String::new(),
             search_mode: SearchMode::All,
             similar_source: None,
             categories: Vec::new(),
+            top_tags: Vec::new(),
             counts: ViewCounts::default(),
+            search_result_count: None,
             inspector_open: false,
+            quick_look_item_id: None,
             capture_drawer_open: false,
             move_picker_item_id: None,
             toast: None,
@@ -106,9 +126,10 @@ impl Default for NavEntity {
 }
 
 impl NavEntity {
-    /// Applies a `GET /v1/meta` snapshot updating categories and sidebar counters.
+    /// Applies a `GET /v1/meta` snapshot updating categories, top tags, and sidebar counters.
     pub fn apply_meta(&mut self, meta: MetaResponse) {
         self.categories = meta.categories;
+        self.top_tags = meta.top_tags;
         self.counts = meta.counts;
     }
 
@@ -116,6 +137,50 @@ impl NavEntity {
     pub fn select(&mut self, destination: NavDestination) {
         self.destination = destination;
         self.similar_source = None;
+    }
+
+    /// Sets or clears the active `#tag` filter, exiting any active Similar mode.
+    pub fn set_tag_filter(&mut self, tag: Option<String>) {
+        self.active_tag = tag
+            .map(|t| t.trim().trim_start_matches('#').to_owned())
+            .filter(|t| !t.is_empty());
+        self.similar_source = None;
+    }
+
+    /// Toggles `tag` as the active tag filter.
+    pub fn toggle_tag_filter(&mut self, tag: &str) {
+        let normalized = tag.trim().trim_start_matches('#');
+        if self.active_tag.as_deref() == Some(normalized) {
+            self.active_tag = None;
+        } else if !normalized.is_empty() {
+            self.active_tag = Some(normalized.to_owned());
+        }
+        self.similar_source = None;
+    }
+
+    /// Resolves a category slug to its human-readable folder name from `/v1/meta`.
+    #[must_use]
+    pub fn category_folder_label(&self, slug: &str) -> String {
+        self.categories
+            .iter()
+            .find(|c| c.slug == slug)
+            .map_or_else(|| slug.to_owned(), |c| c.folder.clone())
+    }
+
+    /// Returns whether an Omni-Search query or Similares view is currently active.
+    #[must_use]
+    pub fn is_search_or_similar_active(&self) -> bool {
+        self.similar_source.is_some() || !self.search_query.trim().is_empty()
+    }
+
+    /// Opens Quick Look / Lightbox on `item_id`.
+    pub fn open_quick_look(&mut self, item_id: Uuid) {
+        self.quick_look_item_id = Some(item_id);
+    }
+
+    /// Closes Quick Look / Lightbox if open. Returns `true` if it was open.
+    pub fn close_quick_look(&mut self) -> bool {
+        self.quick_look_item_id.take().is_some()
     }
 
     /// Enters `Similares` mode anchored on `item_id`.

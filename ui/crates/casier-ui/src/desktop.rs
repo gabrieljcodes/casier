@@ -63,6 +63,33 @@ pub fn select_reveal_path(detail: &ItemDetail) -> Option<PathBuf> {
     None
 }
 
+/// Selects the best target (local path or URL) to open via `xdg-open` for an [`ItemDetail`].
+#[must_use]
+pub fn select_open_target(detail: &ItemDetail) -> Option<String> {
+    if let Some(ref file) = detail.file
+        && !file.current_path.trim().is_empty()
+    {
+        return Some(file.current_path.clone());
+    }
+    if let Some(ref url) = detail.item.origin_url
+        && !url.trim().is_empty()
+    {
+        return Some(url.clone());
+    }
+    if let Some(ref mirror) = detail.item.mirror_md_path
+        && !mirror.trim().is_empty()
+    {
+        return Some(mirror.clone());
+    }
+    if let Some(ref event) = detail.event
+        && let Some(ref ics) = event.ics_path
+        && !ics.trim().is_empty()
+    {
+        return Some(ics.clone());
+    }
+    None
+}
+
 /// Returns whether `path` has a visual image extension accepted by `POST /v1/search/similar-file`.
 #[must_use]
 pub fn is_similar_file_compatible(path: &Path) -> bool {
@@ -341,6 +368,123 @@ impl FileRevealer for MockFileRevealer {
     }
 }
 
+/// Outcome of opening a local file or URL in the user's default desktop application (`xdg-open`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OpenOutcome {
+    /// Detached `xdg-open` process launched cleanly.
+    Launched { target: String },
+    /// `xdg-open` was unavailable or failed to spawn (graceful degradation).
+    Unavailable { target: String, reason: String },
+}
+
+/// Boxed future returned by [`FileOpener::open`].
+pub type OpenFuture<'a> = Pin<Box<dyn Future<Output = Result<OpenOutcome, String>> + Send + 'a>>;
+
+/// Mockable desktop external-app launcher abstraction (`xdg-open`).
+pub trait FileOpener: Send + Sync {
+    /// Opens `target` (absolute file path or `http(s)://` URL) in the default desktop app.
+    fn open<'a>(&'a self, target: &'a str) -> OpenFuture<'a>;
+}
+
+/// Production [`FileOpener`] spawning detached `xdg-open` with null stdio so players/browsers
+/// never block `casier-ui`.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct XdgFileOpener;
+
+impl FileOpener for XdgFileOpener {
+    fn open<'a>(&'a self, target: &'a str) -> OpenFuture<'a> {
+        let target = target.trim().to_owned();
+        Box::pin(async move {
+            if target.is_empty() {
+                return Err("destino vazio para abrir no app padrão".to_owned());
+            }
+            match std::process::Command::new("xdg-open")
+                .arg(&target)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+            {
+                Ok(_) => Ok(OpenOutcome::Launched { target }),
+                Err(err) => {
+                    tracing::warn!(error = %err, target = %target, "xdg-open failed");
+                    Ok(OpenOutcome::Unavailable {
+                        target,
+                        reason: format!("xdg-open indisponível: {err}"),
+                    })
+                }
+            }
+        })
+    }
+}
+
+/// Deterministic offline [`FileOpener`] for unit and headless UI tests.
+#[derive(Debug, Clone)]
+pub struct MockFileOpener {
+    available: Arc<AtomicBool>,
+    opened: Arc<Mutex<Vec<String>>>,
+    unavailable_reason: String,
+}
+
+impl Default for MockFileOpener {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MockFileOpener {
+    /// Creates an available mock opener recording every launched target.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            available: Arc::new(AtomicBool::new(true)),
+            opened: Arc::new(Mutex::new(Vec::new())),
+            unavailable_reason: "xdg-open unavailable in headless test".to_owned(),
+        }
+    }
+
+    /// Creates a mock opener simulating missing `xdg-open`.
+    #[must_use]
+    pub fn unavailable(reason: impl Into<String>) -> Self {
+        Self {
+            available: Arc::new(AtomicBool::new(false)),
+            opened: Arc::new(Mutex::new(Vec::new())),
+            unavailable_reason: reason.into(),
+        }
+    }
+
+    /// Returns all recorded targets launched via [`FileOpener::open`].
+    #[must_use]
+    pub fn opened(&self) -> Vec<String> {
+        self.opened
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+}
+
+impl FileOpener for MockFileOpener {
+    fn open<'a>(&'a self, target: &'a str) -> OpenFuture<'a> {
+        let target = target.trim().to_owned();
+        Box::pin(async move {
+            if target.is_empty() {
+                return Err("empty target".to_owned());
+            }
+            if !self.available.load(Ordering::SeqCst) {
+                return Ok(OpenOutcome::Unavailable {
+                    target,
+                    reason: self.unavailable_reason.clone(),
+                });
+            }
+            self.opened
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(target.clone());
+            Ok(OpenOutcome::Launched { target })
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -439,5 +583,32 @@ mod tests {
         assert_eq!(link_sel.text, "https://zed.dev");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mock_file_opener_records_launches_and_handles_unavailable() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let mock = MockFileOpener::new();
+        let res = rt
+            .block_on(mock.open("/home/baka/Biblioteca/Vídeos & Clipes/clip.mp4"))
+            .expect("open");
+        assert!(matches!(res, OpenOutcome::Launched { .. }));
+        assert_eq!(
+            mock.opened(),
+            vec!["/home/baka/Biblioteca/Vídeos & Clipes/clip.mp4".to_owned()]
+        );
+
+        let offline = MockFileOpener::unavailable("no xdg-open");
+        let res = rt.block_on(offline.open("https://zed.dev")).expect("offline");
+        assert_eq!(
+            res,
+            OpenOutcome::Unavailable {
+                target: "https://zed.dev".to_owned(),
+                reason: "no xdg-open".to_owned(),
+            }
+        );
     }
 }

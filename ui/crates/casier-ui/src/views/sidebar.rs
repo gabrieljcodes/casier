@@ -127,6 +127,7 @@ impl SidebarView {
 }
 
 impl Render for SidebarView {
+    #[allow(clippy::too_many_lines)]
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if let Some(ref counter) = self.render_counter {
             counter.fetch_add(1, Ordering::SeqCst);
@@ -162,64 +163,149 @@ impl Render for SidebarView {
             }
         }
 
+        let mut tags_list = div().flex().flex_col().gap(px(2.0));
+        if nav.top_tags.is_empty() {
+            tags_list = tags_list.child(
+                div()
+                    .px(px(10.0))
+                    .py(px(4.0))
+                    .font_family(FONT_MONO)
+                    .text_size(px(font_size::XS))
+                    .text_color(t.text_muted)
+                    .child("nenhuma tag ainda"),
+            );
+        } else {
+            for tag in nav.top_tags.iter().take(18) {
+                let slug = tag.slug.clone();
+                let active = nav.active_tag.as_deref() == Some(slug.as_str());
+                let id = SharedString::from(format!("nav-tag-{slug}"));
+                let label = format!("#{slug}");
+                let click_slug = slug.clone();
+                tags_list = tags_list.child(
+                    div()
+                        .id(id)
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .h(px(26.0))
+                        .px(px(8.0))
+                        .rounded(Theme::radius_control())
+                        .bg(if active { t.brass_subtle } else { t.rail })
+                        .border_1()
+                        .border_color(if active { t.brass } else { t.rail })
+                        .text_color(if active { t.brass } else { t.text_secondary })
+                        .font_family(FONT_MONO)
+                        .text_size(px(font_size::XS))
+                        .hover(move |s| s.bg(t.hover).text_color(t.text_primary))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.nav.update(cx, |n, cx| {
+                                n.toggle_tag_filter(&click_slug);
+                                cx.notify();
+                            });
+                        }))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .child(label),
+                        )
+                        .child(
+                            div()
+                                .px(px(5.0))
+                                .py(px(1.0))
+                                .bg(if active { t.elevated } else { t.canvas })
+                                .border_1()
+                                .border_color(t.border_hairline)
+                                .rounded(Theme::radius_control())
+                                .font_family(FONT_MONO)
+                                .text_size(px(10.0))
+                                .text_color(if active { t.brass } else { t.text_muted })
+                                .font_features(tabular_nums())
+                                .child(tag.count.to_string()),
+                        ),
+                );
+            }
+        }
+
         div()
             .w(px(layout::RAIL_WIDTH))
             .h_full()
             .flex()
             .flex_col()
-            .gap(px(16.0))
-            .p(px(10.0))
             .bg(t.rail)
             .border_r_1()
             .border_color(t.border_hairline)
-            // FLUXO section
+            .overflow_hidden()
             .child(
                 div()
+                    .id("casier-sidebar-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
                     .flex()
                     .flex_col()
-                    .gap(px(2.0))
-                    .child(section_label("FLUXO", &t))
-                    .child(self.render_nav_row(
-                        "nav-flow-recent",
-                        "Recentes",
-                        Some(nav.counts.recent),
-                        nav.destination == NavDestination::Flow(ListView::Recent),
-                        NavDestination::Flow(ListView::Recent),
-                        cx,
-                    ))
-                    .child(self.render_nav_row(
-                        "nav-flow-review",
-                        "Carência / Revisão",
-                        Some(review_total),
-                        nav.destination == NavDestination::Flow(ListView::Review),
-                        NavDestination::Flow(ListView::Review),
-                        cx,
-                    ))
-                    .child(self.render_nav_row(
-                        "nav-flow-inbox",
-                        "Chat-Inbox",
-                        Some(nav.counts.inbox),
-                        nav.destination == NavDestination::Flow(ListView::Inbox),
-                        NavDestination::Flow(ListView::Inbox),
-                        cx,
-                    ))
-                    .child(self.render_nav_row(
-                        "nav-flow-duplicates",
-                        "Duplicatas (BLAKE3)",
-                        Some(nav.counts.duplicates),
-                        nav.destination == NavDestination::Flow(ListView::Duplicates),
-                        NavDestination::Flow(ListView::Duplicates),
-                        cx,
-                    )),
-            )
-            // BIBLIOTECA section
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.0))
-                    .child(section_label("BIBLIOTECA (THUNAR)", &t))
-                    .child(categories_list),
+                    .gap(px(16.0))
+                    .p(px(10.0))
+                    // FLUXO section
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(section_label("FLUXO", &t))
+                            .child(self.render_nav_row(
+                                "nav-flow-recent",
+                                "Recentes",
+                                Some(nav.counts.recent),
+                                nav.destination == NavDestination::Flow(ListView::Recent),
+                                NavDestination::Flow(ListView::Recent),
+                                cx,
+                            ))
+                            .child(self.render_nav_row(
+                                "nav-flow-review",
+                                "Carência / Revisão",
+                                Some(review_total),
+                                nav.destination == NavDestination::Flow(ListView::Review),
+                                NavDestination::Flow(ListView::Review),
+                                cx,
+                            ))
+                            .child(self.render_nav_row(
+                                "nav-flow-inbox",
+                                "Chat-Inbox",
+                                Some(nav.counts.inbox),
+                                nav.destination == NavDestination::Flow(ListView::Inbox),
+                                NavDestination::Flow(ListView::Inbox),
+                                cx,
+                            ))
+                            .child(self.render_nav_row(
+                                "nav-flow-duplicates",
+                                "Duplicatas (BLAKE3)",
+                                Some(nav.counts.duplicates),
+                                nav.destination == NavDestination::Flow(ListView::Duplicates),
+                                NavDestination::Flow(ListView::Duplicates),
+                                cx,
+                            )),
+                    )
+                    // BIBLIOTECA section
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(section_label("BIBLIOTECA (THUNAR)", &t))
+                            .child(categories_list),
+                    )
+                    // TAGS section
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(section_label("TAGS", &t))
+                            .child(tags_list),
+                    ),
             )
     }
 }
