@@ -8,7 +8,7 @@ use casier_core::fs::{
     copy_cross_fs_no_replace, create_or_retarget_recent_symlink, extract_origin_domain,
     find_primary_for_sidecar, gc_recent_symlinks, group_sidecars_in_dir, hash_file_blake3,
     inspect_file, is_generic_filename, is_ignored_path, is_sidecar_ext, redact_url,
-    retarget_existing_symlink, sanitize_stem, validate_within_root,
+    resolve_non_colliding_path, retarget_existing_symlink, sanitize_stem, validate_within_root,
 };
 use casier_core::{CoreError, Database};
 use casier_protocol::api::UndoRequest;
@@ -698,4 +698,37 @@ fn move_item_with_feedback_embed_persists_vector() {
         fb[0].predicted_category.as_deref(),
         Some("references-visual")
     );
+}
+
+#[test]
+fn long_stems_over_80_bytes_resolve_collisions_without_infinite_loop() {
+    let dir = tempdir().unwrap();
+    let lib_dir = dir.path().join("lib");
+    let recent_dir = dir.path().join("recent");
+    std::fs::create_dir_all(&lib_dir).unwrap();
+    let guard = SelfWriteGuard::default();
+
+    // 140+ byte stem exceeding MAX_STEM_BYTES (80), simulating Instagram/Twitter story downloads.
+    let long_stem = "marinaabtr-stories-4047282806319447023-20261207_223520_AQOLf0stuiIAv7OZLCKnN1vf6Ohjyln3P47vAS4rkP93SOULs5oC8bllHZDg4-85c8g1sSfvjS3djWBLq4GsgrO";
+    let blake3 = "7a4e1ae361bb449ba527219d4dacdbbf";
+
+    // 1) resolve_non_colliding_path: 3 collisions must terminate immediately with distinct paths.
+    let p1 = resolve_non_colliding_path(&lib_dir, long_stem, Some("mp4"), blake3);
+    std::fs::write(&p1, b"v1").unwrap();
+    let p2 = resolve_non_colliding_path(&lib_dir, long_stem, Some("mp4"), blake3);
+    assert_ne!(p2, p1);
+    std::fs::write(&p2, b"v2").unwrap();
+    let p3 = resolve_non_colliding_path(&lib_dir, long_stem, Some("mp4"), blake3);
+    assert_ne!(p3, p1);
+    assert_ne!(p3, p2);
+    assert!(p3.file_name().unwrap().to_str().unwrap().contains("__7a4e1ae3_2.mp4"));
+
+    // 2) create_or_retarget_recent_symlink: 3 collisions to distinct targets must terminate immediately.
+    let long_name = format!("{long_stem}.mp4");
+    let s1 = create_or_retarget_recent_symlink(&recent_dir, &p1, &long_name, blake3, &guard).unwrap();
+    let s2 = create_or_retarget_recent_symlink(&recent_dir, &p2, &long_name, blake3, &guard).unwrap();
+    let s3 = create_or_retarget_recent_symlink(&recent_dir, &p3, &long_name, blake3, &guard).unwrap();
+    assert_ne!(s1.symlink_path, s2.symlink_path);
+    assert_ne!(s2.symlink_path, s3.symlink_path);
+    assert_ne!(s1.symlink_path, s3.symlink_path);
 }

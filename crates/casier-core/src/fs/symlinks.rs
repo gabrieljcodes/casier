@@ -7,7 +7,7 @@ use uuid::Uuid;
 use crate::error::CoreResult;
 use crate::fs::guard::SelfWriteGuard;
 use crate::fs::inspect::file_dev_inode;
-use crate::fs::naming::build_safe_filename;
+use crate::fs::naming::{build_safe_filename, build_safe_filename_with_suffix};
 
 const HASH_PREFIX_LEN: usize = 8;
 const SECS_PER_DAY: i64 = 86_400;
@@ -61,8 +61,8 @@ pub fn create_or_retarget_recent_symlink(
     loop {
         let candidate_name = match attempt {
             0 => build_safe_filename(stem, ext),
-            1 => build_safe_filename(&format!("{stem}__{hash_prefix}"), ext),
-            n => build_safe_filename(&format!("{stem}__{hash_prefix}_{n}"), ext),
+            1 => build_safe_filename_with_suffix(stem, &format!("__{hash_prefix}"), ext),
+            n => build_safe_filename_with_suffix(stem, &format!("__{hash_prefix}_{n}"), ext),
         };
         let candidate = recent_dir.join(candidate_name);
 

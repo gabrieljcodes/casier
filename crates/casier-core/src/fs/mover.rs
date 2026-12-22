@@ -10,7 +10,9 @@ use uuid::Uuid;
 use crate::error::{CoreError, CoreResult};
 use crate::fs::guard::SelfWriteGuard;
 use crate::fs::inspect::{file_dev_inode, hash_file_blake3};
-use crate::fs::naming::{build_safe_filename, validate_within_root};
+use crate::fs::naming::{
+    build_safe_filename, build_safe_filename_with_suffix, validate_within_root,
+};
 
 const COPY_BUF_BYTES: usize = 64 * 1024;
 const HASH_PREFIX_LEN: usize = 8;
@@ -49,16 +51,16 @@ pub fn resolve_non_colliding_path(
     }
 
     let hash_prefix: String = blake3.chars().take(HASH_PREFIX_LEN).collect();
-    let hashed_stem = format!("{stem}__{hash_prefix}");
-    let second = dir.join(build_safe_filename(&hashed_stem, ext));
+    let hash_suffix = format!("__{hash_prefix}");
+    let second = dir.join(build_safe_filename_with_suffix(stem, &hash_suffix, ext));
     if std::fs::symlink_metadata(&second).is_err() {
         return second;
     }
 
     let mut counter: u64 = 2;
     loop {
-        let numbered_stem = format!("{hashed_stem}_{counter}");
-        let candidate = dir.join(build_safe_filename(&numbered_stem, ext));
+        let numbered_suffix = format!("{hash_suffix}_{counter}");
+        let candidate = dir.join(build_safe_filename_with_suffix(stem, &numbered_suffix, ext));
         if std::fs::symlink_metadata(&candidate).is_err() {
             return candidate;
         }

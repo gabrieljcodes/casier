@@ -98,13 +98,18 @@ pub fn is_generic_filename(name: &str) -> bool {
 /// to `"unnamed"` when empty.
 #[must_use]
 pub fn sanitize_stem(stem: &str) -> String {
+    sanitize_stem_bounded(stem, MAX_STEM_BYTES)
+}
+
+fn sanitize_stem_bounded(stem: &str, max_bytes: usize) -> String {
+    let limit = max_bytes.max(1);
     let stripped = stem
         .rsplit(['/', '\\'])
         .next()
         .unwrap_or(stem)
         .replace("..", "_");
 
-    let mut out = String::with_capacity(stripped.len().min(MAX_STEM_BYTES));
+    let mut out = String::with_capacity(stripped.len().min(limit));
     let mut pending_sep = false;
 
     for ch in stripped.chars() {
@@ -114,13 +119,13 @@ pub fn sanitize_stem(stem: &str) -> String {
         for lower in ch.to_lowercase() {
             if let Some(safe) = map_safe_stem_char(lower) {
                 if pending_sep && !out.is_empty() {
-                    if out.len() >= MAX_STEM_BYTES {
+                    if out.len() >= limit {
                         break;
                     }
                     out.push('_');
                 }
                 pending_sep = false;
-                if out.len() >= MAX_STEM_BYTES {
+                if out.len() >= limit {
                     break;
                 }
                 out.push(safe);
@@ -128,7 +133,7 @@ pub fn sanitize_stem(stem: &str) -> String {
                 pending_sep = true;
             }
         }
-        if out.len() >= MAX_STEM_BYTES {
+        if out.len() >= limit {
             break;
         }
     }
@@ -144,7 +149,24 @@ pub fn sanitize_stem(stem: &str) -> String {
 /// Builds a safe filename `<sanitized_stem>[.<ext>]` with a lowercase alphanumeric extension.
 #[must_use]
 pub fn build_safe_filename(stem: &str, ext: Option<&str>) -> String {
-    let safe_stem = sanitize_stem(stem);
+    build_safe_filename_with_suffix(stem, "", ext)
+}
+
+/// Builds a safe filename reserving room inside `MAX_STEM_BYTES` for `suffix`
+/// (e.g. `__<blake3_8>_2`) so collision disambiguators are NEVER truncated off long stems.
+#[must_use]
+pub fn build_safe_filename_with_suffix(stem: &str, suffix: &str, ext: Option<&str>) -> String {
+    let safe_suffix: String = suffix
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+        .collect();
+    let safe_stem = if safe_suffix.is_empty() {
+        sanitize_stem_bounded(stem, MAX_STEM_BYTES)
+    } else {
+        let prefix_budget = MAX_STEM_BYTES.saturating_sub(safe_suffix.len()).max(8);
+        let prefix = sanitize_stem_bounded(stem, prefix_budget);
+        format!("{prefix}{safe_suffix}")
+    };
     let clean_ext = ext
         .map(|e| e.trim().trim_start_matches('.').to_ascii_lowercase())
         .filter(|e| !e.is_empty() && e.bytes().all(|b| b.is_ascii_alphanumeric()));
