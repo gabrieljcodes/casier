@@ -18,17 +18,20 @@ use casier_core::db::repos::items::{ItemCursor, ItemListFilter};
 use casier_core::db::repos::{files, items, tags};
 use casier_core::extract::thumb::load_bounded_image;
 use casier_core::fs::pipeline::{IngestOptions, OrganizerService, build_item_detail};
+use casier_core::inbox::{extract_url, persist_inbox_item, resolve_inbox_url};
 use casier_core::models::list_model_status;
 use casier_core::search::rrf::{
     SimilarFilter, find_similar_to_image, find_similar_with_filters, hybrid_search,
 };
 use casier_protocol::api::{
-    ApiError, DryRunResponse, ErrorCode, GpuActionResponse, IngestRequest, IngestResponse,
-    ItemDetail, ItemSummary, ListItemsQuery, ListItemsResponse, ModelStatusResponse, MoveRequest,
-    MoveResponse, PinRequest, PinResponse, SearchQuery, SearchResponse, SimilarFileRequest,
-    SimilarQuery, SseEvent, StatusResponse, UndoRequest, UndoResponse,
+    ApiError, DryRunResponse, ErrorCode, GpuActionResponse, InboxRequest, InboxResponse,
+    IngestRequest, IngestResponse, ItemDetail, ItemSummary, ListItemsQuery, ListItemsResponse,
+    ModelStatusResponse, MoveRequest, MoveResponse, PinRequest, PinResponse, SearchQuery,
+    SearchResponse, SimilarFileRequest, SimilarQuery, SseEvent, StatusResponse, UndoRequest,
+    UndoResponse,
 };
 use casier_protocol::domain::{GpuState, ItemKind, ItemStatus, JobStatus, SearchMode};
+use chrono::Utc;
 use futures_util::stream::{self, Stream, StreamExt};
 use http::{StatusCode, header};
 use tokio_stream::wrappers::BroadcastStream;
@@ -52,6 +55,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/gpu/drain", post(gpu_drain))
         .route("/v1/gpu/evict", post(gpu_evict))
         .route("/v1/models", get(get_models))
+        .route("/v1/inbox", post(capture_inbox))
         .route("/v1/items", get(list_items))
         .route("/v1/items/{id}", get(get_item))
         .route("/v1/ingest", post(ingest_file))
@@ -548,6 +552,70 @@ async fn list_items(
         items: summaries,
         next_cursor: next_cursor.map(encode_item_cursor),
     }))
+}
+
+async fn capture_inbox(
+    State(state): State<AppState>,
+    body_res: Result<Json<InboxRequest>, JsonRejection>,
+) -> Result<Json<InboxResponse>, HttpApiError> {
+    let req = extract_json(body_res)?;
+    let resolved_url = resolve_inbox_url(&req).map_err(HttpApiError::from)?;
+    let extracted = if let Some(url) = resolved_url {
+        let data = extract_url(&url, state.url_fetcher.clone(), &state.config)
+            .await
+            .map_err(HttpApiError::from)?;
+        Some((url, data))
+    } else {
+        None
+    };
+
+    let permit = if state.cpu_ai.text_available() {
+        state
+            .cpu_ai
+            .inference_semaphore()
+            .acquire_owned()
+            .await
+            .ok()
+    } else {
+        None
+    };
+    let text_embedder = if permit.is_some() {
+        state.cpu_ai.try_text_embedder()
+    } else {
+        None
+    };
+
+    let config = state.config.clone();
+    let guard = state.guard.clone();
+    let text_arena = state.text_arena.clone();
+    let now_utc = Utc::now();
+
+    let resp = run_db(&state, move |db| {
+        let _permit = permit;
+        let mut arena_guard = text_arena.write().unwrap_or_else(PoisonError::into_inner);
+        persist_inbox_item(
+            db,
+            &config,
+            &guard,
+            &req,
+            extracted,
+            text_embedder.as_deref(),
+            Some(&mut arena_guard),
+            now_utc,
+        )
+    })
+    .await?;
+
+    state.publish_event(SseEvent::ItemCreated {
+        item_id: resp.item.item.id,
+        kind: resp.item.item.kind,
+    });
+    state.publish_event(SseEvent::ItemUpdated {
+        item_id: resp.item.item.id,
+        status: resp.item.item.status,
+    });
+
+    Ok(Json(resp))
 }
 
 async fn get_item(

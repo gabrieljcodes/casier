@@ -5,6 +5,7 @@ use rusqlite::{Connection, params};
 use crate::error::CoreResult;
 
 const SCHEMA_V1_SQL: &str = include_str!("schema.sql");
+const MIGRATION_V2_SQL: &str = "ALTER TABLE items ADD COLUMN mirror_md_path TEXT;";
 
 struct Migration {
     version: i64,
@@ -12,11 +13,18 @@ struct Migration {
     sql: &'static str,
 }
 
-const MIGRATIONS: &[Migration] = &[Migration {
-    version: 1,
-    name: "v1_initial_schema",
-    sql: SCHEMA_V1_SQL,
-}];
+const MIGRATIONS: &[Migration] = &[
+    Migration {
+        version: 1,
+        name: "v1_initial_schema",
+        sql: SCHEMA_V1_SQL,
+    },
+    Migration {
+        version: 2,
+        name: "v2_items_mirror_md_path",
+        sql: MIGRATION_V2_SQL,
+    },
+];
 
 /// Current UNIX timestamp in seconds.
 pub(crate) fn now_unix_secs() -> i64 {

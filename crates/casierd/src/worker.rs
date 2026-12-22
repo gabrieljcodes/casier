@@ -3,13 +3,14 @@ use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 
 use casier_core::ai::f32_to_f16_le_bytes;
-use casier_core::db::repos::{files, items, jobs, tags, vectors};
+use casier_core::db::repos::{events, files, items, jobs, tags, vectors};
 use casier_core::extract::pdf::render_pdf_cover;
 use casier_core::extract::thumb::load_bounded_image;
 use casier_core::extract::video::extract_video_keyframes;
 use casier_core::fs::inspect::hash_file_blake3;
 use casier_core::fs::pipeline::OrganizerService;
 use casier_core::fs::symlinks::gc_recent_symlinks;
+use casier_core::inbox::NotifyOutcome;
 use casier_core::watch::{DownloadsWatcher, LibraryReconciler, ReconcileOutcome, WatchConfig};
 use casier_protocol::api::SseEvent;
 use casier_protocol::domain::{
@@ -48,11 +49,12 @@ pub fn spawn_background_workers(
         spawn_reconciler_worker(state.clone(), &watch_cfg, shutdown.clone());
     let cpu_jobs_handle = spawn_cpu_jobs_worker(state.clone(), shutdown.clone());
     let gpu_vlm_handle = crate::gpu_worker::spawn_gpu_vlm_worker(state.clone(), shutdown.clone());
+    let reminder_handle = spawn_reminder_worker(state.clone(), shutdown.clone());
     let maintenance_handle = spawn_maintenance_worker(state.clone(), shutdown);
 
     state.set_watcher_active(downloads_started && reconciler_started);
 
-    let mut handles = Vec::with_capacity(5);
+    let mut handles = Vec::with_capacity(6);
     if let Some(h) = downloads_handle {
         handles.push(h);
     }
@@ -61,6 +63,7 @@ pub fn spawn_background_workers(
     }
     handles.push(cpu_jobs_handle);
     handles.push(gpu_vlm_handle);
+    handles.push(reminder_handle);
     handles.push(maintenance_handle);
     handles
 }
@@ -927,6 +930,98 @@ fn run_idle_unload_sweep(state: &AppState) {
     let _ = state
         .cpu_ai
         .unload_if_idle(Instant::now(), Duration::from_secs(idle_secs));
+}
+
+fn spawn_reminder_worker(state: AppState, mut shutdown: watch::Receiver<bool>) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        if !state.config.inbox.notifications_enabled {
+            return;
+        }
+        let poll_secs = state.config.inbox.reminder_poll_secs.max(1);
+        let mut tick = interval(Duration::from_secs(poll_secs));
+        tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+
+        loop {
+            tokio::select! {
+                _ = shutdown.changed() => {
+                    if *shutdown.borrow() {
+                        break;
+                    }
+                }
+                _ = tick.tick() => {
+                    let _ = process_due_reminders(&state).await;
+                }
+            }
+        }
+    })
+}
+
+/// Polls due unreminded events and emits desktop notifications via [`AppState::notifier`].
+///
+/// Marks `event_entries.reminded_at` ONLY when delivery returns [`NotifyOutcome::Sent`],
+/// preventing duplicate notifications across restarts while safely retrying after
+/// headless/no-D-Bus [`NotifyOutcome::Unavailable`] responses.
+pub async fn process_due_reminders(state: &AppState) -> usize {
+    if !state.config.inbox.notifications_enabled {
+        return 0;
+    }
+
+    let now_secs = now_unix_secs();
+    let db = state.db.clone();
+    let due = match tokio::task::spawn_blocking(move || {
+        let db_guard = db.lock().unwrap_or_else(PoisonError::into_inner);
+        events::list_due_unreminded(db_guard.conn(), now_secs, 50)
+    })
+    .await
+    {
+        Ok(Ok(rows)) => rows,
+        Ok(Err(err)) => {
+            tracing::warn!(error = %err, "failed to query due event reminders");
+            return 0;
+        }
+        Err(join_err) => {
+            tracing::error!(error = %join_err, "reminder query task panicked");
+            return 0;
+        }
+    };
+
+    let mut sent_count = 0_usize;
+    for (item, event) in due {
+        let summary = item.title;
+        let body = match event.location.as_deref().map(str::trim) {
+            Some(loc) if !loc.is_empty() => format!("{} ({})", loc, event.timezone),
+            _ => format!("Scheduled event ({})", event.timezone),
+        };
+        match state.notifier.notify(&summary, &body).await {
+            Ok(NotifyOutcome::Sent) => {
+                let db = state.db.clone();
+                let item_id = item.id;
+                let reminded_at = now_unix_secs();
+                match tokio::task::spawn_blocking(move || {
+                    let db_guard = db.lock().unwrap_or_else(PoisonError::into_inner);
+                    events::mark_reminded(db_guard.conn(), item_id, reminded_at)
+                })
+                .await
+                {
+                    Ok(Ok(())) => sent_count += 1,
+                    Ok(Err(err)) => {
+                        tracing::warn!(item_id = %item.id, error = %err, "failed to persist reminded_at");
+                    }
+                    Err(join_err) => {
+                        tracing::error!(item_id = %item.id, error = %join_err, "mark_reminded task panicked");
+                    }
+                }
+            }
+            Ok(NotifyOutcome::Unavailable) => {
+                tracing::debug!(item_id = %item.id, "notification daemon unavailable; will retry");
+            }
+            Err(err) => {
+                tracing::warn!(item_id = %item.id, error = %err, "failed to deliver reminder notification");
+            }
+        }
+    }
+
+    sent_count
 }
 
 async fn run_cooling_pass(state: &AppState) {

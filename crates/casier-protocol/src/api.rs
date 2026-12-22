@@ -9,7 +9,7 @@ use uuid::Uuid;
 
 use crate::domain::{
     EventEntry, FileEntry, GpuState, Item, ItemKind, ItemRelation, ItemStatus, ItemVectorMeta,
-    JobKind, JobStatus, LedgerOp, LedgerOpKind, SearchMode, TagAssignment,
+    JobKind, JobStatus, LedgerOp, LedgerOpKind, RelationKind, SearchMode, TagAssignment,
 };
 use crate::error::ProtocolError;
 
@@ -526,6 +526,36 @@ pub struct InboxRequest {
     /// Schedule details when `kind == ItemKind::Event`.
     #[serde(default)]
     pub event: Option<EventInput>,
+}
+
+/// Summary of a related item returned inside [`InboxResponse`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RelatedItemSummary {
+    /// Related item `UUIDv7`.
+    pub item_id: Uuid,
+    /// Related item kind.
+    pub kind: ItemKind,
+    /// Display title of the related item.
+    pub title: String,
+    /// Normalized domain when the related item has an origin URL.
+    pub origin_domain: Option<String>,
+    /// Similarity score in `[0.0, 1.0]` (or raw arena score).
+    pub score: f32,
+    /// Relationship kind linking the captured item to this item.
+    pub relation: RelationKind,
+}
+
+/// Response payload for `POST /v1/inbox`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct InboxResponse {
+    /// Captured item detail including tags, event metadata, and `mirror_md_path`.
+    pub item: ItemDetail,
+    /// Top semantically related existing items persisted in `item_relations`.
+    pub related: Vec<RelatedItemSummary>,
+    /// Exported RFC 5545 `.ics` file path when captured as an event.
+    pub event_exported: Option<PathBuf>,
+    /// Non-fatal fallback warnings encountered during capture.
+    pub warnings: Vec<String>,
 }
 
 /// Request payload for `POST /v1/ingest` (registering a local file).

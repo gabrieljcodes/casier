@@ -3,16 +3,18 @@
 use std::path::PathBuf;
 
 use casier_cli::cli::{
-    Cli, Command, ConfigCommand, GpuCommand, ModelsCommand, SearchModeArg, SimilarModeArg,
+    Cli, Command, ConfigCommand, GpuCommand, InboxKindArg, ModelsCommand, SearchModeArg,
+    SimilarModeArg,
 };
 use casier_cli::client::{CliError, SseFrame, SseParser, decode_sse_event, encode_query_component};
-use casier_cli::{config_cmd, format, resolve_ingest_path};
+use casier_cli::{build_inbox_request, config_cmd, format, resolve_ingest_path};
 use casier_protocol::{
     CasierConfig, CpuRuntimeStatus, DryRunAction, DryRunResponse, FileEntry, GpuActionResponse,
-    GpuState, GpuTelemetry, IngestResponse, Item, ItemDetail, ItemKind, ItemStatus, ItemSummary,
-    LedgerOp, LedgerOpKind, ListItemsResponse, ModelKind, ModelStatusEntry, ModelStatusResponse,
-    MoveResponse, PinResponse, SearchHit, SearchMatchSource, SearchMode, SearchResponse, SseEvent,
-    StatusResponse, TagAssignment, TagSource, UndoResponse,
+    GpuState, GpuTelemetry, InboxResponse, IngestResponse, Item, ItemDetail, ItemKind, ItemStatus,
+    ItemSummary, LedgerOp, LedgerOpKind, ListItemsResponse, ModelKind, ModelStatusEntry,
+    ModelStatusResponse, MoveResponse, PinResponse, RelatedItemSummary, RelationKind, SearchHit,
+    SearchMatchSource, SearchMode, SearchResponse, SseEvent, StatusResponse, TagAssignment,
+    TagSource, UndoResponse,
 };
 use clap::{CommandFactory, Parser};
 use tempfile::TempDir;
@@ -32,6 +34,9 @@ fn sample_item(id: Uuid, title: &str, status: ItemStatus) -> Item {
         category_slug: Some("references-visual".to_owned()),
         ai_confidence: Some(0.91),
         pinned: false,
+        mirror_md_path: Some(
+            "/home/user/Biblioteca/Notas & Links/lighting__01900000.md".to_owned(),
+        ),
         metadata_json: serde_json::json!({}),
         created_at: 1_700_000_000,
         updated_at: 1_700_000_010,
@@ -319,6 +324,88 @@ fn format_gpu_status_and_action_render_cleanly() {
 }
 
 #[test]
+fn cli_parses_add_subcommand_and_builds_request() {
+    let url_cli = Cli::try_parse_from([
+        "casier",
+        "add",
+        "https://github.com/rust-lang/rust",
+        "--tag",
+        "rust",
+        "--tag",
+        "compiler",
+        "--title",
+        "Rust Repo",
+    ])
+    .expect("add url");
+    match url_cli.command {
+        Command::Add(args) => {
+            assert_eq!(args.kind, None);
+            let req = build_inbox_request(&args);
+            assert_eq!(req.kind, ItemKind::Link);
+            assert_eq!(
+                req.origin_url.as_deref(),
+                Some("https://github.com/rust-lang/rust")
+            );
+            assert_eq!(req.body_text, "");
+            assert_eq!(req.tags, vec!["rust", "compiler"]);
+            assert_eq!(req.title.as_deref(), Some("Rust Repo"));
+        }
+        other => panic!("unexpected command: {other:?}"),
+    }
+
+    let event_cli = Cli::try_parse_from([
+        "casier",
+        "add",
+        "Dentista amanhã às 14h30",
+        "--kind",
+        "event",
+    ])
+    .expect("add event");
+    match event_cli.command {
+        Command::Add(args) => {
+            assert_eq!(args.kind, Some(InboxKindArg::Event));
+            let req = build_inbox_request(&args);
+            assert_eq!(req.kind, ItemKind::Event);
+            assert_eq!(req.origin_url, None);
+            assert_eq!(req.body_text, "Dentista amanhã às 14h30");
+        }
+        other => panic!("unexpected command: {other:?}"),
+    }
+}
+
+#[test]
+fn format_inbox_response_renders_mirror_ics_related_and_warnings() {
+    let id = Uuid::from_u128(0x0190_0000_0000_7000_8000_0000_0000_0010);
+    let rel_id = Uuid::from_u128(0x0190_0000_0000_7000_8000_0000_0000_0020);
+    let resp = InboxResponse {
+        item: sample_detail(id),
+        related: vec![RelatedItemSummary {
+            item_id: rel_id,
+            kind: ItemKind::Link,
+            title: "Rust Async Notes".to_owned(),
+            origin_domain: Some("rust-lang.org".to_owned()),
+            score: 0.742,
+            relation: RelationKind::Semantic,
+        }],
+        event_exported: Some(PathBuf::from(
+            "/home/user/Biblioteca/Compromissos/01900000.ics",
+        )),
+        warnings: vec!["yt-dlp missing; fell back to oEmbed".to_owned()],
+    };
+    let text = format::format_inbox_response(&resp);
+    assert!(text.contains("added    id="));
+    assert!(text.contains("tags     lighting"));
+    assert!(text.contains("mirror   /home/user/Biblioteca/Notas & Links/lighting__01900000.md"));
+    assert!(text.contains("ics      /home/user/Biblioteca/Compromissos/01900000.ics"));
+    assert!(text.contains("related (1)"));
+    assert!(text.contains("0.742"));
+    assert!(text.contains("rust-lang.org"));
+    assert!(text.contains("warnings (1)"));
+    assert!(text.contains("yt-dlp missing; fell back to oEmbed"));
+    assert!(serde_json::to_string(&resp).is_ok());
+}
+
+#[test]
 fn formatters_core_views_produce_clean_output_and_valid_json() {
     let id = Uuid::from_u128(0x0190_0000_0000_7000_8000_0000_0000_0010);
 
@@ -367,6 +454,10 @@ fn formatters_core_views_produce_clean_output_and_valid_json() {
     assert!(detail_text.contains("Lighting Reference"));
     assert!(detail_text.contains("lighting(vlm)"));
     assert!(detail_text.contains("move_rename"));
+    assert!(
+        detail_text
+            .contains("mirror     /home/user/Biblioteca/Notas & Links/lighting__01900000.md")
+    );
 
     let search = SearchResponse {
         query: "lighting".to_owned(),

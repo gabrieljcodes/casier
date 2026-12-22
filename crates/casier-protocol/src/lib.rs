@@ -7,17 +7,18 @@ pub mod error;
 
 pub use api::{
     ApiError, CpuRuntimeStatus, DryRunAction, DryRunResponse, ErrorCode, EventInput,
-    GpuActionResponse, GpuTelemetry, InboxRequest, IngestRequest, IngestResponse, ItemDetail,
-    ItemSummary, ListItemsQuery, ListItemsResponse, ModelKind, ModelStatusEntry,
-    ModelStatusResponse, MoveRequest, MoveResponse, PinRequest, PinResponse, SearchHit,
-    SearchMatchSource, SearchQuery, SearchResponse, SimilarFileRequest, SimilarQuery, SseEvent,
-    StatusResponse, UndoRequest, UndoResponse,
+    GpuActionResponse, GpuTelemetry, InboxRequest, InboxResponse, IngestRequest, IngestResponse,
+    ItemDetail, ItemSummary, ListItemsQuery, ListItemsResponse, ModelKind, ModelStatusEntry,
+    ModelStatusResponse, MoveRequest, MoveResponse, PinRequest, PinResponse, RelatedItemSummary,
+    SearchHit, SearchMatchSource, SearchQuery, SearchResponse, SimilarFileRequest, SimilarQuery,
+    SseEvent, StatusResponse, UndoRequest, UndoResponse,
 };
 pub use config::{
-    AiCpuConfig, AiGpuConfig, CasierConfig, CategoryConfig, GeneralConfig, MirrorConfig,
-    NotesMirrorMode, OcrConfig, OrganizerConfig, PathsConfig, ServerConfig, VlmProfile,
-    default_categories, default_config_path, default_config_path_with_lookup, default_uds_path,
-    default_uds_path_with_lookup, default_vlm_profiles, expand_path, expand_path_with_lookup,
+    AiCpuConfig, AiGpuConfig, CasierConfig, CategoryConfig, GeneralConfig, InboxConfig,
+    MirrorConfig, NotesMirrorMode, OcrConfig, OrganizerConfig, PathsConfig, ServerConfig,
+    VlmProfile, default_categories, default_config_path, default_config_path_with_lookup,
+    default_uds_path, default_uds_path_with_lookup, default_vlm_profiles, expand_path,
+    expand_path_with_lookup,
 };
 pub use domain::{
     EventEntry, FileEntry, GpuState, Item, ItemKind, ItemRelation, ItemStatus, ItemTag,

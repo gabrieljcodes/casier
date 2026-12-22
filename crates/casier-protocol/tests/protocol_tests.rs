@@ -6,15 +6,15 @@ use std::str::FromStr;
 
 use casier_protocol::{
     ApiError, CasierConfig, CpuRuntimeStatus, DryRunAction, DryRunResponse, ErrorCode, EventEntry,
-    EventInput, FileEntry, GpuActionResponse, GpuState, GpuTelemetry, InboxRequest, IngestRequest,
-    IngestResponse, Item, ItemDetail, ItemKind, ItemRelation, ItemStatus, ItemSummary, ItemTag,
-    ItemVectorMeta, Job, JobKind, JobStatus, LedgerOp, LedgerOpKind, ListItemsQuery,
-    ListItemsResponse, ModelKind, ModelStatusEntry, ModelStatusResponse, MoveRequest, MoveResponse,
-    NotesMirrorMode, PinRequest, PinResponse, ProtocolError, RelationKind, RoutingFeedback,
-    SearchHit, SearchMatchSource, SearchMode, SearchQuery, SearchResponse, SimilarFileRequest,
-    SimilarQuery, SseEvent, StatusResponse, Tag, TagAssignment, TagSource, UndoRequest,
-    UndoResponse, VectorRecord, VectorSpace, default_config_path_with_lookup,
-    default_uds_path_with_lookup, expand_path_with_lookup,
+    EventInput, FileEntry, GpuActionResponse, GpuState, GpuTelemetry, InboxRequest, InboxResponse,
+    IngestRequest, IngestResponse, Item, ItemDetail, ItemKind, ItemRelation, ItemStatus,
+    ItemSummary, ItemTag, ItemVectorMeta, Job, JobKind, JobStatus, LedgerOp, LedgerOpKind,
+    ListItemsQuery, ListItemsResponse, ModelKind, ModelStatusEntry, ModelStatusResponse,
+    MoveRequest, MoveResponse, NotesMirrorMode, PinRequest, PinResponse, ProtocolError,
+    RelatedItemSummary, RelationKind, RoutingFeedback, SearchHit, SearchMatchSource, SearchMode,
+    SearchQuery, SearchResponse, SimilarFileRequest, SimilarQuery, SseEvent, StatusResponse, Tag,
+    TagAssignment, TagSource, UndoRequest, UndoResponse, VectorRecord, VectorSpace,
+    default_config_path_with_lookup, default_uds_path_with_lookup, expand_path_with_lookup,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -347,6 +347,7 @@ fn sample_item(item_id: Uuid) -> Item {
         category_slug: Some("references-visual".to_owned()),
         ai_confidence: Some(0.91),
         pinned: false,
+        mirror_md_path: None,
         metadata_json: serde_json::json!({ "width": 1920, "height": 1080 }),
         created_at: 1_700_000_000,
         updated_at: 1_700_000_010,
@@ -878,5 +879,92 @@ parallel = 1
     assert_json_roundtrip(&GpuActionResponse {
         state: GpuState::Idle,
         message: "evicted llama-server".to_owned(),
+    });
+}
+
+#[test]
+fn marco4_inbox_config_and_dtos_roundtrip() {
+    let legacy_m3_toml = r"
+[general]
+dry_run = false
+";
+    let cfg = CasierConfig::from_toml_str(legacy_m3_toml).expect("M3 TOML must load");
+    assert_eq!(cfg.inbox.url_timeout_secs, 15);
+    assert_eq!(cfg.inbox.max_response_bytes, 8 * 1024 * 1024);
+    assert_eq!(cfg.inbox.max_redirects, 5);
+    assert_eq!(cfg.inbox.ytdlp_bin, "yt-dlp");
+    assert_eq!(cfg.inbox.ytdlp_timeout_secs, 25);
+    assert!((cfg.inbox.relation_min_score - 0.55).abs() < f32::EPSILON);
+    assert_eq!(cfg.inbox.relation_max_count, 5);
+    assert_eq!(cfg.inbox.reminder_poll_secs, 30);
+    assert!(cfg.inbox.notifications_enabled);
+
+    let mut bad = CasierConfig::default();
+    bad.inbox.url_timeout_secs = 0;
+    assert!(bad.validate().is_err());
+
+    let mut bad = CasierConfig::default();
+    bad.inbox.max_response_bytes = 512;
+    assert!(bad.validate().is_err());
+
+    let mut bad = CasierConfig::default();
+    bad.inbox.max_redirects = 21;
+    assert!(bad.validate().is_err());
+
+    let mut bad = CasierConfig::default();
+    bad.inbox.ytdlp_bin = "   ".to_owned();
+    assert!(bad.validate().is_err());
+
+    let mut bad = CasierConfig::default();
+    bad.inbox.ytdlp_timeout_secs = 0;
+    assert!(bad.validate().is_err());
+
+    for invalid_score in [-0.01_f32, 1.01, f32::NAN, f32::INFINITY] {
+        let mut bad = CasierConfig::default();
+        bad.inbox.relation_min_score = invalid_score;
+        assert!(bad.validate().is_err());
+    }
+
+    let mut bad = CasierConfig::default();
+    bad.inbox.relation_max_count = 51;
+    assert!(bad.validate().is_err());
+
+    let mut bad = CasierConfig::default();
+    bad.inbox.reminder_poll_secs = 0;
+    assert!(bad.validate().is_err());
+
+    let item_id = Uuid::now_v7();
+    let related_id = Uuid::now_v7();
+    let legacy_item: Item = serde_json::from_str(&format!(
+        r#"{{"id":"{item_id}","kind":"note","status":"archived","title":"T","summary":"","body_text":"B","origin_url":null,"referrer_url":null,"origin_domain":null,"category_slug":null,"ai_confidence":null,"pinned":false,"metadata_json":{{}},"created_at":1,"updated_at":1}}"#
+    ))
+    .unwrap();
+    assert!(legacy_item.mirror_md_path.is_none());
+
+    let mut item = sample_item(item_id);
+    item.mirror_md_path = Some("/home/alice/Biblioteca/Notas & Links/ref.md".to_owned());
+    let detail = ItemDetail {
+        item,
+        file: None,
+        event: None,
+        tags: vec![],
+        vectors: vec![],
+        relations: vec![],
+        ledger_ops: vec![],
+    };
+    let related = RelatedItemSummary {
+        item_id: related_id,
+        kind: ItemKind::Link,
+        title: "Related article".to_owned(),
+        origin_domain: Some("example.com".to_owned()),
+        score: 0.82,
+        relation: RelationKind::Semantic,
+    };
+    assert_json_roundtrip(&related);
+    assert_json_roundtrip(&InboxResponse {
+        item: detail,
+        related: vec![related],
+        event_exported: Some(PathBuf::from("/home/alice/Biblioteca/Compromissos/ev.ics")),
+        warnings: vec!["yt-dlp not found; fell back to OpenGraph".to_owned()],
     });
 }

@@ -942,6 +942,7 @@ fn insert_sidecar_record(
         metadata_json: json!({ "sidecar_of": primary_id.to_string() }),
         created_at: now_secs,
         updated_at: now_secs,
+        mirror_md_path: None,
     };
     let entry = FileEntry {
         item_id: item.id,
@@ -999,16 +1000,10 @@ struct PersistMoveCtx<'a> {
     now_secs: i64,
 }
 
-fn prepare_ingest(
-    conn: &Connection,
-    config: &CasierConfig,
-    path: &Path,
-    path_str: &str,
-    now: bool,
+fn resolve_ingest_origin(
+    inspection: &FileInspection,
     opts: &IngestOptions,
-    now_secs: i64,
-) -> CoreResult<PreparedIngest> {
-    let inspection = inspect_file(path)?;
+) -> (Option<String>, Option<String>, Option<String>) {
     let origin_url = opts
         .origin_url
         .as_deref()
@@ -1024,6 +1019,20 @@ fn prepare_ingest(
         .and_then(extract_origin_domain)
         .or_else(|| referrer_url.as_deref().and_then(extract_origin_domain))
         .or_else(|| inspection.origin_domain.clone());
+    (origin_url, referrer_url, origin_domain)
+}
+
+fn prepare_ingest(
+    conn: &Connection,
+    config: &CasierConfig,
+    path: &Path,
+    path_str: &str,
+    now: bool,
+    opts: &IngestOptions,
+    now_secs: i64,
+) -> CoreResult<PreparedIngest> {
+    let inspection = inspect_file(path)?;
+    let (origin_url, referrer_url, origin_domain) = resolve_ingest_origin(&inspection, opts);
 
     let (group_id, is_sidecar_of, sidecar_paths) = resolve_sidecar_links(conn, path)?;
     let canonical = if is_sidecar_of.is_some() {
@@ -1083,6 +1092,7 @@ fn prepare_ingest(
         metadata_json,
         created_at: now_secs,
         updated_at: now_secs,
+        mirror_md_path: None,
     };
     let file_entry = FileEntry {
         item_id: item.id,

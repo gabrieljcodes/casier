@@ -28,6 +28,9 @@ pub struct WatchConfig {
     pub library_dir: PathBuf,
     /// Directory containing TTL-bounded symlinks to recent downloads (ignored by `DownloadsWatcher`).
     pub recent_symlinks_dir: PathBuf,
+    /// Subdirectories excluded from `LibraryReconciler` live events and full scans
+    /// (e.g., `notes_mirror_dir`, `events_ics_dir`, `quarantine_dir`).
+    pub ignored_subdirs: Vec<PathBuf>,
     /// Glob patterns ignored by `DownloadsWatcher` (matched against filename).
     pub ignore_globs: Vec<String>,
     /// Quiet period with unchanged `(size, mtime)` before emitting a [`StabilizedFile`].
@@ -48,10 +51,22 @@ impl WatchConfig {
             downloads_dir: paths.downloads_dir,
             library_dir: paths.library_dir,
             recent_symlinks_dir: paths.recent_symlinks_dir,
+            ignored_subdirs: vec![
+                paths.notes_mirror_dir,
+                paths.events_ics_dir,
+                paths.quarantine_dir,
+            ],
             ignore_globs: config.organizer.ignore_globs.clone(),
             quiet_window: DEFAULT_QUIET_WINDOW,
             removal_grace: DEFAULT_REMOVAL_GRACE,
         }
+    }
+
+    /// Overrides the subdirectories excluded from [`LibraryReconciler`].
+    #[must_use]
+    pub fn with_ignored_subdirs(mut self, ignored_subdirs: Vec<PathBuf>) -> Self {
+        self.ignored_subdirs = ignored_subdirs;
+        self
     }
 
     /// Overrides the stabilization quiet window.

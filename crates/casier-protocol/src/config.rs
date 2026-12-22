@@ -25,6 +25,8 @@ pub struct CasierConfig {
     pub ai_gpu: AiGpuConfig,
     /// Mirroring mode configuration.
     pub mirror: MirrorConfig,
+    /// Chat-Inbox URL fetch, event, mirror, and reminder settings.
+    pub inbox: InboxConfig,
     /// Local daemon IPC/HTTP server settings.
     pub server: ServerConfig,
 }
@@ -39,6 +41,7 @@ impl Default for CasierConfig {
             ai_cpu: AiCpuConfig::default(),
             ai_gpu: AiGpuConfig::default(),
             mirror: MirrorConfig::default(),
+            inbox: InboxConfig::default(),
             server: ServerConfig::default(),
         }
     }
@@ -76,6 +79,7 @@ impl CasierConfig {
         validate_categories(&self.categories)?;
         self.ai_cpu.validate()?;
         self.ai_gpu.validate()?;
+        self.inbox.validate()?;
         self.server.validate()?;
         Ok(())
     }
@@ -938,6 +942,95 @@ pub enum NotesMirrorMode {
 pub struct MirrorConfig {
     /// Synchronization strategy for Markdown notes mirror.
     pub notes_mode: NotesMirrorMode,
+}
+
+/// Chat-Inbox URL capture, semantic relation, and event reminder configuration.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct InboxConfig {
+    /// Per-request timeout in seconds for URL fetching.
+    pub url_timeout_secs: u64,
+    /// Maximum allowed HTTP response body size in bytes.
+    pub max_response_bytes: usize,
+    /// Maximum number of validated redirect hops followed per URL fetch.
+    pub max_redirects: usize,
+    /// Optional `yt-dlp` binary name or path for video metadata extraction.
+    pub ytdlp_bin: String,
+    /// Timeout in seconds for bounded `yt-dlp` invocations.
+    pub ytdlp_timeout_secs: u64,
+    /// Minimum cosine similarity in `[0.0, 1.0]` for semantic `item_relations`.
+    pub relation_min_score: f32,
+    /// Maximum number of semantic relations saved per captured item.
+    pub relation_max_count: usize,
+    /// Polling interval in seconds for due unreminded calendar events.
+    pub reminder_poll_secs: u64,
+    /// Master toggle for desktop D-Bus event notifications.
+    pub notifications_enabled: bool,
+}
+
+impl Default for InboxConfig {
+    fn default() -> Self {
+        Self {
+            url_timeout_secs: 15,
+            max_response_bytes: 8 * 1024 * 1024,
+            max_redirects: 5,
+            ytdlp_bin: "yt-dlp".to_owned(),
+            ytdlp_timeout_secs: 25,
+            relation_min_score: 0.55,
+            relation_max_count: 5,
+            reminder_poll_secs: 30,
+            notifications_enabled: true,
+        }
+    }
+}
+
+impl InboxConfig {
+    fn validate(&self) -> Result<(), ProtocolError> {
+        if self.url_timeout_secs == 0 {
+            return Err(ProtocolError::validation(
+                "inbox.url_timeout_secs",
+                "must be at least 1",
+            ));
+        }
+        if self.max_response_bytes < 1024 {
+            return Err(ProtocolError::validation(
+                "inbox.max_response_bytes",
+                "must be at least 1024",
+            ));
+        }
+        if self.max_redirects > 20 {
+            return Err(ProtocolError::validation(
+                "inbox.max_redirects",
+                "must be at most 20",
+            ));
+        }
+        require_non_empty("inbox.ytdlp_bin", &self.ytdlp_bin)?;
+        if self.ytdlp_timeout_secs == 0 {
+            return Err(ProtocolError::validation(
+                "inbox.ytdlp_timeout_secs",
+                "must be at least 1",
+            ));
+        }
+        if !self.relation_min_score.is_finite() || !(0.0..=1.0).contains(&self.relation_min_score) {
+            return Err(ProtocolError::validation(
+                "inbox.relation_min_score",
+                "must be finite and in [0.0, 1.0]",
+            ));
+        }
+        if self.relation_max_count > 50 {
+            return Err(ProtocolError::validation(
+                "inbox.relation_max_count",
+                "must be at most 50",
+            ));
+        }
+        if self.reminder_poll_secs == 0 {
+            return Err(ProtocolError::validation(
+                "inbox.reminder_poll_secs",
+                "must be at least 1",
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// Daemon IPC and optional loopback HTTP configuration.

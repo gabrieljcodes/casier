@@ -11,6 +11,7 @@ description = "Local-first background daemon for casier serving Axum over Unix D
 axum.workspace = true
 casier-core.workspace = true
 casier-protocol.workspace = true
+chrono.workspace = true
 futures-util.workspace = true
 getrandom.workspace = true
 http.workspace = true

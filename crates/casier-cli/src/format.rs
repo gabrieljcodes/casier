@@ -3,9 +3,9 @@
 use std::fmt::Write as _;
 
 use casier_protocol::{
-    DryRunResponse, GpuActionResponse, GpuTelemetry, IngestResponse, ItemDetail, ItemSummary,
-    ListItemsResponse, ModelStatusResponse, MoveResponse, PinResponse, SearchResponse, SseEvent,
-    StatusResponse, UndoResponse,
+    DryRunResponse, GpuActionResponse, GpuTelemetry, InboxResponse, IngestResponse, ItemDetail,
+    ItemSummary, ListItemsResponse, ModelStatusResponse, MoveResponse, PinResponse, SearchResponse,
+    SseEvent, StatusResponse, UndoResponse,
 };
 use uuid::Uuid;
 
@@ -206,6 +206,9 @@ pub fn format_item_detail(detail: &ItemDetail) -> String {
     if let Some(ref referrer) = item.referrer_url {
         let _ = writeln!(out, "referrer   {referrer}");
     }
+    if let Some(ref mirror) = item.mirror_md_path {
+        let _ = writeln!(out, "mirror     {mirror}");
+    }
     let _ = writeln!(
         out,
         "timestamps created={}  updated={}",
@@ -338,6 +341,57 @@ fn append_detail_extras(out: &mut String, detail: &ItemDetail) {
             );
         }
     }
+}
+
+/// Formats `POST /v1/inbox` output including mirror, `.ics`, related items, and warnings.
+pub fn format_inbox_response(resp: &InboxResponse) -> String {
+    let item = &resp.item.item;
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "added    id={}  kind={}  title={}",
+        item.id,
+        item.kind.as_str(),
+        item.title
+    );
+    if !resp.item.tags.is_empty() {
+        let tags = resp
+            .item
+            .tags
+            .iter()
+            .map(|t| t.slug.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let _ = writeln!(out, "tags     {tags}");
+    }
+    if let Some(ref mirror) = item.mirror_md_path {
+        let _ = writeln!(out, "mirror   {mirror}");
+    }
+    if let Some(ref ics_path) = resp.event_exported {
+        let _ = writeln!(out, "ics      {}", ics_path.display());
+    }
+    if !resp.related.is_empty() {
+        let _ = writeln!(out, "\nrelated ({})", resp.related.len());
+        for rel in &resp.related {
+            let domain = rel.origin_domain.as_deref().unwrap_or("-");
+            let _ = writeln!(
+                out,
+                "  {:<8} {:>6.3}  {:<6} {:<20} {}",
+                short_uuid(rel.item_id),
+                rel.score,
+                rel.kind.as_str(),
+                truncate_chars(domain, 20),
+                truncate_chars(&rel.title, 48)
+            );
+        }
+    }
+    if !resp.warnings.is_empty() {
+        let _ = writeln!(out, "\nwarnings ({})", resp.warnings.len());
+        for warning in &resp.warnings {
+            let _ = writeln!(out, "  - {warning}");
+        }
+    }
+    out.trim_end().to_owned()
 }
 
 /// Formats `POST /v1/ingest` output.

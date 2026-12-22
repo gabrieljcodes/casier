@@ -10,6 +10,7 @@ use casier_core::fs::inspect::inspect_file;
 use casier_core::watch::{
     DownloadsWatcher, LibraryReconciler, ReconcileEvent, ReconcileOutcome, WatchConfig,
 };
+use casier_protocol::config::CasierConfig;
 use casier_protocol::domain::{FileEntry, Item, ItemKind, ItemStatus, TagSource};
 use notify::Event;
 use notify::event::{CreateKind, ModifyKind, RemoveKind, RenameMode};
@@ -17,7 +18,7 @@ use tempfile::TempDir;
 use uuid::Uuid;
 
 struct TestDirs {
-    _root: TempDir,
+    root: TempDir,
     downloads: PathBuf,
     recent: PathBuf,
     library: PathBuf,
@@ -31,7 +32,7 @@ fn setup_dirs() -> TestDirs {
     std::fs::create_dir_all(&recent).expect("create Recentes dir");
     std::fs::create_dir_all(&library).expect("create library dir");
     TestDirs {
-        _root: root,
+        root,
         downloads,
         recent,
         library,
@@ -43,6 +44,7 @@ fn watch_config(dirs: &TestDirs, quiet_window: Duration, removal_grace: Duration
         downloads_dir: dirs.downloads.clone(),
         library_dir: dirs.library.clone(),
         recent_symlinks_dir: dirs.recent.clone(),
+        ignored_subdirs: Vec::new(),
         ignore_globs: vec![
             ".*".to_owned(),
             "*.part".to_owned(),
@@ -81,6 +83,7 @@ fn seed_archived_file(
         category_slug: Some("documents-pdfs".to_owned()),
         ai_confidence: Some(0.93),
         pinned: false,
+        mirror_md_path: None,
         metadata_json: serde_json::json!({ "source": "test" }),
         created_at: now_unix,
         updated_at: now_unix,
@@ -641,5 +644,208 @@ fn reconcile_full_scan_updates_moved_file_marks_deleted_and_skips_symlinks() {
             .expect("gone exists")
             .status,
         ItemStatus::Missing
+    );
+}
+
+struct IgnoredSubdirFixture {
+    dirs: TestDirs,
+    library_alias: PathBuf,
+    notes_dir: PathBuf,
+    md_path: PathBuf,
+    ics_path: PathBuf,
+    mirror_payload: &'static [u8],
+    reconciler: LibraryReconciler,
+}
+
+fn setup_ignored_subdirs_fixture() -> IgnoredSubdirFixture {
+    let dirs = setup_dirs();
+    let guard = Arc::new(SelfWriteGuard::new(Duration::from_secs(5)));
+
+    // Nest both mirror directories inside `library_dir`, matching the default layout.
+    let notes_dir = dirs.library.join("Notas & Links");
+    let events_dir = dirs.library.join("Compromissos");
+    let quarantine_dir = dirs.root.path().join("quarantine");
+    let library_alias = dirs.root.path().join("library-alias");
+    symlink(&dirs.library, &library_alias).expect("create symlink alias to library");
+
+    // Deliberately build WatchConfig via from_casier_config BEFORE mirror dirs exist on disk
+    // to verify canonical ancestor matching as well.
+    let mut casier_cfg = CasierConfig::default();
+    casier_cfg.paths.downloads_dir.clone_from(&dirs.downloads);
+    casier_cfg.paths.library_dir.clone_from(&library_alias);
+    casier_cfg
+        .paths
+        .recent_symlinks_dir
+        .clone_from(&dirs.recent);
+    casier_cfg.paths.notes_mirror_dir.clone_from(&notes_dir);
+    casier_cfg.paths.events_ics_dir.clone_from(&events_dir);
+    casier_cfg.paths.quarantine_dir.clone_from(&quarantine_dir);
+
+    let cfg = WatchConfig::from_casier_config(&casier_cfg);
+    assert_eq!(
+        cfg.ignored_subdirs,
+        vec![notes_dir.clone(), events_dir.clone(), quarantine_dir]
+    );
+
+    let reconciler = LibraryReconciler::new(&cfg, Arc::clone(&guard));
+
+    // Create mirror directories and files inside them after constructing the reconciler.
+    std::fs::create_dir_all(&notes_dir).expect("create notes mirror dir");
+    std::fs::create_dir_all(&events_dir).expect("create events ics dir");
+    let mirror_payload = b"---\nid: test\n---\n# Mirror Note\n";
+    let md_path = notes_dir.join("note__abcd1234.md");
+    let ics_path = events_dir.join("event.ics");
+    std::fs::write(&md_path, mirror_payload).expect("write mirror md");
+    std::fs::write(&ics_path, b"BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n").expect("write ics");
+
+    IgnoredSubdirFixture {
+        dirs,
+        library_alias,
+        notes_dir,
+        md_path,
+        ics_path,
+        mirror_payload,
+        reconciler,
+    }
+}
+
+#[test]
+fn ignored_subdirs_exclude_live_events_for_notes_mirror_and_events_ics() {
+    let mut fix = setup_ignored_subdirs_fixture();
+    let mut db = Database::in_memory().expect("open memory db");
+    let md_renamed = fix.notes_dir.join("note__abcd1234-v2.md");
+    let alias_md_path = fix
+        .library_alias
+        .join("Notas & Links")
+        .join("note__abcd1234.md");
+    let alias_ics_path = fix.library_alias.join("Compromissos").join("event.ics");
+
+    // Seed a vanished library item sharing the exact BLAKE3 bytes of `md_path` so we prove
+    // mirror files never falsely relocate tracked items.
+    let ghost_path = fix.dirs.library.join("original-note.md");
+    std::fs::write(&ghost_path, fix.mirror_payload).expect("write ghost");
+    let (ghost_id, _) =
+        seed_archived_file(&mut db, &ghost_path, None, "Ghost", "Ghost summary", &[]);
+    std::fs::remove_file(&ghost_path).expect("remove ghost");
+
+    let t0 = Instant::now();
+    for ev in [
+        ReconcileEvent::Arrived(fix.md_path.clone()),
+        ReconcileEvent::Arrived(alias_md_path),
+        ReconcileEvent::Renamed {
+            from: fix.md_path.clone(),
+            to: md_renamed.clone(),
+        },
+        ReconcileEvent::Removed(md_renamed),
+        ReconcileEvent::Arrived(fix.ics_path.clone()),
+        ReconcileEvent::Arrived(alias_ics_path.clone()),
+        ReconcileEvent::Removed(alias_ics_path),
+        ReconcileEvent::Renamed {
+            from: fix.dirs.library.join("outside.pdf"),
+            to: fix.md_path.clone(),
+        },
+    ] {
+        let outcome = fix
+            .reconciler
+            .handle_event(&mut db, ev, t0)
+            .expect("handle ignored subdir event");
+        assert!(
+            matches!(
+                outcome,
+                ReconcileOutcome::Ignored {
+                    reason: "ignored_subdir",
+                    ..
+                }
+            ),
+            "expected ignored_subdir outcome, got {outcome:?}"
+        );
+    }
+
+    let modify_ev = Event::new(notify::EventKind::Modify(ModifyKind::Data(
+        notify::event::DataChange::Content,
+    )))
+    .add_path(fix.md_path.clone());
+    assert_eq!(
+        fix.reconciler
+            .handle_notify_event(&mut db, &modify_ev, t0)
+            .expect("handle modify event"),
+        Vec::new()
+    );
+    assert_eq!(fix.reconciler.pending_removal_count(), 0);
+    assert_eq!(
+        files::get(db.conn(), ghost_id)
+            .expect("query ghost")
+            .expect("ghost exists")
+            .current_path,
+        ghost_path.to_string_lossy()
+    );
+}
+
+#[test]
+fn ignored_subdirs_are_excluded_from_reconcile_full_scan() {
+    let mut fix = setup_ignored_subdirs_fixture();
+    let mut db = Database::in_memory().expect("open memory db");
+
+    let ghost_path = fix.dirs.library.join("original-note.md");
+    std::fs::write(&ghost_path, fix.mirror_payload).expect("write ghost");
+    let (ghost_id, _) =
+        seed_archived_file(&mut db, &ghost_path, None, "Ghost", "Ghost summary", &[]);
+    std::fs::remove_file(&ghost_path).expect("remove ghost");
+
+    // Seed a vanished record directly inside notes_mirror_dir and confirm full_scan ignores it.
+    let stale_mirror_file = fix.notes_dir.join("stale.md");
+    std::fs::write(&stale_mirror_file, b"stale mirror").expect("write stale mirror");
+    let (stale_mirror_id, _) = seed_archived_file(
+        &mut db,
+        &stale_mirror_file,
+        None,
+        "Stale Mirror",
+        "Should be ignored",
+        &[],
+    );
+    std::fs::remove_file(&stale_mirror_file).expect("remove stale mirror");
+
+    // Seed a normal library move alongside the ignored subdirs to ensure real work still runs.
+    let moved_old = fix.dirs.library.join("normal-old.pdf");
+    let moved_new = fix.dirs.library.join("Docs").join("normal-new.pdf");
+    std::fs::create_dir_all(moved_new.parent().expect("parent")).expect("create Docs");
+    std::fs::write(&moved_old, b"%PDF-1.7 normal file").expect("write normal");
+    let (moved_id, _) =
+        seed_archived_file(&mut db, &moved_old, None, "Normal", "Normal summary", &[]);
+    std::fs::rename(&moved_old, &moved_new).expect("move normal file");
+
+    let outcomes = fix
+        .reconciler
+        .reconcile_full_scan(&mut db, 1_700_000_123)
+        .expect("full scan with ignored subdirs");
+
+    assert!(outcomes.iter().any(|o| matches!(
+        o,
+        ReconcileOutcome::Relocated { item_id, .. } if *item_id == moved_id
+    )));
+    assert!(outcomes.iter().any(|o| matches!(
+        o,
+        ReconcileOutcome::MarkedMissing { item_id, .. } if *item_id == ghost_id
+    )));
+    assert!(
+        !outcomes.iter().any(|o| matches!(
+            o,
+            ReconcileOutcome::MarkedMissing { item_id, .. } if *item_id == stale_mirror_id
+        )),
+        "ignored_subdirs entry must never be marked missing: {outcomes:?}"
+    );
+    assert_eq!(
+        items::get(db.conn(), stale_mirror_id)
+            .expect("query stale mirror")
+            .expect("stale mirror exists")
+            .status,
+        ItemStatus::Archived
+    );
+    assert_eq!(
+        files::get(db.conn(), ghost_id)
+            .expect("query ghost")
+            .expect("ghost exists")
+            .current_path,
+        ghost_path.to_string_lossy()
     );
 }

@@ -1,6 +1,7 @@
 //! Domain storage core, safe filesystem organizer, watchers, Tier 1 CPU
 //! extractors, ONNX embeddings, `simsimd` vector arena, hybrid RRF search,
-//! Tier 2 GPU VLM gate/supervisor, and model manifest/downloader for `casier`.
+//! Tier 2 GPU VLM gate/supervisor, Chat-Inbox extractors/mirrors/events,
+//! and model manifest/downloader for `casier`.
 
 pub mod ai;
 pub mod db;
@@ -8,6 +9,7 @@ pub mod error;
 pub mod extract;
 pub mod fs;
 pub mod gpu;
+pub mod inbox;
 pub mod models;
 pub mod search;
 pub mod watch;

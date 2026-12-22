@@ -1,7 +1,8 @@
-use casier_protocol::domain::EventEntry;
+use casier_protocol::domain::{EventEntry, Item};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use uuid::Uuid;
 
+use crate::db::repos::items::{map_raw_item, read_raw_item_offset};
 use crate::db::{bool_to_i64, i64_to_bool, parse_uuid};
 use crate::error::{CoreError, CoreResult};
 
@@ -69,6 +70,45 @@ pub fn list_unreminded(conn: &Connection, up_to_utc: i64) -> CoreResult<Vec<Even
     let mut stmt = conn.prepare(&sql)?;
     let rows = stmt.query_map(params![up_to_utc], read_raw_event)?;
     rows.map(|r| map_raw_event(r?)).collect()
+}
+
+/// Lists up to `limit` due unreminded events joined with their parent [`Item`],
+/// ordered chronologically by `dtstart_utc ASC`.
+///
+/// # Errors
+/// Returns `CoreError::Sqlite` or decode errors on corrupted persisted values.
+pub fn list_due_unreminded(
+    conn: &Connection,
+    now_secs: i64,
+    limit: usize,
+) -> CoreResult<Vec<(Item, EventEntry)>> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+    let mut stmt = conn.prepare(
+        "SELECT
+            e.item_id, e.dtstart_utc, e.dtend_utc, e.timezone, e.all_day,
+            e.location, e.rrule, e.ics_path, e.reminded_at,
+            i.id, i.kind, i.status, i.title, i.summary, i.body_text,
+            i.origin_url, i.referrer_url, i.origin_domain, i.category_slug,
+            i.ai_confidence, i.pinned, i.metadata_json, i.created_at, i.updated_at,
+            i.mirror_md_path
+         FROM event_entries e
+         JOIN items i ON i.id = e.item_id
+         WHERE e.reminded_at IS NULL AND e.dtstart_utc <= ?1
+         ORDER BY e.dtstart_utc ASC, e.item_id ASC
+         LIMIT ?2",
+    )?;
+    let rows = stmt.query_map(params![now_secs, limit_i64], |row| {
+        Ok((read_raw_event(row)?, read_raw_item_offset(row, 9)?))
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (raw_event, raw_item) = row?;
+        out.push((map_raw_item(raw_item)?, map_raw_event(raw_event)?));
+    }
+    Ok(out)
 }
 
 /// Marks an event as reminded at `reminded_at`.

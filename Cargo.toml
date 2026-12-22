@@ -66,6 +66,11 @@ ureq = { version = ">=3.5, <3.6", default-features = false, features = ["rustls"
 libloading = "0.8"
 base64 = "0.22"
 
+# Marco 4: Readability HTML extraction, pure-Rust D-Bus notifications, IANA timezone
+dom_smoothie = "0.20"
+zbus = { version = "5", default-features = false, features = ["tokio"] }
+iana-time-zone = "0.1"
+
 [workspace.lints.clippy]
 pedantic = { level = "warn", priority = -1 }
 missing_errors_doc = "allow"

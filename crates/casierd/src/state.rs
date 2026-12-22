@@ -13,6 +13,7 @@ use casier_core::db::Database;
 use casier_core::extract::CpuExtractor;
 use casier_core::fs::guard::SelfWriteGuard;
 use casier_core::gpu::{GpuProbe, LlamaServerSupervisor, NvmlProbe, VlmBackend, VramGate};
+use casier_core::inbox::{Notifier, SafeUreqFetcher, UrlFetcher, ZbusNotifier};
 use casier_core::search::VectorArena;
 use casier_protocol::api::{CpuRuntimeStatus, GpuTelemetry, SseEvent};
 use casier_protocol::config::{CasierConfig, VlmProfile};
@@ -211,6 +212,10 @@ pub struct AppState {
     pub gpu_drain_notify: Arc<Notify>,
     /// Flag requesting immediate eviction of `llama-server` (`POST /v1/gpu/evict`).
     pub gpu_evict_requested: Arc<AtomicBool>,
+    /// SSRF-hardened HTTP fetcher used by `POST /v1/inbox` URL extractors.
+    pub url_fetcher: Arc<dyn UrlFetcher>,
+    /// Pure-Rust `zbus` desktop notifier for due event reminders.
+    pub notifier: Arc<dyn Notifier>,
 }
 
 impl AppState {
@@ -271,6 +276,8 @@ impl AppState {
             vlm_backend_override: None,
             gpu_drain_notify: Arc::new(Notify::new()),
             gpu_evict_requested: Arc::new(AtomicBool::new(false)),
+            url_fetcher: Arc::new(SafeUreqFetcher::default()),
+            notifier: Arc::new(ZbusNotifier),
         }
     }
 
@@ -313,6 +320,20 @@ impl AppState {
     #[must_use]
     pub fn with_vram_gate(mut self, gate: VramGate) -> Self {
         self.vram_gate = Arc::new(Mutex::new(gate));
+        self
+    }
+
+    /// Replaces the URL fetcher (used for offline `MockUrlFetcher` tests).
+    #[must_use]
+    pub fn with_url_fetcher(mut self, url_fetcher: Arc<dyn UrlFetcher>) -> Self {
+        self.url_fetcher = url_fetcher;
+        self
+    }
+
+    /// Replaces the desktop notifier (used for offline `MockNotifier` tests).
+    #[must_use]
+    pub fn with_notifier(mut self, notifier: Arc<dyn Notifier>) -> Self {
+        self.notifier = notifier;
         self
     }
 

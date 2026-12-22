@@ -31,6 +31,7 @@ fn make_item(kind: ItemKind, status: ItemStatus, title: &str, created_at: i64) -
         metadata_json: json!({}),
         created_at,
         updated_at: created_at,
+        mirror_md_path: None,
     }
 }
 
@@ -165,13 +166,13 @@ fn file_db_enables_wal_idempotent_migrations_and_cascade_delete() {
     let mut db = Database::open(&db_path).expect("open db");
     assert_eq!(db.journal_mode().expect("journal mode"), "wal");
     assert!(db.foreign_keys_enabled().expect("foreign keys"));
-    assert_eq!(db.schema_version().expect("schema version"), 1);
+    assert_eq!(db.schema_version().expect("schema version"), 2);
 
     // Re-running migrations and reopening is idempotent.
-    assert_eq!(db.migrate().expect("re-migrate"), 1);
+    assert_eq!(db.migrate().expect("re-migrate"), 2);
     drop(db);
     let mut db = Database::open(&db_path).expect("reopen db");
-    assert_eq!(db.schema_version().expect("schema version after reopen"), 1);
+    assert_eq!(db.schema_version().expect("schema version after reopen"), 2);
 
     let parent = make_item(ItemKind::File, ItemStatus::Archived, "Parent Image", 100);
     let sidecar = make_item(ItemKind::File, ItemStatus::Archived, "Sidecar Notes", 101);
@@ -1037,4 +1038,127 @@ fn jobs_requeue_preempted_keeps_zero_net_attempts_over_ten_cycles() {
         2
     );
     assert_eq!(feedback::list_with_embeddings(db.conn(), 0).unwrap(), []);
+}
+
+#[test]
+fn migration_v2_upgrades_v1_db_and_stores_mirror_md_path_without_file_entry() {
+    let dir = tempdir().expect("tempdir");
+    let db_path = dir.path().join("legacy_v1.db");
+    let legacy_id = Uuid::now_v7();
+
+    // Seed a genuine v1 database (without items.mirror_md_path).
+    {
+        let conn = rusqlite::Connection::open(&db_path).expect("open raw v1 db");
+        conn.execute_batch(include_str!("../src/db/schema.sql"))
+            .expect("apply v1 schema");
+        conn.execute_batch(
+            "CREATE TABLE schema_migrations (
+                version INTEGER PRIMARY KEY NOT NULL,
+                name TEXT NOT NULL,
+                applied_at INTEGER NOT NULL
+            );",
+        )
+        .expect("create schema_migrations");
+        conn.execute(
+            "INSERT INTO schema_migrations (version, name, applied_at) VALUES (1, 'v1_initial_schema', 100)",
+            [],
+        )
+        .expect("mark v1 applied");
+        conn.execute(
+            "INSERT INTO items (id, kind, status, title, summary, body_text, pinned, metadata_json, created_at, updated_at)
+             VALUES (?1, 'link', 'archived', 'Legacy Link', '', '', 0, '{}', 100, 100)",
+            rusqlite::params![legacy_id.to_string()],
+        )
+        .expect("insert v1 link");
+    }
+
+    // Opening with Database::open runs v2_items_mirror_md_path idempotently.
+    let mut db = Database::open(&db_path).expect("upgrade to v2");
+    assert_eq!(db.schema_version().unwrap(), 2);
+    assert_eq!(db.migrate().unwrap(), 2);
+
+    let upgraded = items::get(db.conn(), legacy_id).unwrap().unwrap();
+    assert_eq!(upgraded.kind, ItemKind::Link);
+    assert_eq!(upgraded.mirror_md_path, None);
+    assert!(files::get(db.conn(), legacy_id).unwrap().is_none());
+
+    // Persisting mirror_md_path on items keeps NO file_entries row.
+    items::update_mirror_md_path(
+        db.conn(),
+        legacy_id,
+        Some("/lib/Notas & Links/legacy-link__abcd1234.md"),
+        200,
+    )
+    .unwrap();
+    let updated = items::get(db.conn(), legacy_id).unwrap().unwrap();
+    assert_eq!(
+        updated.mirror_md_path.as_deref(),
+        Some("/lib/Notas & Links/legacy-link__abcd1234.md")
+    );
+    assert_eq!(updated.updated_at, 200);
+    assert!(files::get(db.conn(), legacy_id).unwrap().is_none());
+
+    // Inserting a new note with mirror_md_path round-trips cleanly.
+    let mut note = make_item(ItemKind::Note, ItemStatus::Archived, "Quick Note", 250);
+    note.mirror_md_path = Some("/lib/Notas & Links/quick-note.md".to_owned());
+    items::insert(db.conn(), &note).unwrap();
+    assert_eq!(
+        items::get(db.conn(), note.id)
+            .unwrap()
+            .unwrap()
+            .mirror_md_path
+            .as_deref(),
+        Some("/lib/Notas & Links/quick-note.md")
+    );
+    assert!(files::get(db.conn(), note.id).unwrap().is_none());
+}
+
+#[test]
+fn events_list_due_unreminded_and_mark_reminded_deduplicates() {
+    let db = Database::in_memory().unwrap();
+    let past = make_item(ItemKind::Event, ItemStatus::Archived, "Past Meeting", 100);
+    let due_now = make_item(ItemKind::Event, ItemStatus::Archived, "Now Standup", 101);
+    let future = make_item(ItemKind::Event, ItemStatus::Archived, "Next Week", 102);
+    for item in [&past, &due_now, &future] {
+        items::insert(db.conn(), item).unwrap();
+    }
+
+    for (id, start) in [(past.id, 900), (due_now.id, 1_000), (future.id, 2_000)] {
+        events::upsert(
+            db.conn(),
+            &EventEntry {
+                item_id: id,
+                dtstart_utc: start,
+                dtend_utc: None,
+                timezone: "America/Sao_Paulo".to_owned(),
+                all_day: false,
+                location: None,
+                rrule: None,
+                ics_path: Some(format!("/lib/Compromissos/{id}.ics")),
+                reminded_at: None,
+            },
+        )
+        .unwrap();
+    }
+
+    // Respects limit and chronological ordering.
+    let limited = events::list_due_unreminded(db.conn(), 1_000, 1).unwrap();
+    assert_eq!(limited.len(), 1);
+    assert_eq!(limited[0].0.id, past.id);
+    assert_eq!(limited[0].1.dtstart_utc, 900);
+
+    let due = events::list_due_unreminded(db.conn(), 1_000, 10).unwrap();
+    assert_eq!(due.len(), 2);
+    assert_eq!(due[0].0.id, past.id);
+    assert_eq!(due[1].0.id, due_now.id);
+
+    // Marking reminded removes from subsequent polls (zero duplicates).
+    events::mark_reminded(db.conn(), past.id, 1_005).unwrap();
+    let after = events::list_due_unreminded(db.conn(), 1_000, 10).unwrap();
+    assert_eq!(after.len(), 1);
+    assert_eq!(after[0].0.id, due_now.id);
+    assert_eq!(
+        events::list_due_unreminded(db.conn(), 1_000, 0).unwrap(),
+        [] as [(Item, EventEntry); 0]
+    );
 }

@@ -58,6 +58,9 @@ pub enum Command {
     /// Register a local file path with `casierd`.
     Ingest(IngestArgs),
 
+    /// Capture a link, note, or calendar event into the Chat-Inbox.
+    Add(AddArgs),
+
     /// Show planned moves and quarantines without modifying files on disk.
     DryRun,
 
@@ -272,6 +275,46 @@ pub enum GpuCommand {
 
     /// Evict the loaded VLM subprocess immediately and free all VRAM.
     Evict,
+}
+
+/// Arguments for `casier add`.
+#[derive(Debug, Clone, Args)]
+pub struct AddArgs {
+    /// Free-text note, calendar event description, or HTTP(S) URL to capture.
+    pub text_or_url: String,
+
+    /// Explicit inbox item kind (`link`, `note`, or `event`). Auto-detected if omitted.
+    #[arg(long, value_enum)]
+    pub kind: Option<InboxKindArg>,
+
+    /// Canonical tag slug to attach (may be repeated).
+    #[arg(long = "tag", value_name = "SLUG")]
+    pub tags: Vec<String>,
+
+    /// Optional explicit item title.
+    #[arg(long, value_name = "TITLE")]
+    pub title: Option<String>,
+}
+
+/// CLI value enum restricting `casier add --kind` to `link|note|event`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum InboxKindArg {
+    /// Captured HTTP(S) URL.
+    Link,
+    /// Free-form note.
+    Note,
+    /// Calendar event exported as `.ics`.
+    Event,
+}
+
+impl From<InboxKindArg> for ItemKind {
+    fn from(value: InboxKindArg) -> Self {
+        match value {
+            InboxKindArg::Link => Self::Link,
+            InboxKindArg::Note => Self::Note,
+            InboxKindArg::Event => Self::Event,
+        }
+    }
 }
 
 /// CLI value enum restricting `casier similar --mode` to `all|visual|text`.

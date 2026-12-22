@@ -123,6 +123,7 @@ pub enum ReconcileOutcome {
 pub struct LibraryReconciler {
     library_dir: PathBuf,
     canonical_library_dir: Option<PathBuf>,
+    ignored_subdirs: Vec<PathBuf>,
     guard: Arc<SelfWriteGuard>,
     removal_grace: Duration,
     pending_removals: BTreeMap<PathBuf, Instant>,
@@ -136,9 +137,11 @@ impl LibraryReconciler {
         let canonical_library_dir = std::fs::canonicalize(&library_dir)
             .ok()
             .filter(|c| c != &library_dir);
+        let ignored_subdirs = expand_ignored_subdirs(&config.ignored_subdirs);
         Self {
             library_dir,
             canonical_library_dir,
+            ignored_subdirs,
             guard,
             removal_grace: config.removal_grace,
             pending_removals: BTreeMap::new(),
@@ -199,6 +202,17 @@ impl LibraryReconciler {
     ) -> CoreResult<ReconcileOutcome> {
         match event {
             ReconcileEvent::Renamed { from, to } => {
+                if self.is_ignored_subdir(&from) || self.is_ignored_subdir(&to) {
+                    let path = if self.is_ignored_subdir(&to) {
+                        to
+                    } else {
+                        from
+                    };
+                    return Ok(ReconcileOutcome::Ignored {
+                        path,
+                        reason: "ignored_subdir",
+                    });
+                }
                 if self.guard.should_ignore_path(&from) || self.guard.should_ignore_path(&to) {
                     return Ok(ReconcileOutcome::Ignored {
                         path: to,
@@ -218,6 +232,12 @@ impl LibraryReconciler {
             }
             ReconcileEvent::Arrived(path) => self.reconcile_arrival(db, &path),
             ReconcileEvent::Removed(path) => {
+                if self.is_ignored_subdir(&path) {
+                    return Ok(ReconcileOutcome::Ignored {
+                        path,
+                        reason: "ignored_subdir",
+                    });
+                }
                 if !self.is_within_library(&path) {
                     return Ok(ReconcileOutcome::Ignored {
                         path,
@@ -255,6 +275,13 @@ impl LibraryReconciler {
         let mut outcomes = Vec::new();
         for old_path in expired {
             self.pending_removals.remove(&old_path);
+            if self.is_ignored_subdir(&old_path) {
+                outcomes.push(ReconcileOutcome::Ignored {
+                    path: old_path,
+                    reason: "ignored_subdir",
+                });
+                continue;
+            }
             if self.guard.should_ignore_path(&old_path) {
                 outcomes.push(ReconcileOutcome::Ignored {
                     path: old_path,
@@ -317,7 +344,7 @@ impl LibraryReconciler {
     ) -> CoreResult<Vec<ReconcileOutcome>> {
         let mut outcomes = Vec::new();
         let mut discovered = Vec::new();
-        collect_regular_files(&self.library_dir, &mut discovered)?;
+        self.collect_regular_files(&self.library_dir, &mut discovered)?;
         discovered.sort();
 
         for path in discovered {
@@ -346,6 +373,9 @@ impl LibraryReconciler {
                     continue;
                 };
                 let current_path = PathBuf::from(&entry.current_path);
+                if self.is_ignored_subdir(&current_path) {
+                    continue;
+                }
                 if !self.is_within_library(&current_path) {
                     continue;
                 }
@@ -396,39 +426,15 @@ impl LibraryReconciler {
         db: &mut Database,
         path: &Path,
     ) -> CoreResult<ReconcileOutcome> {
-        if !self.is_within_library(path) {
-            return Ok(ReconcileOutcome::Ignored {
-                path: path.to_path_buf(),
-                reason: "outside_library",
-            });
-        }
-        if self.guard.should_ignore_path(path) {
-            return Ok(ReconcileOutcome::Ignored {
-                path: path.to_path_buf(),
-                reason: "self_write_path",
-            });
-        }
-
-        let Ok(meta) = std::fs::symlink_metadata(path) else {
-            return Ok(ReconcileOutcome::Ignored {
-                path: path.to_path_buf(),
-                reason: "not_found",
-            });
+        let (dev, ino) = match self.check_arrival_eligibility(path) {
+            Ok(id) => id,
+            Err(reason) => {
+                return Ok(ReconcileOutcome::Ignored {
+                    path: path.to_path_buf(),
+                    reason,
+                });
+            }
         };
-        if !meta.file_type().is_file() {
-            return Ok(ReconcileOutcome::Ignored {
-                path: path.to_path_buf(),
-                reason: "not_regular_file",
-            });
-        }
-
-        let (dev, ino) = file_dev_inode(&meta);
-        if self.guard.should_ignore_dev_inode(dev, ino) {
-            return Ok(ReconcileOutcome::Ignored {
-                path: path.to_path_buf(),
-                reason: "self_write_inode",
-            });
-        }
 
         self.pending_removals.remove(path);
 
@@ -507,6 +513,30 @@ impl LibraryReconciler {
         })
     }
 
+    fn check_arrival_eligibility(&self, path: &Path) -> Result<(u64, u64), &'static str> {
+        if self.is_ignored_subdir(path) {
+            return Err("ignored_subdir");
+        }
+        if !self.is_within_library(path) {
+            return Err("outside_library");
+        }
+        if self.guard.should_ignore_path(path) {
+            return Err("self_write_path");
+        }
+
+        let meta = std::fs::symlink_metadata(path).map_err(|_| "not_found")?;
+        if !meta.file_type().is_file() {
+            return Err("not_regular_file");
+        }
+
+        let (dev, ino) = file_dev_inode(&meta);
+        if self.guard.should_ignore_dev_inode(dev, ino) {
+            return Err("self_write_inode");
+        }
+
+        Ok((dev, ino))
+    }
+
     fn find_relocation_candidate_by_blake3(
         &self,
         db: &Database,
@@ -522,7 +552,7 @@ impl LibraryReconciler {
                 continue;
             }
             let old_path = Path::new(&entry.current_path);
-            if self.guard.should_ignore_path(old_path) {
+            if self.is_ignored_subdir(old_path) || self.guard.should_ignore_path(old_path) {
                 continue;
             }
             if old_path.exists() || std::fs::symlink_metadata(old_path).is_ok() {
@@ -564,30 +594,85 @@ impl LibraryReconciler {
             .as_deref()
             .is_some_and(|canon| path.starts_with(canon))
     }
+
+    fn is_ignored_subdir(&self, path: &Path) -> bool {
+        if self.ignored_subdirs.iter().any(|dir| path.starts_with(dir)) {
+            return true;
+        }
+        canonicalize_lossy(path).is_some_and(|canon| {
+            self.ignored_subdirs
+                .iter()
+                .any(|dir| canon.starts_with(dir))
+        })
+    }
+
+    fn collect_regular_files(&self, dir: &Path, out: &mut Vec<PathBuf>) -> CoreResult<()> {
+        if self.is_ignored_subdir(dir) {
+            return Ok(());
+        }
+        let entries = match std::fs::read_dir(dir) {
+            Ok(iter) => iter,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(err) => return Err(CoreError::Io(err)),
+        };
+
+        for entry_res in entries {
+            let entry = entry_res?;
+            let path = entry.path();
+            if self.is_ignored_subdir(&path) {
+                continue;
+            }
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            let ft = meta.file_type();
+            if ft.is_symlink() {
+                continue;
+            }
+            if ft.is_dir() {
+                self.collect_regular_files(&path, out)?;
+            } else if ft.is_file() {
+                out.push(path);
+            }
+        }
+        Ok(())
+    }
 }
 
-fn collect_regular_files(dir: &Path, out: &mut Vec<PathBuf>) -> CoreResult<()> {
-    let entries = match std::fs::read_dir(dir) {
-        Ok(iter) => iter,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(err) => return Err(CoreError::Io(err)),
-    };
-
-    for entry_res in entries {
-        let entry = entry_res?;
-        let path = entry.path();
-        let Ok(meta) = std::fs::symlink_metadata(&path) else {
-            continue;
-        };
-        let ft = meta.file_type();
-        if ft.is_symlink() {
-            continue;
+fn expand_ignored_subdirs(dirs: &[PathBuf]) -> Vec<PathBuf> {
+    let mut expanded = Vec::with_capacity(dirs.len() * 2);
+    for dir in dirs {
+        if !expanded.contains(dir) {
+            expanded.push(dir.clone());
         }
-        if ft.is_dir() {
-            collect_regular_files(&path, out)?;
-        } else if ft.is_file() {
-            out.push(path);
+        if let Some(canon) = canonicalize_lossy(dir)
+            && !expanded.contains(&canon)
+        {
+            expanded.push(canon);
         }
     }
-    Ok(())
+    expanded
+}
+
+fn canonicalize_lossy(path: &Path) -> Option<PathBuf> {
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return Some(canon);
+    }
+    let mut suffix = Vec::new();
+    let mut current = path;
+    while let Some(name) = current.file_name() {
+        suffix.push(name.to_os_string());
+        let parent = current.parent()?;
+        if parent.as_os_str().is_empty() {
+            break;
+        }
+        if let Ok(mut canon) = std::fs::canonicalize(parent) {
+            for component in suffix.into_iter().rev() {
+                canon.push(component);
+            }
+            return Some(canon);
+        }
+        current = parent;
+    }
+    None
 }

@@ -50,11 +50,13 @@ pub fn insert(conn: &Connection, item: &Item) -> CoreResult<()> {
         "INSERT INTO items (
             id, kind, status, title, summary, body_text,
             origin_url, referrer_url, origin_domain, category_slug,
-            ai_confidence, pinned, metadata_json, created_at, updated_at
+            ai_confidence, pinned, metadata_json, created_at, updated_at,
+            mirror_md_path
         ) VALUES (
             ?1, ?2, ?3, ?4, ?5, ?6,
             ?7, ?8, ?9, ?10,
-            ?11, ?12, ?13, ?14, ?15
+            ?11, ?12, ?13, ?14, ?15,
+            ?16
         )",
         params![
             id_str,
@@ -72,6 +74,7 @@ pub fn insert(conn: &Connection, item: &Item) -> CoreResult<()> {
             metadata_str,
             item.created_at,
             item.updated_at,
+            item.mirror_md_path,
         ],
     )
     .map_err(|err| map_sqlite_conflict(err, "insert item"))?;
@@ -90,7 +93,8 @@ pub fn get(conn: &Connection, id: Uuid) -> CoreResult<Option<Item>> {
             "SELECT
                 id, kind, status, title, summary, body_text,
                 origin_url, referrer_url, origin_domain, category_slug,
-                ai_confidence, pinned, metadata_json, created_at, updated_at
+                ai_confidence, pinned, metadata_json, created_at, updated_at,
+                mirror_md_path
              FROM items
              WHERE id = ?1",
             params![id_str],
@@ -121,7 +125,8 @@ pub fn update(conn: &Connection, item: &Item) -> CoreResult<()> {
              ai_confidence = ?11,
              pinned = ?12,
              metadata_json = ?13,
-             updated_at = ?14
+             updated_at = ?14,
+             mirror_md_path = ?15
          WHERE id = ?1",
         params![
             id_str,
@@ -138,6 +143,7 @@ pub fn update(conn: &Connection, item: &Item) -> CoreResult<()> {
             bool_to_i64(item.pinned),
             metadata_str,
             item.updated_at,
+            item.mirror_md_path,
         ],
     )?;
     if changed == 0 {
@@ -195,7 +201,8 @@ pub fn list(
         "SELECT
             i.id, i.kind, i.status, i.title, i.summary, i.body_text,
             i.origin_url, i.referrer_url, i.origin_domain, i.category_slug,
-            i.ai_confidence, i.pinned, i.metadata_json, i.created_at, i.updated_at
+            i.ai_confidence, i.pinned, i.metadata_json, i.created_at, i.updated_at,
+            i.mirror_md_path
          FROM items i
          WHERE 1 = 1",
     );
@@ -344,6 +351,27 @@ pub fn update_body_text_and_sync_fts(
     Ok(())
 }
 
+/// Updates an item's canonical unidirectional Markdown mirror path (`items.mirror_md_path`).
+///
+/// # Errors
+/// Returns `CoreError::NotFound` if the item does not exist, or `CoreError::Sqlite`.
+pub fn update_mirror_md_path(
+    conn: &Connection,
+    id: Uuid,
+    mirror_md_path: Option<&str>,
+    updated_at: i64,
+) -> CoreResult<()> {
+    let id_str = id.to_string();
+    let changed = conn.execute(
+        "UPDATE items SET mirror_md_path = ?2, updated_at = ?3 WHERE id = ?1",
+        params![id_str, mirror_md_path, updated_at],
+    )?;
+    if changed == 0 {
+        return Err(CoreError::NotFound(format!("item {id_str}")));
+    }
+    Ok(())
+}
+
 /// Returns the set of item UUIDs matching optional metadata filters, suitable for
 /// pre-filtering `VectorArena` scans during hybrid RRF search.
 ///
@@ -392,7 +420,7 @@ pub fn list_filtered_ids(
     Ok(ids)
 }
 
-struct RawItem {
+pub(crate) struct RawItem {
     id: String,
     kind: String,
     status: String,
@@ -408,29 +436,35 @@ struct RawItem {
     metadata_json: String,
     created_at: i64,
     updated_at: i64,
+    mirror_md_path: Option<String>,
 }
 
-fn read_raw_item(row: &Row<'_>) -> rusqlite::Result<RawItem> {
+pub(crate) fn read_raw_item(row: &Row<'_>) -> rusqlite::Result<RawItem> {
+    read_raw_item_offset(row, 0)
+}
+
+pub(crate) fn read_raw_item_offset(row: &Row<'_>, offset: usize) -> rusqlite::Result<RawItem> {
     Ok(RawItem {
-        id: row.get(0)?,
-        kind: row.get(1)?,
-        status: row.get(2)?,
-        title: row.get(3)?,
-        summary: row.get(4)?,
-        body_text: row.get(5)?,
-        origin_url: row.get(6)?,
-        referrer_url: row.get(7)?,
-        origin_domain: row.get(8)?,
-        category_slug: row.get(9)?,
-        ai_confidence: row.get(10)?,
-        pinned: row.get(11)?,
-        metadata_json: row.get(12)?,
-        created_at: row.get(13)?,
-        updated_at: row.get(14)?,
+        id: row.get(offset)?,
+        kind: row.get(offset + 1)?,
+        status: row.get(offset + 2)?,
+        title: row.get(offset + 3)?,
+        summary: row.get(offset + 4)?,
+        body_text: row.get(offset + 5)?,
+        origin_url: row.get(offset + 6)?,
+        referrer_url: row.get(offset + 7)?,
+        origin_domain: row.get(offset + 8)?,
+        category_slug: row.get(offset + 9)?,
+        ai_confidence: row.get(offset + 10)?,
+        pinned: row.get(offset + 11)?,
+        metadata_json: row.get(offset + 12)?,
+        created_at: row.get(offset + 13)?,
+        updated_at: row.get(offset + 14)?,
+        mirror_md_path: row.get(offset + 15)?,
     })
 }
 
-fn map_raw_item(raw: RawItem) -> CoreResult<Item> {
+pub(crate) fn map_raw_item(raw: RawItem) -> CoreResult<Item> {
     Ok(Item {
         id: parse_uuid(&raw.id)?,
         kind: parse_enum::<ItemKind>(&raw.kind, "items.kind")?,
@@ -447,5 +481,6 @@ fn map_raw_item(raw: RawItem) -> CoreResult<Item> {
         metadata_json: serde_json::from_str(&raw.metadata_json)?,
         created_at: raw.created_at,
         updated_at: raw.updated_at,
+        mirror_md_path: raw.mirror_md_path,
     })
 }

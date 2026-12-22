@@ -6,7 +6,7 @@ use std::process::ExitCode;
 
 use casier_cli::cli::{Cli, Command, ConfigCommand, GpuCommand, ModelsCommand, SimilarArgs};
 use casier_cli::client::{CasierClient, CliError};
-use casier_cli::{config_cmd, format, resolve_ingest_path};
+use casier_cli::{build_inbox_request, config_cmd, format, resolve_ingest_path};
 use casier_core::models::{PullProgress, PullStatus, list_model_status, pull_models};
 use casier_protocol::{
     ApiError, ErrorCode, IngestRequest, ItemStatus, ListItemsQuery, ModelStatusResponse,
@@ -113,6 +113,11 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             };
             let resp = client.ingest(&req).await?;
             emit(&resp, cli.json, format::format_ingest)
+        }
+        Command::Add(args) => {
+            let req = build_inbox_request(&args);
+            let resp = client.inbox_add(&req).await?;
+            emit(&resp, cli.json, format::format_inbox_response)
         }
         Command::DryRun => {
             let resp = client.dry_run().await?;

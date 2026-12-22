@@ -5,10 +5,10 @@ use std::path::{Path, PathBuf};
 
 use bytes::Bytes;
 use casier_protocol::{
-    ApiError, DryRunResponse, ErrorCode, GpuActionResponse, IngestRequest, IngestResponse,
-    ItemDetail, ListItemsQuery, ListItemsResponse, MoveRequest, MoveResponse, PinRequest,
-    PinResponse, ProtocolError, SearchQuery, SearchResponse, SimilarFileRequest, SimilarQuery,
-    SseEvent, StatusResponse, UndoRequest, UndoResponse,
+    ApiError, DryRunResponse, ErrorCode, GpuActionResponse, InboxRequest, InboxResponse,
+    IngestRequest, IngestResponse, ItemDetail, ListItemsQuery, ListItemsResponse, MoveRequest,
+    MoveResponse, PinRequest, PinResponse, ProtocolError, SearchQuery, SearchResponse,
+    SimilarFileRequest, SimilarQuery, SseEvent, StatusResponse, UndoRequest, UndoResponse,
 };
 use http::{Method, Request, StatusCode, header};
 use http_body_util::{BodyExt, Full};
@@ -199,6 +199,12 @@ impl CasierClient {
     pub async fn get_item(&self, id: Uuid) -> Result<ItemDetail, CliError> {
         let target = format!("/v1/items/{id}");
         self.request_json::<(), _>(Method::GET, &target, None).await
+    }
+
+    /// Sends `POST /v1/inbox` to capture a link, note, or calendar event.
+    pub async fn inbox_add(&self, req: &InboxRequest) -> Result<InboxResponse, CliError> {
+        self.request_json(Method::POST, "/v1/inbox", Some(req))
+            .await
     }
 
     /// Sends `POST /v1/ingest`.

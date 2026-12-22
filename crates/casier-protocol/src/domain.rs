@@ -242,6 +242,9 @@ pub struct Item {
     pub ai_confidence: Option<f32>,
     /// Whether the item is pinned (exempt from automatic reorganization).
     pub pinned: bool,
+    /// Optional unidirectional Markdown mirror path stored in `items.mirror_md_path` (v2).
+    #[serde(default)]
+    pub mirror_md_path: Option<String>,
     /// Arbitrary extensible JSON metadata blob stored in `metadata_json`.
     pub metadata_json: serde_json::Value,
     /// Unix epoch timestamp in seconds when created.

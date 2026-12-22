@@ -8,16 +8,19 @@ use std::time::Duration;
 use bytes::Bytes;
 use casier_core::ai::{LazyCpuAiManager, MockTextEmbedder, MockVisualEmbedder};
 use casier_core::db::Database;
+use casier_core::db::repos::events as event_repo;
 use casier_core::db::repos::feedback as feedback_repo;
 use casier_core::db::repos::items as item_repo;
 use casier_core::db::repos::jobs::{EnqueueJob, enqueue as enqueue_job, get_by_item_and_kind};
 use casier_core::fs::guard::SelfWriteGuard;
 use casier_core::gpu::{GpuProcessInfo, GpuSnapshot, MockGpuProbe, MockVlmBackend};
+use casier_core::inbox::{MockNotifier, MockResponse, MockUrlFetcher};
+use casier_core::watch::{LibraryReconciler, ReconcileEvent, ReconcileOutcome, WatchConfig};
 use casier_protocol::api::{
-    ApiError, DryRunResponse, GpuActionResponse, IngestRequest, IngestResponse, ItemDetail,
-    ListItemsResponse, ModelStatusResponse, MoveRequest, MoveResponse, PinRequest, PinResponse,
-    SearchMatchSource, SearchResponse, SimilarFileRequest, SimilarQuery, StatusResponse,
-    UndoRequest, UndoResponse,
+    ApiError, DryRunResponse, EventInput, GpuActionResponse, InboxRequest, InboxResponse,
+    IngestRequest, IngestResponse, ItemDetail, ListItemsResponse, ModelStatusResponse, MoveRequest,
+    MoveResponse, PinRequest, PinResponse, SearchMatchSource, SearchResponse, SimilarFileRequest,
+    SimilarQuery, StatusResponse, UndoRequest, UndoResponse,
 };
 use casier_protocol::config::CasierConfig;
 use casier_protocol::domain::{
@@ -25,8 +28,9 @@ use casier_protocol::domain::{
 };
 use casierd::{
     AppState, DaemonError, bind_uds_exclusively, build_http_router, build_router,
-    gpu_worker::spawn_gpu_vlm_worker, load_or_create_api_token, now_unix_secs,
-    worker::process_next_cpu_job,
+    gpu_worker::spawn_gpu_vlm_worker,
+    load_or_create_api_token, now_unix_secs,
+    worker::{process_due_reminders, process_next_cpu_job},
 };
 use http::{Method, Request, StatusCode, header};
 use http_body_util::{BodyExt, Full};
@@ -591,6 +595,7 @@ fn seed_text_item(state: &AppState, kind: ItemKind, title: &str, body: &str) -> 
         category_slug: None,
         ai_confidence: None,
         pinned: false,
+        mirror_md_path: None,
         metadata_json: serde_json::json!({}),
         created_at: now,
         updated_at: now,
@@ -1344,4 +1349,290 @@ async fn move_records_feedback_embed_and_vlm_receives_few_shot_example() {
     let _ = shutdown_tx.send(true);
     let _ = worker.await;
     let _ = server.await;
+}
+
+async fn post_inbox_json(sock_path: &Path, req: &InboxRequest) -> InboxResponse {
+    let payload = serde_json::to_vec(req).expect("serialize inbox request");
+    let (status, body) = uds_request(
+        sock_path,
+        Method::POST,
+        "/v1/inbox",
+        Some(Bytes::from(payload)),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "unexpected /v1/inbox response: {}",
+        String::from_utf8_lossy(&body)
+    );
+    parse_json(&body)
+}
+
+fn build_inbox_mock_fetcher() -> Arc<MockUrlFetcher> {
+    let fetcher = Arc::new(MockUrlFetcher::new());
+    fetcher.insert(
+        "https://api.github.com/repos/rust-lang/rust",
+        MockResponse::json(
+            r#"{"full_name":"rust-lang/rust","description":"Empowering everyone to build reliable software","stargazers_count":100000,"language":"Rust","topics":["systems","compiler"]}"#,
+        ),
+    );
+    fetcher.insert(
+        "https://api.github.com/repos/rust-lang/rust/readme",
+        MockResponse::json(
+            r#"{"encoding":"base64","content":"IyBSdXN0IENvbXBpbGVyCkEgcmVsaWFibGUgc3lzdGVtcyBwcm9ncmFtbWluZyBsYW5ndWFnZS4="}"#,
+        ),
+    );
+    fetcher.insert(
+        "https://example.org/rust-ownership",
+        MockResponse::html(
+            "<html><head><title>Rust Ownership Guide</title></head><body><article><h1>Rust Ownership</h1><p>Rust guarantees memory safety with its borrow checker and reliable compiler.</p></article></body></html>",
+        ),
+    );
+    fetcher
+}
+
+fn simple_link_req(url: &str, tags: Vec<String>) -> InboxRequest {
+    InboxRequest {
+        kind: ItemKind::Link,
+        title: None,
+        body_text: String::new(),
+        origin_url: Some(url.to_owned()),
+        tags,
+        category_slug: None,
+        event: None,
+    }
+}
+
+#[tokio::test]
+async fn inbox_captures_github_article_and_related_note_with_md_mirror() {
+    let dir = TempDir::new().expect("tempdir");
+    let mut config = test_config(dir.path());
+    config.inbox.relation_min_score = 0.0;
+    let sock_path = config.server.uds_path.clone();
+
+    let mocks = Arc::new(LazyCpuAiManager::with_mocks(
+        None,
+        Some(Arc::new(MockTextEmbedder::new())),
+    ));
+    let (base, shutdown_tx) = test_state(config, None);
+    let state = base
+        .with_cpu_ai(mocks)
+        .with_url_fetcher(build_inbox_mock_fetcher());
+    let (listener, _uds_guard) = bind_uds_exclusively(&sock_path).expect("bind uds");
+    let router = build_router(state.clone());
+    let mut serve_shutdown = state.shutdown_rx.clone();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, router)
+            .with_graceful_shutdown(async move {
+                let _ = serve_shutdown.wait_for(|v| *v).await;
+            })
+            .await;
+    });
+
+    let mut sse_rx = state.events_tx.subscribe();
+
+    let gh_resp = post_inbox_json(
+        &sock_path,
+        &simple_link_req(
+            "https://github.com/rust-lang/rust?utm_source=test",
+            vec!["bookmark".to_owned()],
+        ),
+    )
+    .await;
+    assert_eq!(gh_resp.item.item.kind, ItemKind::Link);
+    assert!(gh_resp.item.file.is_none());
+    let gh_md = gh_resp
+        .item
+        .item
+        .mirror_md_path
+        .as_deref()
+        .expect("mirror_md_path set on item");
+    assert!(Path::new(gh_md).is_file());
+    assert!(
+        fs::read_to_string(gh_md)
+            .expect("read md")
+            .starts_with("---\n")
+    );
+
+    let article_resp = post_inbox_json(
+        &sock_path,
+        &simple_link_req("https://example.org/rust-ownership", Vec::new()),
+    )
+    .await;
+    assert!(article_resp.item.file.is_none());
+    assert_ne!(article_resp.related.len(), 0);
+    assert!(
+        article_resp
+            .related
+            .iter()
+            .any(|rel| rel.item_id == gh_resp.item.item.id)
+    );
+
+    let note_resp = post_inbox_json(
+        &sock_path,
+        &InboxRequest {
+            kind: ItemKind::Note,
+            title: Some("Rust compiler study".to_owned()),
+            body_text: "Notes about Rust borrow checker and reliable compiler design.".to_owned(),
+            origin_url: None,
+            tags: vec!["study".to_owned()],
+            category_slug: None,
+            event: None,
+        },
+    )
+    .await;
+    assert!(note_resp.item.file.is_none());
+    assert_ne!(note_resp.related.len(), 0);
+    let note_md = note_resp
+        .item
+        .item
+        .mirror_md_path
+        .as_deref()
+        .expect("note mirror_md_path");
+    assert!(
+        fs::read_to_string(note_md)
+            .expect("read note md")
+            .contains("## Related")
+    );
+
+    let mut saw_updated = false;
+    while let Ok(ev) = sse_rx.try_recv() {
+        if matches!(
+            ev,
+            casier_protocol::api::SseEvent::ItemUpdated { item_id, .. }
+                if item_id == gh_resp.item.item.id
+        ) {
+            saw_updated = true;
+        }
+    }
+    assert!(saw_updated, "expected ItemUpdated SSE event for inbox item");
+
+    let _ = shutdown_tx.send(true);
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn inbox_event_exports_ics_and_reminder_dedups_and_retries_headless() {
+    let dir = TempDir::new().expect("tempdir");
+    let config = test_config(dir.path());
+    let sock_path = config.server.uds_path.clone();
+    let notifier = Arc::new(MockNotifier::unavailable());
+
+    let (base, shutdown_tx) = test_state(config, None);
+    let state = base.with_notifier(notifier.clone());
+    let (listener, _uds_guard) = bind_uds_exclusively(&sock_path).expect("bind uds");
+    let router = build_router(state.clone());
+    let mut serve_shutdown = state.shutdown_rx.clone();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, router)
+            .with_graceful_shutdown(async move {
+                let _ = serve_shutdown.wait_for(|v| *v).await;
+            })
+            .await;
+    });
+
+    let due_ts = now_unix_secs().saturating_sub(60);
+    let ev_resp = post_inbox_json(
+        &sock_path,
+        &InboxRequest {
+            kind: ItemKind::Event,
+            title: Some("Consulta odontologica".to_owned()),
+            body_text: "Consulta odontologica na clinica central".to_owned(),
+            origin_url: None,
+            tags: vec!["saude".to_owned()],
+            category_slug: None,
+            event: Some(EventInput {
+                dtstart_utc: due_ts,
+                dtend_utc: Some(due_ts + 3600),
+                timezone: "America/Sao_Paulo".to_owned(),
+                all_day: false,
+                location: Some("Clinica Central".to_owned()),
+                rrule: None,
+            }),
+        },
+    )
+    .await;
+    let ev_id = ev_resp.item.item.id;
+    assert!(ev_resp.item.file.is_none());
+    let ics_path = ev_resp.event_exported.expect("exported .ics path");
+    assert!(ics_path.is_file());
+    let ics_raw = fs::read_to_string(&ics_path).expect("read .ics");
+    assert!(ics_raw.contains("BEGIN:VCALENDAR\r\n"));
+    assert!(ics_raw.contains("BEGIN:VEVENT\r\n"));
+
+    // Headless unavailable notifier MUST leave reminded_at = None for retry.
+    assert_eq!(process_due_reminders(&state).await, 0);
+    assert_eq!(notifier.recorded().len(), 0);
+    let before = {
+        let db = state.db.lock().expect("lock db");
+        event_repo::get(db.conn(), ev_id)
+            .expect("get event")
+            .expect("event exists")
+    };
+    assert!(before.reminded_at.is_none());
+
+    // Once notifier becomes available, first tick delivers & persists reminded_at; second tick sends 0.
+    notifier.set_available(true);
+    assert_eq!(process_due_reminders(&state).await, 1);
+    assert_eq!(notifier.recorded().len(), 1);
+    assert_eq!(process_due_reminders(&state).await, 0);
+    assert_eq!(notifier.recorded().len(), 1);
+    let after = {
+        let db = state.db.lock().expect("lock db");
+        event_repo::get(db.conn(), ev_id)
+            .expect("get event")
+            .expect("event exists")
+    };
+    assert!(after.reminded_at.is_some());
+
+    let _ = shutdown_tx.send(true);
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn library_reconciler_ignores_notes_mirror_and_events_ics_subdirs() {
+    let dir = TempDir::new().expect("tempdir");
+    let config = test_config(dir.path());
+    fs::create_dir_all(&config.paths.notes_mirror_dir).expect("mkdir notes");
+    fs::create_dir_all(&config.paths.events_ics_dir).expect("mkdir events");
+    let md_file = config.paths.notes_mirror_dir.join("note__12345678.md");
+    let ics_file = config.paths.events_ics_dir.join("event.ics");
+    fs::write(&md_file, "# mirrored note").expect("write md");
+    fs::write(&ics_file, "BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n").expect("write ics");
+
+    let watch_cfg = WatchConfig::from_casier_config(&config);
+    assert!(
+        watch_cfg
+            .ignored_subdirs
+            .contains(&config.paths.notes_mirror_dir)
+    );
+    assert!(
+        watch_cfg
+            .ignored_subdirs
+            .contains(&config.paths.events_ics_dir)
+    );
+
+    let mut db = Database::open(&config.paths.db_path).expect("open db");
+    let guard = Arc::new(SelfWriteGuard::default());
+    let mut reconciler = LibraryReconciler::new(&watch_cfg, guard);
+    let now = std::time::Instant::now();
+
+    for path in [&md_file, &ics_file] {
+        let outcome = reconciler
+            .handle_event(&mut db, ReconcileEvent::Arrived(path.clone()), now)
+            .expect("handle_event");
+        assert!(matches!(
+            outcome,
+            ReconcileOutcome::Ignored {
+                reason: "ignored_subdir",
+                ..
+            }
+        ));
+    }
+
+    let scan_outcomes = reconciler
+        .reconcile_full_scan(&mut db, now_unix_secs())
+        .expect("full scan");
+    assert_eq!(scan_outcomes, Vec::new());
 }

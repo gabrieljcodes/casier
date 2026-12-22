@@ -67,6 +67,7 @@ fn insert_test_item(
         ai_confidence: Some(0.9),
         pinned: false,
         metadata_json: serde_json::json!({}),
+        mirror_md_path: None,
         created_at: 1_700_000_000,
         updated_at: 1_700_000_000,
     };
