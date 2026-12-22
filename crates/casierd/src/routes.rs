@@ -1,6 +1,6 @@
 use std::convert::Infallible;
 use std::io::ErrorKind;
-use std::path::Path;
+use std::path::{Component, Path};
 use std::sync::PoisonError;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -17,6 +17,7 @@ use casier_core::ai::f32_to_f16_le_bytes;
 use casier_core::db::repos::items::{ItemCursor, ItemListFilter};
 use casier_core::db::repos::{files, items, tags};
 use casier_core::extract::thumb::load_bounded_image;
+use casier_core::fs::naming::validate_within_root;
 use casier_core::fs::pipeline::{IngestOptions, OrganizerService, build_item_detail};
 use casier_core::inbox::{extract_url, persist_inbox_item, resolve_inbox_url};
 use casier_core::models::list_model_status;
@@ -55,6 +56,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/gpu/drain", post(gpu_drain))
         .route("/v1/gpu/evict", post(gpu_evict))
         .route("/v1/models", get(get_models))
+        .route("/v1/thumbs/{id}", get(get_thumb))
         .route("/v1/inbox", post(capture_inbox))
         .route("/v1/items", get(list_items))
         .route("/v1/items/{id}", get(get_item))
@@ -471,6 +473,83 @@ async fn get_models(
         .await
         .map_err(|err| HttpApiError::internal(format!("worker task panicked: {err}")))?;
     Ok(Json(ModelStatusResponse { models }))
+}
+
+async fn get_thumb(
+    State(state): State<AppState>,
+    AxumPath(raw_id): AxumPath<String>,
+) -> Result<Response, HttpApiError> {
+    let id = parse_uuid_param(&raw_id)?;
+    let thumb_key = run_db(&state, move |db| {
+        let entry = files::get(db.conn(), id)?;
+        Ok(entry.and_then(|file| file.thumb_key))
+    })
+    .await?
+    .filter(|key| !key.trim().is_empty())
+    .ok_or_else(|| HttpApiError::not_found(format!("thumbnail for item {id} not found")))?;
+
+    if !is_safe_thumb_key(&thumb_key) {
+        return Err(HttpApiError::new(
+            StatusCode::BAD_REQUEST,
+            ErrorCode::ValidationFailed,
+            "invalid thumbnail key path",
+        ));
+    }
+
+    let thumbs_root = state.config.paths.cache_dir.join("thumbs");
+    let candidate = thumbs_root.join(&thumb_key);
+    let bytes = tokio::task::spawn_blocking(move || {
+        let contained = validate_within_root(&candidate, &thumbs_root)?;
+        let meta = match std::fs::metadata(&contained) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                return Err(CoreError::NotFound(format!(
+                    "thumbnail file `{thumb_key}` not found"
+                )));
+            }
+            Err(err) => return Err(CoreError::Io(err)),
+        };
+        if !meta.file_type().is_file() {
+            return Err(CoreError::SecurityViolation(
+                "thumbnail path is not a regular file".to_owned(),
+            ));
+        }
+        std::fs::read(&contained).map_err(CoreError::Io)
+    })
+    .await
+    .map_err(|err| HttpApiError::internal(format!("worker task panicked: {err}")))?
+    .map_err(HttpApiError::from)?;
+
+    let response = (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "image/webp"),
+            (header::CACHE_CONTROL, "private, max-age=3600"),
+        ],
+        bytes,
+    )
+        .into_response();
+    Ok(response)
+}
+
+fn is_safe_thumb_key(key: &str) -> bool {
+    if key.is_empty() || key.contains('\0') || key.contains('\\') || key.starts_with('/') {
+        return false;
+    }
+    let path = Path::new(key);
+    let mut has_normal = false;
+    for component in path.components() {
+        match component {
+            Component::Normal(_) => has_normal = true,
+            Component::ParentDir
+            | Component::CurDir
+            | Component::RootDir
+            | Component::Prefix(_) => {
+                return false;
+            }
+        }
+    }
+    has_normal
 }
 
 async fn gpu_drain(State(state): State<AppState>) -> Json<GpuActionResponse> {

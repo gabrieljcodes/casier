@@ -6,9 +6,9 @@ pub mod config_cmd;
 pub mod format;
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use casier_protocol::{InboxRequest, ItemKind};
+use casier_protocol::{InboxRequest, ItemDetail, ItemKind};
 
 use crate::cli::AddArgs;
 use crate::client::CliError;
@@ -63,4 +63,28 @@ pub fn resolve_ingest_path(path: &Path) -> Result<String, CliError> {
         reason: "path is not valid UTF-8".to_owned(),
     })?;
     Ok(raw.to_owned())
+}
+
+/// Selects the best local path to reveal for an item detail.
+///
+/// Preference order: `file.current_path`, then `item.mirror_md_path`, then
+/// `event.ics_path`.
+pub fn select_reveal_path(detail: &ItemDetail) -> Option<PathBuf> {
+    if let Some(ref file) = detail.file
+        && !file.current_path.trim().is_empty()
+    {
+        return Some(PathBuf::from(&file.current_path));
+    }
+    if let Some(ref mirror) = detail.item.mirror_md_path
+        && !mirror.trim().is_empty()
+    {
+        return Some(PathBuf::from(mirror));
+    }
+    if let Some(ref event) = detail.event
+        && let Some(ref ics) = event.ics_path
+        && !ics.trim().is_empty()
+    {
+        return Some(PathBuf::from(ics));
+    }
+    None
 }

@@ -6,12 +6,14 @@ pub mod error;
 pub mod gpu_worker;
 pub mod routes;
 pub mod state;
+pub mod systemd;
 pub mod uds;
 pub mod worker;
 
 use std::net::SocketAddr;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use casier_core::db::Database;
 use casier_core::db::repos::jobs;
@@ -86,6 +88,8 @@ pub async fn run_daemon(config: CasierConfig) -> Result<(), DaemonError> {
     signal_task.abort();
     res
 }
+
+const WORKER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Starts `casierd`, binding the Unix Domain Socket (`0600`), opening SQLite,
 /// requeuing stale running jobs, optionally binding loopback HTTP with Bearer auth,
@@ -177,23 +181,90 @@ pub async fn run_daemon_with_shutdown(
     };
 
     let worker_handles = spawn_background_workers(&state, shutdown_rx.clone());
+    systemd::notify_ready();
+    systemd::notify_status("running");
 
     let uds_shutdown = shutdown_rx;
     let serve_result = axum::serve(uds_listener, uds_router)
-        .with_graceful_shutdown(wait_watch_true(uds_shutdown))
+        .with_graceful_shutdown(async move {
+            wait_watch_true(uds_shutdown).await;
+            systemd::notify_stopping();
+        })
         .await;
 
+    // Explicit shutdown order:
+    // 1. STOPPING=1 already emitted when shutdown triggered.
+    // 2. Join background workers with bounded timeout.
     state.set_watcher_active(false);
-    for handle in worker_handles {
-        let _ = handle.await;
-    }
+    join_tasks_with_timeout(worker_handles, "background worker").await;
+    // 3. Evict managed llama-server subprocess to 0 MiB VRAM.
     state.shutdown_gpu_supervisor(None).await;
     if let Some(http_handle) = http_server {
-        let _ = http_handle.await;
+        join_tasks_with_timeout(vec![http_handle], "HTTP server").await;
     }
+    // 4. Truncate SQLite WAL checkpoint cleanly before releasing the socket.
+    checkpoint_wal_on_shutdown(&state).await;
+    // 5. Release inode-verified Unix domain socket guard.
     drop(uds_guard);
 
     serve_result.map_err(DaemonError::Io)
+}
+
+async fn join_tasks_with_timeout(handles: Vec<tokio::task::JoinHandle<()>>, label: &str) {
+    let deadline = tokio::time::Instant::now() + WORKER_SHUTDOWN_TIMEOUT;
+    for mut handle in handles {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            tracing::warn!(
+                task = label,
+                "aborting task after graceful shutdown timeout"
+            );
+            handle.abort();
+            let _ = handle.await;
+            continue;
+        }
+        if tokio::time::timeout(remaining, &mut handle).await.is_err() {
+            tracing::warn!(
+                task = label,
+                "aborting task after graceful shutdown timeout"
+            );
+            handle.abort();
+            let _ = handle.await;
+        }
+    }
+}
+
+async fn checkpoint_wal_on_shutdown(state: &AppState) {
+    let db = state.db.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let guard = db.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.wal_checkpoint_truncate()
+    })
+    .await;
+    match res {
+        Ok(Ok((busy, log_frames, checkpointed))) => {
+            if busy != 0 {
+                tracing::warn!(
+                    busy,
+                    log_frames,
+                    checkpointed,
+                    "SQLite WAL checkpoint completed with busy pages"
+                );
+            } else {
+                tracing::info!(
+                    log_frames,
+                    checkpointed,
+                    "completed SQLite WAL truncate checkpoint on shutdown"
+                );
+            }
+        }
+        Ok(Err(err)) => {
+            tracing::warn!(error = %err, "failed to run SQLite WAL checkpoint on shutdown");
+        }
+        Err(join_err) => {
+            tracing::error!(error = %join_err, "SQLite WAL checkpoint task panicked");
+        }
+    }
 }
 
 async fn wait_watch_true(mut rx: watch::Receiver<bool>) {

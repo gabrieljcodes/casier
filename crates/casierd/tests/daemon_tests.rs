@@ -10,6 +10,7 @@ use casier_core::ai::{LazyCpuAiManager, MockTextEmbedder, MockVisualEmbedder};
 use casier_core::db::Database;
 use casier_core::db::repos::events as event_repo;
 use casier_core::db::repos::feedback as feedback_repo;
+use casier_core::db::repos::files as file_repo;
 use casier_core::db::repos::items as item_repo;
 use casier_core::db::repos::jobs::{EnqueueJob, enqueue as enqueue_job, get_by_item_and_kind};
 use casier_core::fs::guard::SelfWriteGuard;
@@ -29,7 +30,7 @@ use casier_protocol::domain::{
 use casierd::{
     AppState, DaemonError, bind_uds_exclusively, build_http_router, build_router,
     gpu_worker::spawn_gpu_vlm_worker,
-    load_or_create_api_token, now_unix_secs,
+    load_or_create_api_token, now_unix_secs, systemd,
     worker::{process_due_reminders, process_next_cpu_job},
 };
 use http::{Method, Request, StatusCode, header};
@@ -1635,4 +1636,163 @@ async fn library_reconciler_ignores_notes_mirror_and_events_ics_subdirs() {
         .reconcile_full_scan(&mut db, now_unix_secs())
         .expect("full scan");
     assert_eq!(scan_outcomes, Vec::new());
+}
+
+async fn uds_request_full(
+    sock_path: &Path,
+    method: Method,
+    uri: &str,
+) -> (StatusCode, http::HeaderMap, Bytes) {
+    let stream = UnixStream::connect(sock_path).await.expect("connect uds");
+    let io = TokioIo::new(stream);
+    let (mut sender, conn) = http1::handshake(io).await.expect("http1 handshake");
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+
+    let req = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header(header::HOST, "localhost")
+        .body(Full::new(Bytes::new()))
+        .expect("build request");
+    let resp = sender.send_request(req).await.expect("send request");
+    let status = resp.status();
+    let headers = resp.headers().clone();
+    let collected = resp.into_body().collect().await.expect("collect body");
+    (status, headers, collected.to_bytes())
+}
+
+#[tokio::test]
+async fn thumbs_endpoint_serves_webp_and_rejects_traversal_and_missing() {
+    let dir = TempDir::new().expect("tempdir");
+    let config = test_config(dir.path());
+    let sock_path = config.server.uds_path.clone();
+    let thumbs_dir = config.paths.cache_dir.join("thumbs/ab");
+    fs::create_dir_all(&thumbs_dir).expect("mkdir thumbs");
+    let webp_bytes = b"RIFF\x1a\x00\x00\x00WEBPVP8 \x0e\x00\x00\x00dummy-webp";
+    fs::write(thumbs_dir.join("abcdef.webp"), webp_bytes).expect("write webp");
+    fs::write(dir.path().join("secret.txt"), b"top-secret").expect("write secret");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(
+        dir.path().join("secret.txt"),
+        thumbs_dir.join("escape.webp"),
+    )
+    .expect("create escape symlink");
+
+    let sample_file = config.paths.downloads_dir.join("sample.pdf");
+    fs::write(&sample_file, b"%PDF-1.7\n1 0 obj<<>>endobj\n%%EOF\n").expect("write pdf");
+
+    let (state, shutdown_tx) = test_state(config, None);
+    let (listener, _uds_guard) = bind_uds_exclusively(&sock_path).expect("bind uds");
+    let router = build_router(state.clone());
+    let mut serve_shutdown = state.shutdown_rx.clone();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, router)
+            .with_graceful_shutdown(async move {
+                let _ = serve_shutdown.wait_for(|v| *v).await;
+            })
+            .await;
+    });
+
+    let item_id = ingest_via_uds(&sock_path, &sample_file).await.item.item.id;
+    let uri = format!("/v1/thumbs/{item_id}");
+
+    // 1. Missing thumb_key -> 404
+    let (status, _, _) = uds_request_full(&sock_path, Method::GET, &uri).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // 2. Valid thumb_key -> 200 image/webp with exact bytes
+    {
+        let db = state.db.lock().expect("lock db");
+        file_repo::update_extraction_metadata(db.conn(), item_id, Some("ab/abcdef.webp"), None)
+            .expect("set valid thumb_key");
+    }
+    let (status, headers, body) = uds_request_full(&sock_path, Method::GET, &uri).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        headers
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some("image/webp")
+    );
+    assert_eq!(
+        headers
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("private, max-age=3600")
+    );
+    assert_eq!(&body[..], webp_bytes);
+
+    // 3. Traversal and symlink escape keys -> 400
+    for bad_key in [
+        "../../secret.txt",
+        "/etc/passwd",
+        "ab\\abcdef.webp",
+        "ab/escape.webp",
+    ] {
+        {
+            let db = state.db.lock().expect("lock db");
+            db.conn()
+                .execute(
+                    "UPDATE file_entries SET thumb_key = ?1 WHERE item_id = ?2",
+                    (bad_key, item_id.to_string()),
+                )
+                .expect("set bad thumb_key");
+        }
+        let (bad_status, _, bad_body) = uds_request_full(&sock_path, Method::GET, &uri).await;
+        assert_eq!(
+            bad_status,
+            StatusCode::BAD_REQUEST,
+            "expected 400 for thumb_key `{bad_key}`"
+        );
+        let _: ApiError = parse_json(&bad_body);
+    }
+
+    // 4. Invalid UUID -> 400
+    let (inv_status, _, _) =
+        uds_request_full(&sock_path, Method::GET, "/v1/thumbs/not-a-uuid").await;
+    assert_eq!(inv_status, StatusCode::BAD_REQUEST);
+
+    let _ = shutdown_tx.send(true);
+    let _ = server.await;
+}
+
+#[test]
+fn systemd_notify_to_socket_sends_ready_and_stopping() {
+    use std::os::unix::net::UnixDatagram;
+
+    let dir = TempDir::new().expect("tempdir");
+    let sock_path = dir.path().join("notify.sock");
+    let receiver = UnixDatagram::bind(&sock_path).expect("bind notify datagram");
+    receiver
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .expect("set timeout");
+
+    let sock_str = sock_path.to_str().expect("utf8 socket path");
+    systemd::notify_to_socket(sock_str, "READY=1").expect("send READY=1");
+    systemd::notify_to_socket(sock_str, "STOPPING=1").expect("send STOPPING=1");
+
+    let mut buf = [0_u8; 64];
+    let n1 = receiver.recv(&mut buf).expect("recv READY=1");
+    assert_eq!(&buf[..n1], b"READY=1");
+    let n2 = receiver.recv(&mut buf).expect("recv STOPPING=1");
+    assert_eq!(&buf[..n2], b"STOPPING=1");
+
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::linux::net::SocketAddrExt;
+        use std::os::unix::net::SocketAddr;
+
+        let abs_name = format!("casier-notify-test-{}", uuid::Uuid::now_v7());
+        let abs_addr = SocketAddr::from_abstract_name(abs_name.as_bytes()).expect("abstract addr");
+        let abs_rx = UnixDatagram::bind_addr(&abs_addr).expect("bind abstract socket");
+        abs_rx
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("set timeout");
+        let spec = format!("@{abs_name}");
+        systemd::notify_to_socket(&spec, "READY=1").expect("send abstract READY=1");
+        let n3 = abs_rx.recv(&mut buf).expect("recv abstract READY=1");
+        assert_eq!(&buf[..n3], b"READY=1");
+    }
 }

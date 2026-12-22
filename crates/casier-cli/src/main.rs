@@ -4,9 +4,18 @@ use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use casier_cli::cli::{Cli, Command, ConfigCommand, GpuCommand, ModelsCommand, SimilarArgs};
+use casier_cli::cli::{
+    Cli, Command, ConfigCommand, GpuCommand, ModelsCommand, SimilarArgs, ThunarCommand,
+};
 use casier_cli::client::{CasierClient, CliError};
-use casier_cli::{build_inbox_request, config_cmd, format, resolve_ingest_path};
+use casier_cli::{
+    build_inbox_request, config_cmd, format, resolve_ingest_path, select_reveal_path,
+};
+use casier_core::desktop::reveal::{FileRevealer, RevealOutcome, ZbusFileRevealer};
+use casier_core::desktop::thunar::{
+    default_uca_path, install_thunar_actions, uninstall_thunar_actions,
+};
+use casier_core::doctor::{RealDoctorEnv, run_doctor};
 use casier_core::models::{PullProgress, PullStatus, list_model_status, pull_models};
 use casier_protocol::{
     ApiError, ErrorCode, IngestRequest, ItemStatus, ListItemsQuery, ModelStatusResponse,
@@ -23,7 +32,7 @@ async fn main() -> ExitCode {
     let json_output = cli.json;
 
     match run(cli).await {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(code) => code,
         Err(err) => {
             if json_output {
                 let api_err = match &err {
@@ -47,25 +56,45 @@ async fn main() -> ExitCode {
     }
 }
 
-async fn run(cli: Cli) -> Result<(), CliError> {
+async fn run(cli: Cli) -> Result<ExitCode, CliError> {
     let config_path = config_cmd::resolve_config_path(cli.config.as_deref())?;
 
     if let Command::Config(config_args) = cli.command {
-        return run_config_command(&config_path, &config_args.command, cli.json);
+        run_config_command(&config_path, &config_args.command, cli.json)?;
+        return Ok(ExitCode::SUCCESS);
     }
 
     let (config, _) = config_cmd::load_config_or_default(&config_path)?;
-    if let Command::Models(models_args) = cli.command {
-        return run_models_command(&config, models_args.command, cli.json).await;
+    match cli.command {
+        Command::Models(models_args) => {
+            run_models_command(&config, models_args.command, cli.json).await?;
+            return Ok(ExitCode::SUCCESS);
+        }
+        Command::Thunar(thunar_args) => {
+            run_thunar_command(&thunar_args.command, cli.json)?;
+            return Ok(ExitCode::SUCCESS);
+        }
+        Command::Doctor => {
+            return run_doctor_command(&config, &config_path, cli.json).await;
+        }
+        _ => {}
     }
 
     let socket_path = config_cmd::resolve_socket_path(cli.socket.as_deref(), &config)?;
     let client = CasierClient::new(socket_path);
+    run_client_command(&client, cli.command, cli.json).await?;
+    Ok(ExitCode::SUCCESS)
+}
 
-    match cli.command {
+async fn run_client_command(
+    client: &CasierClient,
+    command: Command,
+    json_output: bool,
+) -> Result<(), CliError> {
+    match command {
         Command::Status => {
             let status = client.status().await?;
-            emit(&status, cli.json, format::format_status)
+            emit(&status, json_output, format::format_status)
         }
         Command::Search(args) => {
             let query = SearchQuery {
@@ -79,9 +108,9 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                 cursor: None,
             };
             let resp = client.search(&query).await?;
-            emit(&resp, cli.json, format::format_search)
+            emit(&resp, json_output, format::format_search)
         }
-        Command::Similar(args) => run_similar(&client, args, cli.json).await,
+        Command::Similar(args) => run_similar(client, args, json_output).await,
         Command::List(args) => {
             let query = ListItemsQuery {
                 kind: args.kind.map(Into::into),
@@ -92,12 +121,12 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                 cursor: None,
             };
             let resp = client.list_items(&query).await?;
-            emit(&resp, cli.json, format::format_item_list)
+            emit(&resp, json_output, format::format_item_list)
         }
-        Command::Review(args) => run_review(&client, args.limit, cli.json).await,
+        Command::Review(args) => run_review(client, args.limit, json_output).await,
         Command::Show { id } => {
             let detail = client.get_item(id).await?;
-            emit(&detail, cli.json, format::format_item_detail)
+            emit(&detail, json_output, format::format_item_detail)
         }
         Command::Ingest(args) => {
             let path = resolve_ingest_path(&args.path)?;
@@ -112,16 +141,16 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                 dry_run: args.dry_run,
             };
             let resp = client.ingest(&req).await?;
-            emit(&resp, cli.json, format::format_ingest)
+            emit(&resp, json_output, format::format_ingest)
         }
         Command::Add(args) => {
             let req = build_inbox_request(&args);
             let resp = client.inbox_add(&req).await?;
-            emit(&resp, cli.json, format::format_inbox_response)
+            emit(&resp, json_output, format::format_inbox_response)
         }
         Command::DryRun => {
             let resp = client.dry_run().await?;
-            emit(&resp, cli.json, format::format_dry_run)
+            emit(&resp, json_output, format::format_dry_run)
         }
         Command::Move(args) => {
             let req = MoveRequest {
@@ -130,24 +159,103 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                 reason: None,
             };
             let resp = client.move_item(args.id, &req).await?;
-            emit(&resp, cli.json, format::format_move)
+            emit(&resp, json_output, format::format_move)
         }
         Command::Pin { id } => {
             let resp = client.set_pin(id, true).await?;
-            emit(&resp, cli.json, format::format_pin)
+            emit(&resp, json_output, format::format_pin)
         }
         Command::Unpin { id } => {
             let resp = client.set_pin(id, false).await?;
-            emit(&resp, cli.json, format::format_pin)
+            emit(&resp, json_output, format::format_pin)
         }
         Command::Undo { target } => {
-            let resp = execute_undo(&client, &target).await?;
-            emit(&resp, cli.json, format::format_undo)
+            let resp = execute_undo(client, &target).await?;
+            emit(&resp, json_output, format::format_undo)
         }
-        Command::WatchEvents => run_watch_events(&client, cli.json).await,
-        Command::Gpu(gpu_args) => run_gpu_command(&client, &gpu_args.command, cli.json).await,
-        Command::Config(_) | Command::Models(_) => unreachable!("handled above"),
+        Command::WatchEvents => run_watch_events(client, json_output).await,
+        Command::Gpu(gpu_args) => run_gpu_command(client, &gpu_args.command, json_output).await,
+        Command::Reveal { target } => run_reveal(client, &target, json_output).await,
+        Command::Config(_) | Command::Models(_) | Command::Thunar(_) | Command::Doctor => {
+            unreachable!("handled above")
+        }
     }
+}
+
+async fn run_reveal(
+    client: &CasierClient,
+    target: &str,
+    json_output: bool,
+) -> Result<(), CliError> {
+    let path = if let Ok(id) = Uuid::parse_str(target) {
+        let detail = client.get_item(id).await?;
+        select_reveal_path(&detail).ok_or(CliError::NoRevealPath { id })?
+    } else {
+        PathBuf::from(resolve_ingest_path(&PathBuf::from(target))?)
+    };
+
+    let outcome = ZbusFileRevealer::new().reveal(&path).await?;
+    if json_output {
+        let payload = match outcome {
+            RevealOutcome::Shown { path, uri } => serde_json::json!({
+                "status": "shown",
+                "path": path,
+                "uri": uri,
+            }),
+            RevealOutcome::Unavailable { path, reason } => serde_json::json!({
+                "status": "unavailable",
+                "path": path,
+                "reason": reason,
+            }),
+        };
+        print_json(&payload)?;
+    } else {
+        println!("{}", format::format_reveal_outcome(&outcome));
+    }
+    Ok(())
+}
+
+fn run_thunar_command(command: &ThunarCommand, json_output: bool) -> Result<(), CliError> {
+    let result = match command {
+        ThunarCommand::InstallActions {
+            uca_path,
+            bin,
+            dry_run,
+        } => {
+            let resolved_uca = match uca_path {
+                Some(path) => expand_path(path)?,
+                None => default_uca_path(),
+            };
+            let resolved_bin = match bin {
+                Some(path) => expand_path(path)?,
+                None => std::env::current_exe().unwrap_or_else(|_| PathBuf::from("casier")),
+            };
+            install_thunar_actions(&resolved_uca, &resolved_bin, *dry_run)?
+        }
+        ThunarCommand::UninstallActions { uca_path, dry_run } => {
+            let resolved_uca = match uca_path {
+                Some(path) => expand_path(path)?,
+                None => default_uca_path(),
+            };
+            uninstall_thunar_actions(&resolved_uca, *dry_run)?
+        }
+    };
+    emit(&result, json_output, format::format_thunar_result)
+}
+
+async fn run_doctor_command(
+    config: &casier_protocol::CasierConfig,
+    config_path: &std::path::Path,
+    json_output: bool,
+) -> Result<ExitCode, CliError> {
+    let cfg = config.clone();
+    let cfg_path = config_path.to_path_buf();
+    let report = tokio::task::spawn_blocking(move || run_doctor(&cfg, &cfg_path, &RealDoctorEnv))
+        .await
+        .map_err(|err| CliError::TaskJoin(err.to_string()))?;
+    emit(&report, json_output, format::format_doctor_report)?;
+    let code = u8::try_from(report.exit_code).unwrap_or(1);
+    Ok(ExitCode::from(code))
 }
 
 async fn run_gpu_command(

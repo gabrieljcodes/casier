@@ -5,16 +5,17 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 use casier_protocol::{
-    ApiError, CasierConfig, CpuRuntimeStatus, DryRunAction, DryRunResponse, ErrorCode, EventEntry,
-    EventInput, FileEntry, GpuActionResponse, GpuState, GpuTelemetry, InboxRequest, InboxResponse,
-    IngestRequest, IngestResponse, Item, ItemDetail, ItemKind, ItemRelation, ItemStatus,
-    ItemSummary, ItemTag, ItemVectorMeta, Job, JobKind, JobStatus, LedgerOp, LedgerOpKind,
-    ListItemsQuery, ListItemsResponse, ModelKind, ModelStatusEntry, ModelStatusResponse,
-    MoveRequest, MoveResponse, NotesMirrorMode, PinRequest, PinResponse, ProtocolError,
-    RelatedItemSummary, RelationKind, RoutingFeedback, SearchHit, SearchMatchSource, SearchMode,
-    SearchQuery, SearchResponse, SimilarFileRequest, SimilarQuery, SseEvent, StatusResponse, Tag,
-    TagAssignment, TagSource, UndoRequest, UndoResponse, VectorRecord, VectorSpace,
-    default_config_path_with_lookup, default_uds_path_with_lookup, expand_path_with_lookup,
+    ApiError, CasierConfig, CpuRuntimeStatus, DoctorCheck, DoctorReport, DoctorStatus,
+    DryRunAction, DryRunResponse, ErrorCode, EventEntry, EventInput, FileEntry, GpuActionResponse,
+    GpuState, GpuTelemetry, InboxRequest, InboxResponse, IngestRequest, IngestResponse, Item,
+    ItemDetail, ItemKind, ItemRelation, ItemStatus, ItemSummary, ItemTag, ItemVectorMeta, Job,
+    JobKind, JobStatus, LedgerOp, LedgerOpKind, ListItemsQuery, ListItemsResponse, ModelKind,
+    ModelStatusEntry, ModelStatusResponse, MoveRequest, MoveResponse, NotesMirrorMode, PinRequest,
+    PinResponse, ProtocolError, RelatedItemSummary, RelationKind, RoutingFeedback, SearchHit,
+    SearchMatchSource, SearchMode, SearchQuery, SearchResponse, SimilarFileRequest, SimilarQuery,
+    SseEvent, StatusResponse, Tag, TagAssignment, TagSource, ThunarActionMode, ThunarActionResult,
+    UndoRequest, UndoResponse, VectorRecord, VectorSpace, default_config_path_with_lookup,
+    default_uds_path_with_lookup, expand_path_with_lookup,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -132,6 +133,8 @@ fn domain_enum_strings_match_sqlite_checks() {
         &["fts", "visual", "text", "exact", "hybrid"],
     );
     assert_enum_roundtrip(ModelKind::ALL, &["visual", "text", "vlm", "mmproj"]);
+    assert_enum_roundtrip(DoctorStatus::ALL, &["ok", "warn", "fail"]);
+    assert_enum_roundtrip(ThunarActionMode::ALL, &["install", "uninstall"]);
 }
 
 #[test]
@@ -966,5 +969,83 @@ dry_run = false
         related: vec![related],
         event_exported: Some(PathBuf::from("/home/alice/Biblioteca/Compromissos/ev.ics")),
         warnings: vec!["yt-dlp not found; fell back to OpenGraph".to_owned()],
+    });
+}
+
+#[test]
+fn marco5_doctor_and_thunar_dtos_roundtrip() {
+    let ok_report = DoctorReport::from_checks(vec![DoctorCheck {
+        name: "config".to_owned(),
+        status: DoctorStatus::Ok,
+        detail: "valid".to_owned(),
+        hint: None,
+    }]);
+    assert_eq!(ok_report.ok_count, 1);
+    assert_eq!(ok_report.warn_count, 0);
+    assert_eq!(ok_report.fail_count, 0);
+    assert_eq!(ok_report.exit_code, 0);
+    assert_json_roundtrip(&ok_report);
+
+    let warn_report = DoctorReport::from_checks(vec![
+        DoctorCheck {
+            name: "config".to_owned(),
+            status: DoctorStatus::Ok,
+            detail: "valid".to_owned(),
+            hint: None,
+        },
+        DoctorCheck {
+            name: "yt-dlp".to_owned(),
+            status: DoctorStatus::Warn,
+            detail: "missing".to_owned(),
+            hint: Some("install yt-dlp".to_owned()),
+        },
+    ]);
+    assert_eq!(warn_report.ok_count, 1);
+    assert_eq!(warn_report.warn_count, 1);
+    assert_eq!(warn_report.fail_count, 0);
+    assert_eq!(warn_report.exit_code, 2);
+    assert_json_roundtrip(&warn_report);
+
+    let fail_report = DoctorReport::from_checks(vec![
+        DoctorCheck {
+            name: "yt-dlp".to_owned(),
+            status: DoctorStatus::Warn,
+            detail: "missing".to_owned(),
+            hint: None,
+        },
+        DoctorCheck {
+            name: "sqlite".to_owned(),
+            status: DoctorStatus::Fail,
+            detail: "corrupt".to_owned(),
+            hint: Some("restore backup".to_owned()),
+        },
+    ]);
+    assert_eq!(fail_report.ok_count, 0);
+    assert_eq!(fail_report.warn_count, 1);
+    assert_eq!(fail_report.fail_count, 1);
+    assert_eq!(fail_report.exit_code, 1);
+    assert_json_roundtrip(&fail_report);
+
+    assert_json_roundtrip(&ThunarActionResult {
+        mode: ThunarActionMode::Install,
+        uca_path: PathBuf::from("/home/alice/.config/Thunar/uca.xml"),
+        resolved_path: PathBuf::from("/home/alice/.dotfiles/config/Thunar/uca.xml"),
+        followed_symlink: true,
+        backup_path: Some(PathBuf::from(
+            "/home/alice/.dotfiles/config/Thunar/uca.xml.bak.1700000000",
+        )),
+        actions_changed: 3,
+        dry_run: true,
+        xml_preview: Some("<actions/>".to_owned()),
+    });
+    assert_json_roundtrip(&ThunarActionResult {
+        mode: ThunarActionMode::Uninstall,
+        uca_path: PathBuf::from("/home/alice/.config/Thunar/uca.xml"),
+        resolved_path: PathBuf::from("/home/alice/.config/Thunar/uca.xml"),
+        followed_symlink: false,
+        backup_path: None,
+        actions_changed: 0,
+        dry_run: false,
+        xml_preview: None,
     });
 }

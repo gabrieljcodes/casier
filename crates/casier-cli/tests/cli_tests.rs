@@ -4,17 +4,22 @@ use std::path::PathBuf;
 
 use casier_cli::cli::{
     Cli, Command, ConfigCommand, GpuCommand, InboxKindArg, ModelsCommand, SearchModeArg,
-    SimilarModeArg,
+    SimilarModeArg, ThunarCommand,
 };
 use casier_cli::client::{CliError, SseFrame, SseParser, decode_sse_event, encode_query_component};
-use casier_cli::{build_inbox_request, config_cmd, format, resolve_ingest_path};
+use casier_cli::{
+    build_inbox_request, config_cmd, format, resolve_ingest_path, select_reveal_path,
+};
+use casier_core::desktop::reveal::RevealOutcome;
+use casier_core::desktop::thunar::{install_thunar_actions, uninstall_thunar_actions};
 use casier_protocol::{
-    CasierConfig, CpuRuntimeStatus, DryRunAction, DryRunResponse, FileEntry, GpuActionResponse,
-    GpuState, GpuTelemetry, InboxResponse, IngestResponse, Item, ItemDetail, ItemKind, ItemStatus,
-    ItemSummary, LedgerOp, LedgerOpKind, ListItemsResponse, ModelKind, ModelStatusEntry,
-    ModelStatusResponse, MoveResponse, PinResponse, RelatedItemSummary, RelationKind, SearchHit,
-    SearchMatchSource, SearchMode, SearchResponse, SseEvent, StatusResponse, TagAssignment,
-    TagSource, UndoResponse,
+    CasierConfig, CpuRuntimeStatus, DoctorCheck, DoctorReport, DoctorStatus, DryRunAction,
+    DryRunResponse, EventEntry, FileEntry, GpuActionResponse, GpuState, GpuTelemetry,
+    InboxResponse, IngestResponse, Item, ItemDetail, ItemKind, ItemStatus, ItemSummary, LedgerOp,
+    LedgerOpKind, ListItemsResponse, ModelKind, ModelStatusEntry, ModelStatusResponse,
+    MoveResponse, PinResponse, RelatedItemSummary, RelationKind, SearchHit, SearchMatchSource,
+    SearchMode, SearchResponse, SseEvent, StatusResponse, TagAssignment, TagSource,
+    ThunarActionMode, ThunarActionResult, UndoResponse,
 };
 use clap::{CommandFactory, Parser};
 use tempfile::TempDir;
@@ -709,4 +714,205 @@ fn config_init_load_and_path_helpers_work_in_tempdir() {
     assert!(abs.starts_with('/'));
 
     assert_eq!(encode_query_component("a b/c+d"), "a%20b%2Fc%2Bd");
+}
+
+#[test]
+fn cli_parses_reveal_thunar_and_doctor_subcommands() {
+    let reveal = Cli::try_parse_from(["casier", "reveal", "./doc.pdf"]).expect("reveal");
+    match reveal.command {
+        Command::Reveal { target } => assert_eq!(target, "./doc.pdf"),
+        other => panic!("unexpected command: {other:?}"),
+    }
+
+    let install = Cli::try_parse_from([
+        "casier",
+        "thunar",
+        "install-actions",
+        "--uca-path",
+        "/tmp/uca.xml",
+        "--bin",
+        "/usr/local/bin/casier",
+        "--dry-run",
+    ])
+    .expect("thunar install-actions");
+    match install.command {
+        Command::Thunar(args) => match args.command {
+            ThunarCommand::InstallActions {
+                uca_path,
+                bin,
+                dry_run,
+            } => {
+                assert_eq!(uca_path, Some(PathBuf::from("/tmp/uca.xml")));
+                assert_eq!(bin, Some(PathBuf::from("/usr/local/bin/casier")));
+                assert!(dry_run);
+            }
+            other @ ThunarCommand::UninstallActions { .. } => {
+                panic!("unexpected thunar subcommand: {other:?}")
+            }
+        },
+        other => panic!("unexpected command: {other:?}"),
+    }
+
+    let uninstall = Cli::try_parse_from([
+        "casier",
+        "thunar",
+        "uninstall-actions",
+        "--uca-path",
+        "/tmp/uca.xml",
+        "--dry-run",
+    ])
+    .expect("thunar uninstall-actions");
+    match uninstall.command {
+        Command::Thunar(args) => match args.command {
+            ThunarCommand::UninstallActions { uca_path, dry_run } => {
+                assert_eq!(uca_path, Some(PathBuf::from("/tmp/uca.xml")));
+                assert!(dry_run);
+            }
+            other @ ThunarCommand::InstallActions { .. } => {
+                panic!("unexpected thunar subcommand: {other:?}")
+            }
+        },
+        other => panic!("unexpected command: {other:?}"),
+    }
+
+    let doctor = Cli::try_parse_from(["casier", "--json", "doctor"]).expect("doctor");
+    assert!(doctor.json);
+    assert!(matches!(doctor.command, Command::Doctor));
+}
+
+#[test]
+fn select_reveal_path_prefers_file_then_mirror_then_ics() {
+    let id = Uuid::from_u128(0x0190_0000_0000_7000_8000_0000_0000_00aa);
+    let mut detail = sample_detail(id);
+    assert_eq!(
+        select_reveal_path(&detail),
+        Some(PathBuf::from("/home/user/Downloads/image.png"))
+    );
+
+    detail.file = None;
+    assert_eq!(
+        select_reveal_path(&detail),
+        Some(PathBuf::from(
+            "/home/user/Biblioteca/Notas & Links/lighting__01900000.md"
+        ))
+    );
+
+    detail.item.mirror_md_path = None;
+    detail.event = Some(EventEntry {
+        item_id: id,
+        dtstart_utc: 1_700_000_100,
+        dtend_utc: None,
+        timezone: "America/Sao_Paulo".to_owned(),
+        all_day: false,
+        location: None,
+        rrule: None,
+        ics_path: Some("/home/user/Biblioteca/Compromissos/ev.ics".to_owned()),
+        reminded_at: None,
+    });
+    assert_eq!(
+        select_reveal_path(&detail),
+        Some(PathBuf::from("/home/user/Biblioteca/Compromissos/ev.ics"))
+    );
+
+    detail.event = None;
+    assert_eq!(select_reveal_path(&detail), None);
+}
+
+#[test]
+fn format_doctor_thunar_and_reveal_render_cleanly() {
+    let report = DoctorReport::from_checks(vec![
+        DoctorCheck {
+            name: "sqlite".to_owned(),
+            status: DoctorStatus::Ok,
+            detail: "quick_check=ok, schema_version=2".to_owned(),
+            hint: None,
+        },
+        DoctorCheck {
+            name: "tesseract".to_owned(),
+            status: DoctorStatus::Warn,
+            detail: "missing language por".to_owned(),
+            hint: Some("install por tessdata".to_owned()),
+        },
+        DoctorCheck {
+            name: "ort_dylib".to_owned(),
+            status: DoctorStatus::Fail,
+            detail: "file not found".to_owned(),
+            hint: Some("set ORT_DYLIB_PATH".to_owned()),
+        },
+    ]);
+    assert_eq!(report.exit_code, 1);
+    let doctor_text = format::format_doctor_report(&report);
+    assert!(doctor_text.contains("OK      sqlite"));
+    assert!(doctor_text.contains("WARN    tesseract"));
+    assert!(doctor_text.contains("FAIL    ort_dylib"));
+    assert!(doctor_text.contains("hint: set ORT_DYLIB_PATH"));
+    assert!(doctor_text.contains("summary ok=1  warn=1  fail=1  exit=1"));
+    let doctor_json = serde_json::to_string(&report).expect("doctor json");
+    let roundtrip: DoctorReport = serde_json::from_str(&doctor_json).expect("doctor roundtrip");
+    assert_eq!(roundtrip, report);
+
+    let thunar = ThunarActionResult {
+        mode: ThunarActionMode::Install,
+        uca_path: PathBuf::from("/home/user/.config/Thunar/uca.xml"),
+        resolved_path: PathBuf::from("/home/user/.dotfiles/Thunar/uca.xml"),
+        followed_symlink: true,
+        backup_path: Some(PathBuf::from("/home/user/.dotfiles/Thunar/uca.xml.bak.1")),
+        actions_changed: 3,
+        dry_run: true,
+        xml_preview: Some("<actions>\n</actions>".to_owned()),
+    };
+    let thunar_text = format::format_thunar_result(&thunar);
+    assert!(thunar_text.contains("dry-run install"));
+    assert!(thunar_text.contains("(symlink)"));
+    assert!(thunar_text.contains("backup   /home/user/.dotfiles/Thunar/uca.xml.bak.1"));
+    assert!(thunar_text.contains("preview"));
+
+    let shown = format::format_reveal_outcome(&RevealOutcome::Shown {
+        path: PathBuf::from("/tmp/a b.png"),
+        uri: "file:///tmp/a%20b.png".to_owned(),
+    });
+    assert!(shown.contains("revealed path=/tmp/a b.png"));
+    assert!(shown.contains("uri=file:///tmp/a%20b.png"));
+
+    let headless = format::format_reveal_outcome(&RevealOutcome::Unavailable {
+        path: PathBuf::from("/tmp/a b.png"),
+        reason: "no session bus".to_owned(),
+    });
+    assert!(headless.contains("/tmp/a b.png"));
+    assert!(headless.contains("reveal unavailable: no session bus"));
+}
+
+#[test]
+fn thunar_install_dry_run_and_uninstall_roundtrip_in_tempdir() {
+    let dir = TempDir::new().expect("tempdir");
+    let uca_path = dir.path().join("uca.xml");
+    let bin = PathBuf::from("/usr/local/bin/casier");
+
+    let dry_install = install_thunar_actions(&uca_path, &bin, true).expect("dry install");
+    assert!(dry_install.dry_run);
+    assert_eq!(dry_install.actions_changed, 3);
+    assert!(dry_install.xml_preview.is_some());
+    assert!(!uca_path.exists());
+
+    let installed = install_thunar_actions(&uca_path, &bin, false).expect("install");
+    assert_eq!(installed.actions_changed, 3);
+    assert!(uca_path.is_file());
+    let xml = std::fs::read_to_string(&uca_path).expect("read installed uca");
+    assert!(xml.contains("casier-ingest"));
+    assert!(xml.contains("casier-similar"));
+
+    let dry_uninstall = uninstall_thunar_actions(&uca_path, true).expect("dry uninstall");
+    assert!(dry_uninstall.dry_run);
+    assert_eq!(dry_uninstall.actions_changed, 3);
+    assert!(
+        std::fs::read_to_string(&uca_path)
+            .expect("read uca")
+            .contains("casier-ingest")
+    );
+
+    let uninstalled = uninstall_thunar_actions(&uca_path, false).expect("uninstall");
+    assert_eq!(uninstalled.actions_changed, 3);
+    assert!(uninstalled.backup_path.is_some());
+    let after = std::fs::read_to_string(&uca_path).expect("read after uninstall");
+    assert!(!after.contains("casier-ingest"));
 }

@@ -97,6 +97,18 @@ pub enum Command {
 
     /// Inspect or control the Tier 2 GPU VLM scheduler.
     Gpu(GpuArgs),
+
+    /// Reveal an item UUID or local path in the desktop file manager.
+    Reveal {
+        /// Item UUID or local file path.
+        target: String,
+    },
+
+    /// Install or uninstall Thunar custom actions for `casier`.
+    Thunar(ThunarArgs),
+
+    /// Run standalone system, dependency, database, and desktop diagnostics.
+    Doctor,
 }
 
 /// Arguments for `casier similar`.
@@ -275,6 +287,44 @@ pub enum GpuCommand {
 
     /// Evict the loaded VLM subprocess immediately and free all VRAM.
     Evict,
+}
+
+/// Arguments for `casier thunar`.
+#[derive(Debug, Clone, Args)]
+pub struct ThunarArgs {
+    /// Thunar integration subcommand.
+    #[command(subcommand)]
+    pub command: ThunarCommand,
+}
+
+/// Subcommands under `casier thunar`.
+#[derive(Debug, Clone, Subcommand)]
+pub enum ThunarCommand {
+    /// Install or update `casier-*` custom actions in Thunar's `uca.xml`.
+    InstallActions {
+        /// Override path to Thunar's `uca.xml` file.
+        #[arg(long, value_name = "PATH")]
+        uca_path: Option<PathBuf>,
+
+        /// Override the `casier` binary path embedded in action commands.
+        #[arg(long, value_name = "PATH")]
+        bin: Option<PathBuf>,
+
+        /// Preview changes without creating backups or writing to disk.
+        #[arg(long)]
+        dry_run: bool,
+    },
+
+    /// Remove only `casier-*` custom actions from Thunar's `uca.xml`.
+    UninstallActions {
+        /// Override path to Thunar's `uca.xml` file.
+        #[arg(long, value_name = "PATH")]
+        uca_path: Option<PathBuf>,
+
+        /// Preview changes without creating backups or writing to disk.
+        #[arg(long)]
+        dry_run: bool,
+    },
 }
 
 /// Arguments for `casier add`.

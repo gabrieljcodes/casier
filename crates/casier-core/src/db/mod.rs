@@ -151,6 +151,44 @@ impl Database {
     pub fn migrate(&mut self) -> CoreResult<i64> {
         migrations::run_migrations(&mut self.conn)
     }
+
+    /// Runs SQLite `PRAGMA quick_check;` and returns `"ok"` on a healthy database.
+    ///
+    /// Multiple diagnostic lines are joined with `"; "`.
+    ///
+    /// # Errors
+    /// Returns `CoreError::Sqlite` if executing the pragma fails.
+    pub fn quick_check(&self) -> CoreResult<String> {
+        let mut stmt = self.conn.prepare("PRAGMA quick_check;")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        let mut messages = Vec::new();
+        for row in rows {
+            messages.push(row?);
+        }
+        Ok(messages.join("; "))
+    }
+
+    /// Executes `PRAGMA wal_checkpoint(TRUNCATE);` returning `(busy, log, checkpointed)`.
+    ///
+    /// On in-memory databases (where `journal_mode` is not `"wal"`), returns `(0, 0, 0)` safely.
+    ///
+    /// # Errors
+    /// Returns `CoreError::Sqlite` if querying journal mode or checkpointing fails.
+    pub fn wal_checkpoint_truncate(&self) -> CoreResult<(i64, i64, i64)> {
+        if self.journal_mode()? != "wal" {
+            return Ok((0, 0, 0));
+        }
+        let tuple = self
+            .conn
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE);", [], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            })?;
+        Ok(tuple)
+    }
 }
 
 fn configure_connection(conn: &Connection, enable_wal: bool) -> CoreResult<()> {

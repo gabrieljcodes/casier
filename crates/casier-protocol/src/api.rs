@@ -726,3 +726,180 @@ pub enum SseEvent {
         ts: i64,
     },
 }
+
+/// Result status of a single `casier doctor` diagnostic check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DoctorStatus {
+    /// Check passed with no issues.
+    Ok,
+    /// Optional component missing or non-fatal condition detected.
+    Warn,
+    /// Required invariant or configured asset failed validation.
+    Fail,
+}
+
+impl DoctorStatus {
+    /// All variants in declaration order.
+    pub const ALL: &'static [Self] = &[Self::Ok, Self::Warn, Self::Fail];
+
+    /// Returns the canonical `snake_case` identifier.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::Warn => "warn",
+            Self::Fail => "fail",
+        }
+    }
+}
+
+impl fmt::Display for DoctorStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for DoctorStatus {
+    type Err = ProtocolError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "ok" => Ok(Self::Ok),
+            "warn" => Ok(Self::Warn),
+            "fail" => Ok(Self::Fail),
+            other => Err(ProtocolError::InvalidEnumValue {
+                enum_name: "DoctorStatus",
+                value: other.to_owned(),
+            }),
+        }
+    }
+}
+
+/// Single diagnostic check reported by `casier doctor`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DoctorCheck {
+    /// Short identifier for the checked subsystem.
+    pub name: String,
+    /// Outcome status (`ok`, `warn`, or `fail`).
+    pub status: DoctorStatus,
+    /// Concise observed status detail.
+    pub detail: String,
+    /// Optional remediation hint when status is `warn` or `fail`.
+    #[serde(default)]
+    pub hint: Option<String>,
+}
+
+/// Aggregated diagnostic report emitted by `casier doctor`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DoctorReport {
+    /// Ordered list of diagnostic checks executed.
+    pub checks: Vec<DoctorCheck>,
+    /// Number of checks with [`DoctorStatus::Ok`].
+    pub ok_count: usize,
+    /// Number of checks with [`DoctorStatus::Warn`].
+    pub warn_count: usize,
+    /// Number of checks with [`DoctorStatus::Fail`].
+    pub fail_count: usize,
+    /// Process exit code (`0` = all ok, `2` = warn only, `1` = any fail).
+    pub exit_code: i32,
+}
+
+impl DoctorReport {
+    /// Builds a [`DoctorReport`] computing status counts and exit code from `checks`.
+    #[must_use]
+    pub fn from_checks(checks: Vec<DoctorCheck>) -> Self {
+        let mut ok_count = 0_usize;
+        let mut warn_count = 0_usize;
+        let mut fail_count = 0_usize;
+        for check in &checks {
+            match check.status {
+                DoctorStatus::Ok => ok_count += 1,
+                DoctorStatus::Warn => warn_count += 1,
+                DoctorStatus::Fail => fail_count += 1,
+            }
+        }
+        let exit_code = if fail_count > 0 {
+            1
+        } else if warn_count > 0 {
+            2
+        } else {
+            0
+        };
+        Self {
+            checks,
+            ok_count,
+            warn_count,
+            fail_count,
+            exit_code,
+        }
+    }
+}
+
+/// Operation performed on Thunar `uca.xml` custom actions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThunarActionMode {
+    /// Install or update `casier-*` custom actions.
+    Install,
+    /// Remove only `casier-*` custom actions.
+    Uninstall,
+}
+
+impl ThunarActionMode {
+    /// All variants in declaration order.
+    pub const ALL: &'static [Self] = &[Self::Install, Self::Uninstall];
+
+    /// Returns the canonical `snake_case` identifier.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Install => "install",
+            Self::Uninstall => "uninstall",
+        }
+    }
+}
+
+impl fmt::Display for ThunarActionMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for ThunarActionMode {
+    type Err = ProtocolError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "install" => Ok(Self::Install),
+            "uninstall" => Ok(Self::Uninstall),
+            other => Err(ProtocolError::InvalidEnumValue {
+                enum_name: "ThunarActionMode",
+                value: other.to_owned(),
+            }),
+        }
+    }
+}
+
+/// Summary of a Thunar `uca.xml` install or uninstall operation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThunarActionResult {
+    /// Whether actions were installed or uninstalled.
+    pub mode: ThunarActionMode,
+    /// Configured `uca.xml` path (may be a symlink).
+    pub uca_path: PathBuf,
+    /// Canonical target path resolved on disk (equals `uca_path` when not a symlink).
+    pub resolved_path: PathBuf,
+    /// Whether `uca_path` was a symlink whose target was preserved.
+    pub followed_symlink: bool,
+    /// Timestamped backup path written before mutating `resolved_path`, when created.
+    #[serde(default)]
+    pub backup_path: Option<PathBuf>,
+    /// Number of `casier-*` action entries added, updated, or removed.
+    pub actions_changed: usize,
+    /// Whether the operation ran in preview-only mode without writing to disk.
+    pub dry_run: bool,
+    /// Resulting XML preview populated when `dry_run` is `true`.
+    #[serde(default)]
+    pub xml_preview: Option<String>,
+}

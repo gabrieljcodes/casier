@@ -2,10 +2,11 @@
 
 use std::fmt::Write as _;
 
+use casier_core::desktop::reveal::RevealOutcome;
 use casier_protocol::{
-    DryRunResponse, GpuActionResponse, GpuTelemetry, InboxResponse, IngestResponse, ItemDetail,
-    ItemSummary, ListItemsResponse, ModelStatusResponse, MoveResponse, PinResponse, SearchResponse,
-    SseEvent, StatusResponse, UndoResponse,
+    DoctorReport, DoctorStatus, DryRunResponse, GpuActionResponse, GpuTelemetry, InboxResponse,
+    IngestResponse, ItemDetail, ItemSummary, ListItemsResponse, ModelStatusResponse, MoveResponse,
+    PinResponse, SearchResponse, SseEvent, StatusResponse, ThunarActionResult, UndoResponse,
 };
 use uuid::Uuid;
 
@@ -581,6 +582,73 @@ pub fn format_models_status(resp: &ModelStatusResponse) -> String {
         resp.models.len()
     );
     out
+}
+
+/// Formats `casier doctor` output as an aligned Swiss monospace table.
+pub fn format_doctor_report(report: &DoctorReport) -> String {
+    let mut out = String::new();
+    out.push_str("STATUS  CHECK             DETAIL\n");
+    for check in &report.checks {
+        let status = match check.status {
+            DoctorStatus::Ok => "OK",
+            DoctorStatus::Warn => "WARN",
+            DoctorStatus::Fail => "FAIL",
+        };
+        let _ = writeln!(out, "{status:<6}  {:<16}  {}", check.name, check.detail);
+        if let Some(ref hint) = check.hint {
+            let trimmed = hint.trim();
+            if !trimmed.is_empty() {
+                let _ = writeln!(out, "                          hint: {trimmed}");
+            }
+        }
+    }
+    let _ = write!(
+        out,
+        "summary ok={}  warn={}  fail={}  exit={}",
+        report.ok_count, report.warn_count, report.fail_count, report.exit_code
+    );
+    out
+}
+
+/// Formats `casier thunar install-actions` and `uninstall-actions` results.
+pub fn format_thunar_result(result: &ThunarActionResult) -> String {
+    let mut out = String::new();
+    let mode_label = if result.dry_run {
+        format!("dry-run {}", result.mode.as_str())
+    } else {
+        result.mode.as_str().to_owned()
+    };
+    let _ = writeln!(
+        out,
+        "thunar   {mode_label}  changed={}",
+        result.actions_changed
+    );
+    let _ = writeln!(out, "path     {}", result.uca_path.display());
+    if result.followed_symlink {
+        let _ = writeln!(out, "target   {} (symlink)", result.resolved_path.display());
+    }
+    if let Some(ref backup) = result.backup_path {
+        let _ = writeln!(out, "backup   {}", backup.display());
+    }
+    if let Some(ref preview) = result.xml_preview {
+        out.push_str("\npreview\n");
+        for line in preview.lines() {
+            let _ = writeln!(out, "  {line}");
+        }
+    }
+    out.trim_end().to_owned()
+}
+
+/// Formats `casier reveal` outcome cleanly (degrading gracefully when headless).
+pub fn format_reveal_outcome(outcome: &RevealOutcome) -> String {
+    match outcome {
+        RevealOutcome::Shown { path, uri } => {
+            format!("revealed path={}  uri={uri}", path.display())
+        }
+        RevealOutcome::Unavailable { path, reason } => {
+            format!("{}\nreveal unavailable: {reason}", path.display())
+        }
+    }
 }
 
 pub fn format_model_size(size_bytes: Option<u64>, size_hint_mib: Option<u64>) -> String {

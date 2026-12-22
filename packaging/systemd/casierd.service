@@ -1,0 +1,22 @@
+[Unit]
+Description=casier local-first Downloads organizer and hybrid search daemon
+Documentation=https://github.com/gabrieljcodes/casier
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+Type=notify
+# Override with the full Nix profile or local cargo install path if not on default PATH
+ExecStart=casierd
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=15
+KillMode=mixed
+Environment=RUST_LOG=info
+
+# Deliberately no ProtectHome/PrivateDevices/RestrictAddressFamilies sandboxing:
+# casierd manages ~/Downloads and ~/Biblioteca and loads /run/opengl-driver/lib/libnvidia-ml.so.1
+# plus /dev/nvidia* via its llama-server subprocess.
+
+[Install]
+WantedBy=default.target

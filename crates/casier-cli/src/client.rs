@@ -101,6 +101,13 @@ pub enum CliError {
     /// Background blocking task failed to join.
     #[error("background task failed: {0}")]
     TaskJoin(String),
+
+    /// Item has no file, mirror, or calendar path to reveal.
+    #[error("item {id} has no local file, mirror, or calendar path to reveal")]
+    NoRevealPath {
+        /// Item UUID.
+        id: Uuid,
+    },
 }
 
 /// Async HTTP/1.1 + SSE client bound to a `casierd` Unix Domain Socket.

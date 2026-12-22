@@ -1,10 +1,13 @@
 //! Domain storage core, safe filesystem organizer, watchers, Tier 1 CPU
 //! extractors, ONNX embeddings, `simsimd` vector arena, hybrid RRF search,
 //! Tier 2 GPU VLM gate/supervisor, Chat-Inbox extractors/mirrors/events,
+//! desktop integration (`FileManager1`, Thunar `uca.xml`), standalone doctor,
 //! and model manifest/downloader for `casier`.
 
 pub mod ai;
 pub mod db;
+pub mod desktop;
+pub mod doctor;
 pub mod error;
 pub mod extract;
 pub mod fs;

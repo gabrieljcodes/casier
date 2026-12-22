@@ -35,13 +35,15 @@
 - **Notes Mirror (Marco 4):** Unidirectional (`SQLite -> .md`) in v1; events written as `.ics` files in a `vdir` folder.
 - **Brand & Design Tokens:** Swiss Brutalism + Archival Brass tokens in [`design/tokens.json`](design/tokens.json) and brand assets in [`assets/brand/`](assets/brand/).
 
-## Workspace Layout (Marco 0)
+## Workspace Layout
 
 - `crates/casier-protocol` — Pure domain types, declarative TOML configuration, validation, path expansion, and `/v1/*` API DTOs.
-- `crates/casier-core` — SQLite WAL storage core, versioned migrations, `FTS5` indexing/sanitization, and transactional repositories.
+- `crates/casier-core` — SQLite WAL storage core, migrations (v1–v2), `FTS5`, atomic filesystem/watcher engine, CPU extractors/OCR, `SigLIP 2`/`E5` ONNX + `simsimd` RRF search, NVML VRAM gate + `llama-server` supervisor, Chat-Inbox/mirror/`.ics`/reminders, desktop integration (`reveal`, Thunar `uca.xml`), and `doctor` diagnostics.
+- `crates/casierd` — Background daemon serving Axum over Unix Domain Socket (`0600`) + SSE + optional localhost Bearer HTTP, `sd_notify` readiness, `/v1/thumbs/{id}`, and graceful shutdown with WAL checkpointing.
+- `crates/casier-cli` — Lightweight `hyper`-over-UDS CLI (`casier`), including standalone `models`, `thunar`, and `doctor` commands.
+- `packaging/systemd/casierd.service` — User-level `systemd --user` unit (`Type=notify`).
 - `design/tokens.json` — Shared UI design tokens.
 - `assets/brand/` — Lowercase `casier` banner, icon (`casier-icon.svg`), and UI reference.
-- *(Marco 1 adds `crates/casierd` and `crates/casier-cli`.)*
 
 ## Quick Start (NixOS / Nix)
 
@@ -55,6 +57,50 @@ nix develop path:.
 nix develop path:. -c cargo test --workspace
 nix develop path:. -c cargo fmt --all --check
 nix develop path:. -c cargo clippy --workspace --all-targets -- -D warnings
+```
+
+## Desktop Integration & Operations
+
+```bash
+# Standalone environment diagnostics (works with casierd stopped; exit 0=ok, 2=warn, 1=fail)
+casier doctor
+casier doctor --json
+
+# Reveal an archived item (by UUID) or any path in the file manager via FileManager1 D-Bus
+casier reveal <item-uuid-or-path>
+
+# Install/remove Thunar custom actions (preserves existing actions & dotfiles symlinks; creates backup)
+casier thunar install-actions --dry-run
+casier thunar install-actions
+casier thunar uninstall-actions
+```
+
+### `systemd --user`
+
+Copy [`packaging/systemd/casierd.service`](packaging/systemd/casierd.service) to `~/.config/systemd/user/casierd.service` (adjust `ExecStart=` if `casierd` is not on your default `PATH`), then enable it:
+
+```bash
+systemctl --user daemon-reload
+systemctl --user enable --now casierd.service
+```
+
+### Optional Home Manager Module
+
+`flake.nix` exports `homeManagerModules.default` without pulling `home-manager` as a flake input:
+
+```nix
+{
+  imports = [ inputs.casier.homeManagerModules.default ];
+
+  services.casierd = {
+    enable = true;
+    package = myCasierPackage; # provides bin/casierd
+    # Either pass an existing file or declarative TOML settings (not both):
+    settings = {
+      general.dry_run = false;
+    };
+  };
+}
 ```
 
 ## Author & License

@@ -66,5 +66,98 @@
           echo "  sqlite:      $(sqlite3 --version)"
         '';
       };
+
+      # Optional Home Manager module (zero home-manager flake input required).
+      homeManagerModules.default =
+        {
+          config,
+          lib,
+          pkgs,
+          ...
+        }:
+        let
+          cfg = config.services.casierd;
+          tomlFormat = pkgs.formats.toml { };
+          generatedConfig = tomlFormat.generate "casier-config.toml" cfg.settings;
+          effectiveConfigPath =
+            if cfg.configFile != null then
+              cfg.configFile
+            else if cfg.settings != { } then
+              "${config.xdg.configHome}/casier/config.toml"
+            else
+              null;
+          execArgs =
+            [ "${lib.getExe' cfg.package "casierd"}" ]
+            ++ lib.optionals (effectiveConfigPath != null) [
+              "--config"
+              effectiveConfigPath
+            ];
+        in
+        {
+          options.services.casierd = {
+            enable = lib.mkEnableOption "casierd local-first Downloads organizer and hybrid search daemon";
+
+            package = lib.mkOption {
+              type = lib.types.package;
+              default = pkgs.casier or (throw "services.casierd.package must be set to your casier package");
+              description = "Package providing the casierd binary.";
+            };
+
+            configFile = lib.mkOption {
+              type = lib.types.nullOr lib.types.str;
+              default = null;
+              description = "Explicit path to an existing config.toml passed to casierd via --config.";
+            };
+
+            settings = lib.mkOption {
+              type = tomlFormat.type;
+              default = { };
+              description = "Declarative casier config.toml written to xdg.configHome/casier/config.toml when non-empty.";
+            };
+
+            extraEnv = lib.mkOption {
+              type = lib.types.attrsOf lib.types.str;
+              default = {
+                RUST_LOG = "info";
+              };
+              description = "Extra environment variables passed to the casierd systemd user service.";
+            };
+          };
+
+          config = lib.mkIf cfg.enable {
+            assertions = [
+              {
+                assertion = !(cfg.configFile != null && cfg.settings != { });
+                message = "services.casierd: set either configFile or settings, not both.";
+              }
+            ];
+
+            xdg.configFile."casier/config.toml" = lib.mkIf (cfg.configFile == null && cfg.settings != { }) {
+              source = generatedConfig;
+            };
+
+            systemd.user.services.casierd = {
+              Unit = {
+                Description = "casier local-first Downloads organizer and hybrid search daemon";
+                After = [ "graphical-session.target" ];
+                PartOf = [ "graphical-session.target" ];
+              };
+
+              Service = {
+                Type = "notify";
+                ExecStart = lib.escapeShellArgs execArgs;
+                Restart = "on-failure";
+                RestartSec = 5;
+                TimeoutStopSec = 15;
+                KillMode = "mixed";
+                Environment = lib.mapAttrsToList (name: value: "${name}=${value}") cfg.extraEnv;
+              };
+
+              Install = {
+                WantedBy = [ "default.target" ];
+              };
+            };
+          };
+        };
     };
 }
