@@ -13,7 +13,7 @@ use gpui::{Context, Task};
 use uuid::Uuid;
 
 use crate::bridge::{CancellableOp, DaemonBridge};
-use crate::state::{NavDestination, NavEntity, ReviewSubfilter};
+use crate::state::{NavDestination, NavEntity, ReviewSubfilter, SimilarSeed};
 
 /// Debounce interval for Omni-Search typing before hitting `GET /v1/search`.
 pub const SEARCH_DEBOUNCE_MS: u64 = 180;
@@ -303,13 +303,20 @@ impl CatalogEntity {
         cx: &mut Context<Self>,
     ) {
         if let Some(ref sim) = nav.similar_source {
-            let query = SimilarQuery {
-                mode: Some(nav.search_mode),
-                limit: Some(SEARCH_LIMIT),
-                category: None,
-                tag: None,
+            let (op, rx) = match &sim.seed {
+                SimilarSeed::Item(item_id) => {
+                    let query = SimilarQuery {
+                        mode: Some(nav.search_mode),
+                        limit: Some(SEARCH_LIMIT),
+                        category: None,
+                        tag: None,
+                    };
+                    bridge.fetch_similar(*item_id, query)
+                }
+                SimilarSeed::File(path) => {
+                    bridge.fetch_similar_file(path.clone(), Some(SEARCH_LIMIT))
+                }
             };
-            let (op, rx) = bridge.fetch_similar(sim.item_id, query);
             self.active_op = op;
             cx.spawn(async move |this, cx| {
                 let Ok(outcome) = rx.recv().await else {

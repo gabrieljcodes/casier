@@ -1,5 +1,7 @@
 //! Navigation, active view, search mode, and sidebar metadata entity.
 
+use std::path::PathBuf;
+
 use casier_protocol::{CategoryMeta, ListView, MetaResponse, SearchMode, ViewCounts};
 use uuid::Uuid;
 
@@ -42,11 +44,20 @@ impl ReviewSubfilter {
     }
 }
 
-/// Anchor describing an active `POST /v1/search/similar/{id}` view.
+/// Seed source for an active `Similares` view (existing item or dropped local image file).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SimilarSeed {
+    /// Existing tracked item (`POST /v1/search/similar/{id}`).
+    Item(Uuid),
+    /// External local image dropped onto Omni-Search (`POST /v1/search/similar-file`).
+    File(PathBuf),
+}
+
+/// Anchor describing an active `Similares` view.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SimilarAnchor {
-    /// Seed item `UUIDv7`.
-    pub item_id: Uuid,
+    /// Seed item `UUIDv7` or external local file path.
+    pub seed: SimilarSeed,
     /// Display title shown in the contextual grid banner.
     pub title: String,
 }
@@ -109,7 +120,18 @@ impl NavEntity {
 
     /// Enters `Similares` mode anchored on `item_id`.
     pub fn enter_similar(&mut self, item_id: Uuid, title: String) {
-        self.similar_source = Some(SimilarAnchor { item_id, title });
+        self.similar_source = Some(SimilarAnchor {
+            seed: SimilarSeed::Item(item_id),
+            title,
+        });
+    }
+
+    /// Enters `Similares` mode anchored on an externally dropped local image file.
+    pub fn enter_similar_file(&mut self, path: PathBuf, title: String) {
+        self.similar_source = Some(SimilarAnchor {
+            seed: SimilarSeed::File(path),
+            title,
+        });
     }
 
     /// Exits `Similares` mode if active. Returns `true` if state changed.

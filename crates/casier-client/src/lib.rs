@@ -213,6 +213,9 @@ impl CasierClient {
         if let Some(ref blake3) = query.blake3 {
             pairs.push(("blake3", blake3.clone()));
         }
+        if let Some(ref path) = query.path {
+            pairs.push(("path", path.clone()));
+        }
         if let Some(exclude_sidecars) = query.exclude_sidecars {
             pairs.push(("exclude_sidecars", exclude_sidecars.to_string()));
         }

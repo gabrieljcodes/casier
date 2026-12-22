@@ -259,6 +259,18 @@ impl ThumbCacheEntity {
         self
     }
 
+    /// Inserts a ready thumbnail directly into the store for headless lifecycle tests.
+    #[cfg(test)]
+    pub fn insert_ready_for_test(
+        &mut self,
+        key: ThumbCacheKey,
+        image: Arc<RenderImage>,
+        cx: &mut Context<Self>,
+    ) {
+        let _ = self.store.finish_ready(key, image);
+        cx.notify();
+    }
+
     /// Number of decoded textures currently held in the LRU cache.
     #[must_use]
     pub fn ready_len(&self) -> usize {

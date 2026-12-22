@@ -38,6 +38,9 @@ pub struct ItemListFilter {
     pub pinned: Option<bool>,
     /// Restrict results to file items matching this exact `BLAKE3` digest.
     pub blake3: Option<String>,
+    /// Restrict results to items matching any of these local filesystem paths
+    /// (`file_entries.current_path`, `file_entries.recent_symlink_path`, or `items.mirror_md_path`).
+    pub path_candidates: Option<Vec<String>>,
     /// When `true`, exclude sidecar file rows (`file_entries.is_sidecar_of IS NOT NULL`).
     pub exclude_sidecars: bool,
     /// Resume after this cursor.
@@ -317,6 +320,9 @@ fn append_list_filters(sql: &mut String, bind: &mut Vec<Value>, filter: &ItemLis
         );
         bind.push(Value::Text(blake3.clone()));
     }
+    if let Some(paths) = &filter.path_candidates {
+        append_path_filter(sql, bind, paths);
+    }
     if filter.exclude_sidecars {
         sql.push_str(
             " AND NOT EXISTS (
@@ -332,6 +338,32 @@ fn append_list_filters(sql: &mut String, bind: &mut Vec<Value>, filter: &ItemLis
         bind.push(Value::Integer(cursor.created_at));
         bind.push(Value::Integer(cursor.created_at));
         bind.push(Value::Text(cursor_id));
+    }
+}
+
+fn append_path_filter(sql: &mut String, bind: &mut Vec<Value>, paths: &[String]) {
+    if paths.is_empty() {
+        return;
+    }
+    let placeholders = vec!["?"; paths.len()].join(", ");
+    let _ = std::fmt::Write::write_fmt(
+        sql,
+        format_args!(
+            " AND (
+                EXISTS (
+                    SELECT 1
+                    FROM file_entries f
+                    WHERE f.item_id = i.id
+                      AND (f.current_path IN ({placeholders}) OR f.recent_symlink_path IN ({placeholders}))
+                )
+                OR i.mirror_md_path IN ({placeholders})
+            )"
+        ),
+    );
+    for _ in 0..3 {
+        for p in paths {
+            bind.push(Value::Text(p.clone()));
+        }
     }
 }
 

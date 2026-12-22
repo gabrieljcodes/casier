@@ -63,6 +63,145 @@ pub fn select_reveal_path(detail: &ItemDetail) -> Option<PathBuf> {
     None
 }
 
+/// Returns whether `path` has a visual image extension accepted by `POST /v1/search/similar-file`.
+#[must_use]
+pub fn is_similar_file_compatible(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "tif" | "tiff" | "avif" | "ico"
+            )
+        })
+}
+
+/// Action plan computed for an inbound `ExternalPaths` drop onto Omni-Search or Grid.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DropPlan {
+    /// Drop onto Omni-Search with a single compatible image -> `POST /v1/search/similar-file`.
+    SearchSimilarFile(PathBuf),
+    /// Drop onto Grid/window with one or more regular files -> `POST /v1/ingest`.
+    IngestFiles {
+        files: Vec<PathBuf>,
+        ignored_dirs: usize,
+    },
+    /// Drop rejected with an explanatory PT-BR message for toast feedback.
+    Ignored { reason: String },
+}
+
+/// Classifies an inbound drop onto the Omni-Search drop target.
+#[must_use]
+pub fn classify_search_drop(paths: &[PathBuf]) -> DropPlan {
+    if paths.is_empty() {
+        return DropPlan::Ignored {
+            reason: "Nenhum arquivo detectado no drop.".to_owned(),
+        };
+    }
+    if paths.len() > 1 {
+        return DropPlan::Ignored {
+            reason: "Arraste apenas 1 imagem sobre a busca para buscar similares.".to_owned(),
+        };
+    }
+    let path = &paths[0];
+    if !path.is_file() {
+        return DropPlan::Ignored {
+            reason: "Pastas não são aceitas na busca por similaridade.".to_owned(),
+        };
+    }
+    if !is_similar_file_compatible(path) {
+        return DropPlan::Ignored {
+            reason: "Formato não suportado para busca visual por arquivo (use PNG/JPG/WebP)."
+                .to_owned(),
+        };
+    }
+    DropPlan::SearchSimilarFile(path.clone())
+}
+
+/// Classifies an inbound drop onto the main Grid/window ingest target.
+#[must_use]
+pub fn classify_grid_drop(paths: &[PathBuf]) -> DropPlan {
+    if paths.is_empty() {
+        return DropPlan::Ignored {
+            reason: "Nenhum arquivo detectado no drop.".to_owned(),
+        };
+    }
+    let mut files = Vec::new();
+    let mut ignored_dirs = 0_usize;
+    for path in paths {
+        if path.is_file() {
+            files.push(path.clone());
+        } else {
+            ignored_dirs += 1;
+        }
+    }
+    if files.is_empty() {
+        return DropPlan::Ignored {
+            reason: format!(
+                "Pastas ignoradas no drop ({ignored_dirs}): arraste arquivos regulares para ingerir."
+            ),
+        };
+    }
+    DropPlan::IngestFiles {
+        files,
+        ignored_dirs,
+    }
+}
+
+/// Clipboard copy payload computed for `Ctrl+Shift+C`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClipboardSelection {
+    /// Text placed in the system clipboard (`file://` RFC 3986 URI, URL, or fallback title).
+    pub text: String,
+    /// Human-readable toast confirmation label.
+    pub label: &'static str,
+}
+
+/// Selects the best clipboard value for `Ctrl+Shift+C` (`file://` RFC 3986 URI for local files,
+/// `origin_url` for links, `file://` URI for `mirror_md_path`, or fallback title).
+#[must_use]
+pub fn select_clipboard_value(
+    file_path: Option<&str>,
+    origin_url: Option<&str>,
+    mirror_md_path: Option<&str>,
+    title: &str,
+) -> Option<ClipboardSelection> {
+    if let Some(p) = file_path.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok(uri) = path_to_file_uri(Path::new(p)) {
+            return Some(ClipboardSelection {
+                text: uri,
+                label: "URI file:// copiada",
+            });
+        }
+        return Some(ClipboardSelection {
+            text: p.to_owned(),
+            label: "Caminho copiado",
+        });
+    }
+    if let Some(url) = origin_url.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(ClipboardSelection {
+            text: url.to_owned(),
+            label: "URL copiada",
+        });
+    }
+    if let Some(mirror) = mirror_md_path.map(str::trim).filter(|s| !s.is_empty())
+        && let Ok(uri) = path_to_file_uri(Path::new(mirror))
+    {
+        return Some(ClipboardSelection {
+            text: uri,
+            label: "URI file:// do espelho copiada",
+        });
+    }
+    let trimmed = title.trim();
+    if !trimmed.is_empty() {
+        return Some(ClipboardSelection {
+            text: trimmed.to_owned(),
+            label: "Título copiado",
+        });
+    }
+    None
+}
+
 /// Outcome of requesting the desktop file manager to highlight a local file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RevealOutcome {
@@ -240,5 +379,65 @@ mod tests {
                 reason: "no dbus".to_owned()
             }
         );
+    }
+
+    #[test]
+    fn inbound_drop_classification_and_clipboard_selection_work() {
+        let dir = std::env::temp_dir().join(format!("casier-drop-test-{}", uuid::Uuid::now_v7()));
+        let sub = dir.join("subdir");
+        std::fs::create_dir_all(&sub).unwrap();
+        let img = dir.join("Ref Visual #1.png");
+        let txt = dir.join("nota.txt");
+        std::fs::write(&img, b"fake").unwrap();
+        std::fs::write(&txt, b"hello").unwrap();
+
+        // Omni-Search drop: 1 image -> SearchSimilarFile; text/multi/dir -> Ignored.
+        assert_eq!(
+            classify_search_drop(std::slice::from_ref(&img)),
+            DropPlan::SearchSimilarFile(img.clone())
+        );
+        assert!(matches!(
+            classify_search_drop(std::slice::from_ref(&txt)),
+            DropPlan::Ignored { .. }
+        ));
+        assert!(matches!(
+            classify_search_drop(&[img.clone(), txt.clone()]),
+            DropPlan::Ignored { .. }
+        ));
+        assert!(matches!(
+            classify_search_drop(std::slice::from_ref(&sub)),
+            DropPlan::Ignored { .. }
+        ));
+
+        // Grid drop: mixes regular files and directories -> ingests regular files, reports ignored_dirs.
+        assert_eq!(
+            classify_grid_drop(&[img.clone(), sub.clone(), txt.clone()]),
+            DropPlan::IngestFiles {
+                files: vec![img.clone(), txt],
+                ignored_dirs: 1,
+            }
+        );
+        assert!(matches!(
+            classify_grid_drop(std::slice::from_ref(&sub)),
+            DropPlan::Ignored { .. }
+        ));
+
+        // Ctrl+Shift+C clipboard value prefers RFC 3986 file:// URI, then origin_url.
+        let file_sel = select_clipboard_value(
+            Some("/home/baka/Biblioteca/Referências Visuais/Ref #1.png"),
+            Some("https://example.com"),
+            None,
+            "Ref",
+        )
+        .expect("file clipboard");
+        assert_eq!(
+            file_sel.text,
+            "file:///home/baka/Biblioteca/Refer%C3%AAncias%20Visuais/Ref%20%231.png"
+        );
+        let link_sel = select_clipboard_value(None, Some("https://zed.dev"), None, "Zed")
+            .expect("link clipboard");
+        assert_eq!(link_sel.text, "https://zed.dev");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

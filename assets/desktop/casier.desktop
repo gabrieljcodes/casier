@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=casier
+GenericName=Local-First Library & Organizer
+Comment=Local-first Downloads organizer, hybrid search and Chat-Inbox
+Exec=casier-ui %U
+Icon=casier
+Terminal=false
+Categories=Utility;FileTools;FileManager;
+StartupWMClass=casier
+StartupNotify=true

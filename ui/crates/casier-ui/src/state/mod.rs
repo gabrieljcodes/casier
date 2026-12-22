@@ -10,5 +10,7 @@ pub mod telemetry;
 
 pub use catalog::{CatalogEntity, CatalogEntry, build_list_query, build_search_query};
 pub use inspector::{InspectorAction, InspectorEntity};
-pub use nav::{NavDestination, NavEntity, ReviewSubfilter, SimilarAnchor, ToastMessage};
+pub use nav::{
+    NavDestination, NavEntity, ReviewSubfilter, SimilarAnchor, SimilarSeed, ToastMessage,
+};
 pub use telemetry::{ConnectionState, GpuControlAction, TelemetryEntity};

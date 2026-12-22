@@ -17,9 +17,10 @@ use std::time::Duration;
 
 use casier_client::{CasierClient, ClientError};
 use casier_protocol::{
-    GpuActionResponse, GpuTelemetry, InboxRequest, InboxResponse, ItemDetail, ListItemsQuery,
-    ListItemsResponse, MetaResponse, MoveRequest, MoveResponse, PinResponse, SearchQuery,
-    SearchResponse, SimilarQuery, SseEvent, StatusResponse, UndoRequest, UndoResponse,
+    GpuActionResponse, GpuTelemetry, InboxRequest, InboxResponse, IngestRequest, IngestResponse,
+    ItemDetail, ListItemsQuery, ListItemsResponse, MetaResponse, MoveRequest, MoveResponse,
+    PinResponse, SearchQuery, SearchResponse, SimilarFileRequest, SimilarQuery, SseEvent,
+    StatusResponse, UndoRequest, UndoResponse,
 };
 use gpui::RenderImage;
 use tokio::sync::{Notify, Semaphore, watch};
@@ -392,6 +393,97 @@ impl DaemonBridge {
             }),
             rx,
         )
+    }
+
+    /// Executes an abortable `POST /v1/search/similar-file` query on the Tokio runtime
+    /// (triggered by dropping an image file onto the Omni-Search bar).
+    #[must_use]
+    pub fn fetch_similar_file(
+        &self,
+        path: PathBuf,
+        limit: Option<usize>,
+    ) -> (
+        Option<CancellableOp>,
+        async_channel::Receiver<Result<SearchResponse, String>>,
+    ) {
+        let (tx, rx) = async_channel::bounded(1);
+        let Some(ref rt) = self.runtime else {
+            let _ = tx.try_send(Err("daemon bridge stopped".to_owned()));
+            return (None, rx);
+        };
+        let client = self.client.clone();
+        let req = SimilarFileRequest { path, limit };
+        let handle = rt.spawn(async move {
+            let res = client
+                .similar_file(&req)
+                .await
+                .map_err(|err| err.to_string());
+            let _ = tx.send(res).await;
+        });
+        (
+            Some(CancellableOp {
+                abort: handle.abort_handle(),
+            }),
+            rx,
+        )
+    }
+
+    /// Executes `POST /v1/ingest` for an inbound dropped local file on the Tokio runtime.
+    #[must_use]
+    pub fn ingest_file(
+        &self,
+        path: &Path,
+    ) -> async_channel::Receiver<Result<IngestResponse, String>> {
+        let (tx, rx) = async_channel::bounded(1);
+        let Some(ref rt) = self.runtime else {
+            let _ = tx.try_send(Err("daemon bridge stopped".to_owned()));
+            return rx;
+        };
+        let client = self.client.clone();
+        let req = IngestRequest {
+            path: path.to_string_lossy().into_owned(),
+            origin_url: None,
+            referrer_url: None,
+            suggested_filename: None,
+            tags: Vec::new(),
+            category_slug: None,
+            now: false,
+            dry_run: false,
+        };
+        rt.spawn(async move {
+            let res = client.ingest(&req).await.map_err(|err| err.to_string());
+            let _ = tx.send(res).await;
+        });
+        rx
+    }
+
+    /// Resolves a local file path (including symlinks in `~/Downloads/Recentes`) to its
+    /// tracked `casierd` item UUID via `GET /v1/items?path=...&limit=1` (100% Thin Client).
+    #[must_use]
+    pub fn resolve_item_by_path(
+        &self,
+        path: String,
+    ) -> async_channel::Receiver<Result<Option<Uuid>, String>> {
+        let (tx, rx) = async_channel::bounded(1);
+        let Some(ref rt) = self.runtime else {
+            let _ = tx.try_send(Err("daemon bridge stopped".to_owned()));
+            return rx;
+        };
+        let client = self.client.clone();
+        let query = ListItemsQuery {
+            path: Some(path),
+            limit: Some(1),
+            ..ListItemsQuery::default()
+        };
+        rt.spawn(async move {
+            let res = client
+                .list_items(&query)
+                .await
+                .map(|resp| resp.items.into_iter().next().map(|s| s.item.id))
+                .map_err(|err| err.to_string());
+            let _ = tx.send(res).await;
+        });
+        rx
     }
 
     /// Executes `POST /v1/items/{id}/move` (recording `routing_feedback`) on the Tokio runtime.

@@ -671,6 +671,21 @@ async fn gpu_evict(State(state): State<AppState>) -> Json<GpuActionResponse> {
     })
 }
 
+fn resolve_path_candidates(raw: &str) -> Option<Vec<String>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut candidates = vec![trimmed.to_owned()];
+    if let Ok(canon) = std::fs::canonicalize(trimmed) {
+        let canon_str = canon.to_string_lossy().into_owned();
+        if !candidates.contains(&canon_str) {
+            candidates.push(canon_str);
+        }
+    }
+    Some(candidates)
+}
+
 async fn list_items(
     State(state): State<AppState>,
     query_res: Result<Query<ListItemsQuery>, QueryRejection>,
@@ -720,6 +735,11 @@ async fn list_items(
         .map(|raw| raw.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty());
 
+    let path_candidates = query
+        .path
+        .as_deref()
+        .and_then(resolve_path_candidates);
+
     let filter = ItemListFilter {
         kind: query.kind,
         kinds: view_kinds,
@@ -730,6 +750,7 @@ async fn list_items(
         tag: query.tag,
         pinned: query.pinned,
         blake3,
+        path_candidates,
         exclude_sidecars: query.exclude_sidecars.unwrap_or(false),
         cursor,
         limit,

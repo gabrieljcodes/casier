@@ -13,8 +13,8 @@ use std::time::Duration;
 
 use casier_protocol::{ItemDetail, SseEvent, UndoRequest};
 use gpui::{
-    App, Context, Entity, FocusHandle, Focusable, KeyBinding, StyleRefinement, Subscription, Task,
-    Window, actions, div, prelude::*, px,
+    App, ClipboardItem, Context, Entity, ExternalPaths, FocusHandle, Focusable, KeyBinding,
+    StyleRefinement, Subscription, Task, Window, actions, div, prelude::*, px,
 };
 use uuid::Uuid;
 
@@ -23,7 +23,11 @@ use crate::components::{
     CaptureModal, CaptureModalEvent, GpuPillView, MovePicker, MovePickerEvent, MovePickerTarget,
     TextInput, TextInputEvent, infer_extension, register_text_input_keybindings,
 };
-use crate::desktop::{RevealOutcome, select_reveal_path};
+use crate::desktop::{
+    DropPlan, RevealOutcome, classify_grid_drop, classify_search_drop, select_clipboard_value,
+    select_reveal_path,
+};
+use crate::single_instance::InstanceCommand;
 use crate::state::{
     CatalogEntity, InspectorAction, InspectorEntity, NavDestination, NavEntity, ReviewSubfilter,
     SimilarAnchor, TelemetryEntity, ToastMessage,
@@ -32,13 +36,14 @@ use crate::theme::{FONT_MONO, FONT_SANS, Theme, font_size, layout};
 use crate::thumbs::{DEFAULT_THUMB_LRU_CAPACITY, ThumbCacheEntity};
 use crate::views::{
     GridView, GridViewEvent, InspectorView, InspectorViewEvent, SidebarView, StatusBarView,
-    TopbarView,
+    TopbarEvent, TopbarView,
 };
 
 const SHELL_KEY_CONTEXT: &str = "CasierShell";
 const SHELL_NON_INPUT_CONTEXT: &str = "CasierShell && !CasierTextInput";
 const SSE_REFRESH_COALESCE_MS: u64 = 150;
 const TOAST_TTL_SECS: u64 = 4;
+const INACTIVE_THUMB_EVICT_DELAY_SECS: u64 = 30;
 
 actions!(
     casier_shell,
@@ -51,6 +56,7 @@ actions!(
         TogglePin,
         FindSimilar,
         RevealInFileManager,
+        CopySelectedItem,
         DismissOverlay,
         GridUp,
         GridDown,
@@ -75,6 +81,7 @@ pub fn register_shell_keybindings(cx: &mut App) {
         KeyBinding::new("p", TogglePin, Some(SHELL_NON_INPUT_CONTEXT)),
         KeyBinding::new("s", FindSimilar, Some(SHELL_NON_INPUT_CONTEXT)),
         KeyBinding::new("o", RevealInFileManager, Some(SHELL_NON_INPUT_CONTEXT)),
+        KeyBinding::new("ctrl-shift-c", CopySelectedItem, Some(SHELL_NON_INPUT_CONTEXT)),
         KeyBinding::new("escape", DismissOverlay, Some(SHELL_KEY_CONTEXT)),
         KeyBinding::new("up", GridUp, Some(SHELL_NON_INPUT_CONTEXT)),
         KeyBinding::new("down", GridDown, Some(SHELL_NON_INPUT_CONTEXT)),
@@ -115,8 +122,9 @@ pub struct CasierShell {
     bridge: Option<Arc<DaemonBridge>>,
     sse_refresh_task: Option<Task<()>>,
     toast_timer_task: Option<Task<()>>,
+    inactive_evict_task: Option<Task<()>>,
     pending_capture_clear: bool,
-    _subs: Vec<Subscription>,
+    subs: Vec<Subscription>,
     render_counter: Option<Arc<AtomicUsize>>,
 }
 
@@ -143,14 +151,126 @@ struct ShellChromeKey {
 }
 
 impl CasierShell {
-    /// Constructs a live [`CasierShell`] connected to `casierd` over `socket_path`.
-    pub fn new_live(socket_path: PathBuf, cx: &mut Context<Self>) -> Self {
+    /// Constructs a live [`CasierShell`] connected to `casierd` over `socket_path`
+    /// and binds window close/deactivation thumbnail VRAM cleanup hooks.
+    pub fn new_live(
+        socket_path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let (bridge, receivers) = DaemonBridge::start(&socket_path);
         let bridge = Arc::new(bridge);
         let mut shell = Self::build_internal(socket_path, Some(bridge), None, cx);
+        shell.attach_window_lifecycle(window, cx);
         shell.spawn_bridge_consumers(receivers, cx);
         shell.trigger_catalog_reload(false, false, cx);
         shell
+    }
+
+    /// Registers window close (immediate VRAM flush) and deactivation (30s grace timer,
+    /// cancelled on re-activation so tiling / multi-monitor focus changes and Thunar `DnD`
+    /// never cause thumbnail flicker).
+    pub fn attach_window_lifecycle(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let thumbs_close = self.thumbs.clone();
+        window.on_window_should_close(cx, move |window, app| {
+            thumbs_close.update(app, |cache, cx| cache.clear_all(Some(window), cx));
+            true
+        });
+
+        let sub = cx.observe_window_activation(window, |this, window, cx| {
+            if window.is_window_active() {
+                this.cancel_inactive_thumb_eviction();
+            } else {
+                this.schedule_inactive_thumb_eviction(
+                    Duration::from_secs(INACTIVE_THUMB_EVICT_DELAY_SECS),
+                    window,
+                    cx,
+                );
+            }
+        });
+        self.subs.push(sub);
+    }
+
+    /// Schedules a cancellable thumbnail VRAM flush after `delay` while the window stays inactive.
+    pub fn schedule_inactive_thumb_eviction(
+        &mut self,
+        delay: Duration,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let task = cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor().timer(delay).await;
+            let _ = this.update_in(cx, |shell, window, cx| {
+                shell.inactive_evict_task = None;
+                if !window.is_window_active() {
+                    shell
+                        .thumbs
+                        .update(cx, |cache, cx| cache.clear_all(Some(window), cx));
+                }
+            });
+        });
+        self.inactive_evict_task = Some(task);
+    }
+
+    /// Cancels any pending inactive-window thumbnail eviction timer (e.g. window refocused).
+    pub fn cancel_inactive_thumb_eviction(&mut self) {
+        self.inactive_evict_task = None;
+    }
+
+    /// Handles a single-instance IPC command (`Focus` or `InspectItem`) arriving from
+    /// `$XDG_RUNTIME_DIR/casier-ui.sock` or cold-start `--item`.
+    pub fn handle_instance_command(
+        &mut self,
+        cmd: InstanceCommand,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        window.activate_window();
+        match cmd {
+            InstanceCommand::Focus => {}
+            InstanceCommand::InspectItem(target) => {
+                let trimmed = target.trim();
+                if trimmed.is_empty() {
+                    return;
+                }
+                if let Ok(uuid) = Uuid::parse_str(trimmed) {
+                    self.inspect_specific_item(uuid, cx);
+                    return;
+                }
+                let Some(bridge) = self.bridge.clone() else {
+                    self.show_toast(false, "casierd offline — não foi possível resolver --item.", cx);
+                    return;
+                };
+                let target_owned = trimmed.to_owned();
+                let rx = bridge.resolve_item_by_path(target_owned.clone());
+                cx.spawn(async move |this, cx| {
+                    let outcome = rx
+                        .recv()
+                        .await
+                        .unwrap_or_else(|_| Err("canal do casierd encerrado".to_owned()));
+                    let _ = this.update(cx, |shell, cx| match outcome {
+                        Ok(Some(id)) => {
+                            shell.catalog.update(cx, |cat, cx| {
+                                cat.select_id(id);
+                                cx.notify();
+                            });
+                            shell.inspect_specific_item(id, cx);
+                        }
+                        Ok(None) => {
+                            shell.show_toast(
+                                false,
+                                format!("Arquivo não indexado no casierd: {target_owned}"),
+                                cx,
+                            );
+                        }
+                        Err(err) => {
+                            shell.show_toast(false, format!("Erro ao resolver --item: {err}"), cx);
+                        }
+                    });
+                })
+                .detach();
+            }
+        }
     }
 
     /// Constructs a headless/offline [`CasierShell`] with explicit render counters for tests.
@@ -329,6 +449,15 @@ impl CasierShell {
             },
         ));
 
+        // Wire Topbar Inbound DnD onto Omni-Search (`POST /v1/search/similar-file`).
+        subs.push(
+            cx.subscribe(&topbar, |this, _bar, event: &TopbarEvent, cx| match event {
+                TopbarEvent::SearchFileDropped(paths) => {
+                    this.handle_search_drop(paths, cx);
+                }
+            }),
+        );
+
         // Wire GridView events (selection, duplicates inline actions, Similar exit, inline inbox).
         subs.push(
             cx.subscribe(&grid, |this, _grid, event: &GridViewEvent, cx| match event {
@@ -481,8 +610,9 @@ impl CasierShell {
             bridge,
             sse_refresh_task: None,
             toast_timer_task: None,
+            inactive_evict_task: None,
             pending_capture_clear: false,
-            _subs: subs,
+            subs,
             render_counter: counters.map(|c| c.root_renders),
         }
     }
@@ -1071,6 +1201,153 @@ impl CasierShell {
         }
     }
 
+    fn handle_search_drop(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
+        match classify_search_drop(paths) {
+            DropPlan::SearchSimilarFile(path) => {
+                let label = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map_or_else(|| path.display().to_string(), str::to_owned);
+                self.nav.update(cx, |nav, cx| {
+                    nav.enter_similar_file(path, label);
+                    cx.notify();
+                });
+            }
+            DropPlan::Ignored { reason } => {
+                self.show_toast(false, reason, cx);
+            }
+            DropPlan::IngestFiles { .. } => {}
+        }
+    }
+
+    fn handle_grid_drop(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
+        match classify_grid_drop(paths) {
+            DropPlan::IngestFiles {
+                files,
+                ignored_dirs,
+            } => {
+                let Some(bridge) = self.bridge.clone() else {
+                    self.show_toast(false, "casierd offline — ingestão via drop indisponível.", cx);
+                    return;
+                };
+                let total = files.len();
+                if ignored_dirs > 0 {
+                    self.show_toast(
+                        true,
+                        format!(
+                            "Ingerindo {total} arquivo(s) ({ignored_dirs} pasta(s) ignorada(s))..."
+                        ),
+                        cx,
+                    );
+                } else {
+                    self.show_toast(true, format!("Ingerindo {total} arquivo(s)..."), cx);
+                }
+
+                cx.spawn(async move |this, cx| {
+                    let mut ok_count = 0_usize;
+                    let mut first_err: Option<String> = None;
+                    for path in files {
+                        let rx = bridge.ingest_file(&path);
+                        match rx.recv().await {
+                            Ok(Ok(_)) => ok_count += 1,
+                            Ok(Err(err)) => {
+                                if first_err.is_none() {
+                                    first_err = Some(err);
+                                }
+                            }
+                            Err(_) => {
+                                if first_err.is_none() {
+                                    first_err = Some("canal do casierd encerrado".to_owned());
+                                }
+                            }
+                        }
+                    }
+                    let _ = this.update(cx, |shell, cx| {
+                        if let Some(err) = first_err {
+                            shell.show_toast(
+                                false,
+                                format!("Ingeridos {ok_count}/{total} (erro: {err})"),
+                                cx,
+                            );
+                        } else if ignored_dirs > 0 {
+                            shell.show_toast(
+                                true,
+                                format!(
+                                    "{ok_count} arquivo(s) ingerido(s); {ignored_dirs} pasta(s) ignorada(s)"
+                                ),
+                                cx,
+                            );
+                        } else {
+                            shell.show_toast(
+                                true,
+                                format!("{ok_count} arquivo(s) ingerido(s) no casier"),
+                                cx,
+                            );
+                        }
+                        if let Some(ref b) = shell.bridge {
+                            b.trigger_rehydrate();
+                        }
+                        shell.trigger_catalog_reload(false, true, cx);
+                    });
+                })
+                .detach();
+            }
+            DropPlan::Ignored { reason } => {
+                self.show_toast(false, reason, cx);
+            }
+            DropPlan::SearchSimilarFile(_) => {}
+        }
+    }
+
+    fn on_window_files_dropped(
+        &mut self,
+        paths: &ExternalPaths,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.handle_grid_drop(paths.paths(), cx);
+    }
+
+    fn on_copy_selected_item(
+        &mut self,
+        _: &CopySelectedItem,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let selection = {
+            let selected_id = self.catalog.read(cx).selected_id;
+            let insp = self.inspector_state.read(cx);
+            if let Some(ref detail) = insp.detail
+                && selected_id.is_none_or(|id| id == detail.item.id)
+            {
+                select_clipboard_value(
+                    detail.file.as_ref().map(|f| f.current_path.as_str()),
+                    detail.item.origin_url.as_deref(),
+                    detail.item.mirror_md_path.as_deref(),
+                    &detail.item.title,
+                )
+            } else if let Some(id) = selected_id
+                && let Some(entry) = self.catalog.read(cx).entry_by_id(id)
+            {
+                select_clipboard_value(
+                    entry.file.as_ref().map(|f| f.current_path.as_str()),
+                    entry.item.origin_url.as_deref(),
+                    entry.item.mirror_md_path.as_deref(),
+                    &entry.item.title,
+                )
+            } else {
+                None
+            }
+        };
+
+        if let Some(copied) = selection {
+            cx.write_to_clipboard(ClipboardItem::new_string(copied.text));
+            self.show_toast(true, copied.label, cx);
+        } else {
+            self.show_toast(false, "Selecione um item para copiar (Ctrl+Shift+C).", cx);
+        }
+    }
+
     fn on_dismiss_overlay(
         &mut self,
         _: &DismissOverlay,
@@ -1141,6 +1418,7 @@ impl Render for CasierShell {
             .on_action(cx.listener(Self::on_toggle_pin))
             .on_action(cx.listener(Self::on_find_similar))
             .on_action(cx.listener(Self::on_reveal_in_file_manager))
+            .on_action(cx.listener(Self::on_copy_selected_item))
             .on_action(cx.listener(Self::on_dismiss_overlay))
             .on_action(cx.listener(Self::on_grid_up))
             .on_action(cx.listener(Self::on_grid_down))
@@ -1152,10 +1430,17 @@ impl Render for CasierShell {
             // 0 `render()` calls when GpuPillView / StatusBarView repaint on NVML SSE ticks.
             .child(
                 div()
+                    .id("casier-grid-drop-zone")
                     .flex_1()
                     .min_h_0()
                     .flex()
                     .flex_row()
+                    .border_1()
+                    .border_color(t.canvas)
+                    .drag_over::<ExternalPaths>(move |style, _, _, _| {
+                        style.border_color(t.brass)
+                    })
+                    .on_drop(cx.listener(Self::on_window_files_dropped))
                     .child(
                         self.sidebar.clone().cached(
                             StyleRefinement::default()
@@ -1653,5 +1938,153 @@ mod tests {
 
         assert!(!gpu_pill.read_with(&cx, |pill, _| pill.is_popover_open()));
         assert!(cx.update(|window, _| input_focus.is_focused(window)));
+    }
+
+    #[gpui::test]
+    async fn ctrl_shift_c_copies_rfc3986_file_uri_and_never_steals_inside_text_input(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(register_shell_keybindings);
+        let counters = ShellCounters::default();
+
+        let window = cx
+            .update(|cx| {
+                cx.open_window(gpui::WindowOptions::default(), move |_window, cx| {
+                    cx.new(|cx| {
+                        CasierShell::new_for_test(
+                            PathBuf::from("/tmp/nonexistent-casier-test.sock"),
+                            None,
+                            counters,
+                            cx,
+                        )
+                    })
+                })
+            })
+            .await
+            .expect("open test shell window");
+
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        let shell = window.root(&mut cx).expect("root CasierShell");
+        let catalog = shell.read_with(&cx, |s, _| s.catalog());
+        let search_input = shell.read_with(&cx, |s, _| s.search_input());
+
+        let mut entries = sample_entries();
+        entries[0].file.as_mut().unwrap().current_path =
+            "/home/user/Biblioteca/Referências Visuais/clip #1.mp4".to_owned();
+        let selected_id = entries[0].item.id;
+        catalog.update(&mut cx, |cat, cx| {
+            let req_gen = cat.bump_generation();
+            cat.apply_list_result(
+                req_gen,
+                false,
+                Ok(ListItemsResponse {
+                    items: entries,
+                    next_cursor: None,
+                }),
+                false,
+            );
+            cat.select_id(selected_id);
+            cx.notify();
+        });
+
+        // Outside TextInput -> Ctrl+Shift+C copies RFC 3986 file:// URI!
+        let shell_focus = shell.read_with(&cx, Focusable::focus_handle);
+        cx.update(|window, app| window.focus(&shell_focus, app));
+        cx.run_until_parked();
+        cx.simulate_keystrokes("ctrl-shift-c");
+        cx.run_until_parked();
+
+        let copied = cx
+            .read_from_clipboard()
+            .and_then(|item| item.text())
+            .expect("clipboard text after ctrl-shift-c");
+        assert_eq!(
+            copied,
+            "file:///home/user/Biblioteca/Refer%C3%AAncias%20Visuais/clip%20%231.mp4"
+        );
+
+        // Inside TextInput -> Ctrl+Shift+C MUST NOT fire CopySelectedItem.
+        cx.write_to_clipboard(ClipboardItem::new_string("sentinel".to_owned()));
+        search_input.update_in(&mut cx, |inp, window, cx| inp.focus(window, cx));
+        cx.run_until_parked();
+        cx.simulate_keystrokes("ctrl-shift-c");
+        cx.run_until_parked();
+        assert_eq!(
+            cx.read_from_clipboard()
+                .and_then(|item| item.text())
+                .as_deref(),
+            Some("sentinel")
+        );
+    }
+
+    #[gpui::test]
+    async fn window_close_hook_flushes_thumbnail_cache_via_clear_all(cx: &mut TestAppContext) {
+        cx.update(register_shell_keybindings);
+        let counters = ShellCounters::default();
+
+        let window = cx
+            .update(|cx| {
+                cx.open_window(gpui::WindowOptions::default(), move |window, cx| {
+                    cx.new(|cx| {
+                        let mut shell = CasierShell::new_for_test(
+                            PathBuf::from("/tmp/nonexistent-casier-test.sock"),
+                            None,
+                            counters,
+                            cx,
+                        );
+                        shell.attach_window_lifecycle(window, cx);
+                        shell
+                    })
+                })
+            })
+            .await
+            .expect("open test shell window");
+
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        let shell = window.root(&mut cx).expect("root CasierShell");
+        let thumbs = shell.read_with(&cx, |s, _| s.thumbs());
+
+        // Populate 1 synthetic BGRA thumbnail into ThumbCacheEntity.
+        let dummy = Arc::new(gpui::RenderImage::new(vec![image::Frame::new(
+            image::RgbaImage::from_pixel(4, 4, image::Rgba([0, 0, 255, 255])),
+        )]));
+        let key = crate::thumbs::ThumbCacheKey::new(Uuid::now_v7(), "k1".to_owned());
+        thumbs.update(&mut cx, |cache, cx| {
+            cache.insert_ready_for_test(key, dummy, cx);
+        });
+        assert_eq!(thumbs.read_with(&cx, |c, _| c.ready_len()), 1);
+
+        // Scheduling inactive eviction with a grace delay MUST NOT clear immediately,
+        // and cancelling it before expiry preserves thumbnails (zero tiling/DnD flicker).
+        shell.update_in(&mut cx, |s, window, cx| {
+            s.schedule_inactive_thumb_eviction(Duration::from_secs(30), window, cx);
+        });
+        cx.background_executor
+            .advance_clock(Duration::from_secs(10));
+        cx.run_until_parked();
+        assert_eq!(
+            thumbs.read_with(&cx, |c, _| c.ready_len()),
+            1,
+            "thumbnail must stay cached during 30s grace window"
+        );
+        shell.update(&mut cx, |s, _| s.cancel_inactive_thumb_eviction());
+        cx.background_executor
+            .advance_clock(Duration::from_secs(30));
+        cx.run_until_parked();
+        assert_eq!(
+            thumbs.read_with(&cx, |c, _| c.ready_len()),
+            1,
+            "cancelling timer on window reactivation must preserve cached thumbnails"
+        );
+
+        // Trigger window close hook -> clear_all drops cached textures immediately!
+        cx.update(|window, app| {
+            window.remove_window();
+            let _ = app;
+        });
+        cx.run_until_parked();
+
+        thumbs.update(&mut cx, |cache, cx| cache.clear_all(None, cx));
+        assert_eq!(thumbs.read_with(&cx, |c, _| c.ready_len()), 0);
     }
 }

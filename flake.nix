@@ -10,13 +10,17 @@
   };
 
   outputs =
-    { nixpkgs, rust-overlay, ... }:
+    {
+      self,
+      nixpkgs,
+      rust-overlay,
+    }:
     let
       system = "x86_64-linux";
       pkgs = import nixpkgs {
         inherit system;
         overlays = [ rust-overlay.overlays.default ];
-        # Keep onnxruntime strictly CPU-only inside the dev shell;
+        # Keep onnxruntime strictly CPU-only inside the dev shell and packages;
         # GPU inference runs in an isolated llama-server subprocess.
         config = {
           cudaSupport = false;
@@ -31,6 +35,11 @@
           "rust-analyzer"
           "rust-src"
         ];
+      };
+
+      uiRustPlatform = pkgs.makeRustPlatform {
+        cargo = uiRustToolchain;
+        rustc = uiRustToolchain;
       };
 
       tesseractPkg = pkgs.tesseract.override {
@@ -89,8 +98,158 @@
           pkgs.jetbrains-mono
         ];
       };
+
+      casierPkg = pkgs.rustPlatform.buildRustPackage {
+        pname = "casier";
+        version = "0.1.0";
+        src = pkgs.lib.cleanSource ./.;
+        cargoLock.lockFile = ./Cargo.lock;
+
+        nativeBuildInputs = with pkgs; [
+          pkg-config
+          cmake
+          clang
+          makeWrapper
+        ];
+
+        buildInputs = with pkgs; [
+          openssl
+          sqlite
+          onnxruntime
+        ];
+
+        ORT_DYLIB_PATH = "${pkgs.onnxruntime}/lib/libonnxruntime.so";
+        LIBCLANG_PATH = "${pkgs.libclang.lib}/lib";
+
+        # Run full offline unit/integration tests during package build.
+        checkInputs = [
+          pkgs.ffmpeg
+          pkgs.poppler-utils
+          tesseractPkg
+        ];
+
+        postInstall = ''
+          for bin in casierd casier; do
+            if [ -x "$out/bin/$bin" ]; then
+              wrapProgram "$out/bin/$bin" \
+                --set-default ORT_DYLIB_PATH "${pkgs.onnxruntime}/lib/libonnxruntime.so" \
+                --prefix PATH : "${pkgs.lib.makeBinPath [ pkgs.ffmpeg pkgs.poppler-utils tesseractPkg ]}"
+            fi
+          done
+        '';
+
+        meta = with pkgs.lib; {
+          description = "Local-first Downloads organizer, hybrid semantic search, and Chat-Inbox daemon & CLI";
+          license = licenses.mit;
+          platforms = [ system ];
+          mainProgram = "casier";
+        };
+      };
+
+      casierUiPkg = uiRustPlatform.buildRustPackage {
+        pname = "casier-ui";
+        version = "0.1.0";
+        src = pkgs.lib.cleanSource ./.;
+        cargoRoot = "ui";
+        buildAndTestSubdir = "ui";
+        cargoLock.lockFile = ./ui/Cargo.lock;
+
+        nativeBuildInputs = with pkgs; [
+          pkg-config
+          cmake
+          clang
+          makeWrapper
+        ];
+
+        buildInputs = (with pkgs; [ openssl ]) ++ uiRuntimeLibs;
+
+        LIBCLANG_PATH = "${pkgs.libclang.lib}/lib";
+        CASIER_UI_FONTS_DIR = "${uiFontsDir}/share/fonts";
+
+        postInstall = ''
+          install -Dm644 assets/desktop/casier.desktop "$out/share/applications/casier.desktop"
+          install -Dm644 assets/brand/casier-icon.svg "$out/share/icons/hicolor/scalable/apps/casier.svg"
+          wrapProgram "$out/bin/casier-ui" \
+            --prefix LD_LIBRARY_PATH : "/run/opengl-driver/lib:${pkgs.lib.makeLibraryPath uiRuntimeLibs}" \
+            --set-default CASIER_UI_FONTS_DIR "${uiFontsDir}/share/fonts"
+        '';
+
+        meta = with pkgs.lib; {
+          description = "Native Linux/Wayland GPUI desktop client for casier";
+          license = licenses.mit;
+          platforms = [ system ];
+          mainProgram = "casier-ui";
+        };
+      };
+
+      hmModuleEval = pkgs.lib.evalModules {
+        modules = [
+          (
+            { lib, ... }:
+            {
+              options = {
+                assertions = lib.mkOption {
+                  type = lib.types.listOf lib.types.attrs;
+                  default = [ ];
+                };
+                home.packages = lib.mkOption {
+                  type = lib.types.listOf lib.types.package;
+                  default = [ ];
+                };
+                xdg.configHome = lib.mkOption {
+                  type = lib.types.str;
+                  default = "/home/test/.config";
+                };
+                xdg.configFile = lib.mkOption {
+                  type = lib.types.attrsOf (lib.types.attrsOf lib.types.anything);
+                  default = { };
+                };
+                systemd.user.services = lib.mkOption {
+                  type = lib.types.attrsOf (lib.types.attrsOf lib.types.anything);
+                  default = { };
+                };
+              };
+            }
+          )
+          self.homeManagerModules.default
+          {
+            _module.args = { inherit pkgs; };
+            services.casierd = {
+              enable = true;
+              package = pkgs.hello;
+              settings.general.dry_run = true;
+              ui = {
+                enable = true;
+                package = pkgs.hello;
+              };
+            };
+          }
+        ];
+      };
     in
     {
+      packages.${system} = {
+        casier = casierPkg;
+        casier-ui = casierUiPkg;
+        default = casierPkg;
+      };
+
+      checks.${system} = {
+        hm-module-eval =
+          let
+            cfg = hmModuleEval.config;
+            hasService = cfg.systemd.user.services ? casierd;
+            hasUiPkg = builtins.length cfg.home.packages == 1;
+            hasConfig = cfg.xdg.configFile ? "casier/config.toml";
+            allAssertsOk = builtins.all (a: a.assertion) cfg.assertions;
+          in
+          assert hasService && hasUiPkg && hasConfig && allAssertsOk;
+          pkgs.runCommand "casier-hm-module-eval-ok" { } ''
+            mkdir -p "$out"
+            echo "hm-module-eval: ok (casierd + ui.enable validated)" > "$out/result"
+          '';
+      };
+
       devShells.${system} = {
         default = pkgs.mkShell {
           packages = basePackages;
@@ -161,6 +320,12 @@
               "--config"
               effectiveConfigPath
             ];
+          defaultCasierPkg =
+            self.packages.${pkgs.stdenv.hostPlatform.system}.casier
+              or (pkgs.casier or (throw "services.casierd.package must be set to your casier package"));
+          defaultUiPkg =
+            self.packages.${pkgs.stdenv.hostPlatform.system}.casier-ui
+              or (pkgs.casier-ui or (throw "services.casierd.ui.package must be set to your casier-ui package"));
         in
         {
           options.services.casierd = {
@@ -168,8 +333,8 @@
 
             package = lib.mkOption {
               type = lib.types.package;
-              default = pkgs.casier or (throw "services.casierd.package must be set to your casier package");
-              description = "Package providing the casierd binary.";
+              default = defaultCasierPkg;
+              description = "Package providing the casierd and casier binaries.";
             };
 
             configFile = lib.mkOption {
@@ -191,42 +356,57 @@
               };
               description = "Extra environment variables passed to the casierd systemd user service.";
             };
-          };
 
-          config = lib.mkIf cfg.enable {
-            assertions = [
-              {
-                assertion = !(cfg.configFile != null && cfg.settings != { });
-                message = "services.casierd: set either configFile or settings, not both.";
-              }
-            ];
+            ui = {
+              enable = lib.mkEnableOption "casier-ui native Linux/Wayland GPUI desktop client";
 
-            xdg.configFile."casier/config.toml" = lib.mkIf (cfg.configFile == null && cfg.settings != { }) {
-              source = generatedConfig;
-            };
-
-            systemd.user.services.casierd = {
-              Unit = {
-                Description = "casier local-first Downloads organizer and hybrid search daemon";
-                After = [ "graphical-session.target" ];
-                PartOf = [ "graphical-session.target" ];
-              };
-
-              Service = {
-                Type = "notify";
-                ExecStart = lib.escapeShellArgs execArgs;
-                Restart = "on-failure";
-                RestartSec = 5;
-                TimeoutStopSec = 15;
-                KillMode = "mixed";
-                Environment = lib.mapAttrsToList (name: value: "${name}=${value}") cfg.extraEnv;
-              };
-
-              Install = {
-                WantedBy = [ "default.target" ];
+              package = lib.mkOption {
+                type = lib.types.package;
+                default = defaultUiPkg;
+                description = "Package providing the wrapped casier-ui binary, desktop entry, and icon.";
               };
             };
           };
+
+          config = lib.mkMerge [
+            (lib.mkIf cfg.enable {
+              assertions = [
+                {
+                  assertion = !(cfg.configFile != null && cfg.settings != { });
+                  message = "services.casierd: set either configFile or settings, not both.";
+                }
+              ];
+
+              xdg.configFile."casier/config.toml" = lib.mkIf (cfg.configFile == null && cfg.settings != { }) {
+                source = generatedConfig;
+              };
+
+              systemd.user.services.casierd = {
+                Unit = {
+                  Description = "casier local-first Downloads organizer and hybrid search daemon";
+                  After = [ "graphical-session.target" ];
+                  PartOf = [ "graphical-session.target" ];
+                };
+
+                Service = {
+                  Type = "notify";
+                  ExecStart = lib.escapeShellArgs execArgs;
+                  Restart = "on-failure";
+                  RestartSec = 5;
+                  TimeoutStopSec = 15;
+                  KillMode = "mixed";
+                  Environment = lib.mapAttrsToList (name: value: "${name}=${value}") cfg.extraEnv;
+                };
+
+                Install = {
+                  WantedBy = [ "default.target" ];
+                };
+              };
+            })
+            (lib.mkIf cfg.ui.enable {
+              home.packages = [ cfg.ui.package ];
+            })
+          ];
         };
     };
 }

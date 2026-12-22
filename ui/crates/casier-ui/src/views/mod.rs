@@ -12,4 +12,4 @@ pub use inspector::{InspectorView, InspectorViewEvent};
 pub use root::{CasierShell, ShellCounters, register_shell_keybindings};
 pub use sidebar::SidebarView;
 pub use statusbar::StatusBarView;
-pub use topbar::TopbarView;
+pub use topbar::{TopbarEvent, TopbarView};

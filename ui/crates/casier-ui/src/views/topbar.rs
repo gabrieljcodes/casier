@@ -3,8 +3,10 @@
 //!
 //! `TopbarView` observes **only** [`NavEntity`] — never [`TelemetryEntity`].
 
+use std::path::PathBuf;
+
 use casier_protocol::SearchMode;
-use gpui::{Context, Entity, Subscription, Window, div, prelude::*, px};
+use gpui::{Context, Entity, EventEmitter, ExternalPaths, Subscription, Window, div, prelude::*, px};
 
 use crate::components::{GpuPillView, TextInput};
 use crate::state::NavEntity;
@@ -20,6 +22,13 @@ const SEARCH_MODES: &[(SearchMode, &str)] = &[
     (SearchMode::Links, "Links"),
 ];
 
+/// Events emitted by [`TopbarView`] up to [`crate::views::CasierShell`].
+#[derive(Debug, Clone)]
+pub enum TopbarEvent {
+    /// External file(s) dropped directly onto the Omni-Search bar (`similar-file`).
+    SearchFileDropped(Vec<PathBuf>),
+}
+
 /// Topbar view hosting Omni-Search, mode tabs, isolated GPU pill, and Capture CTA.
 pub struct TopbarView {
     nav: Entity<NavEntity>,
@@ -28,6 +37,8 @@ pub struct TopbarView {
     theme: Theme,
     _nav_sub: Subscription,
 }
+
+impl EventEmitter<TopbarEvent> for TopbarView {}
 
 impl TopbarView {
     /// Creates a new [`TopbarView`] bound to `nav`, `search_input`, and `gpu_pill`.
@@ -183,11 +194,23 @@ impl Render for TopbarView {
                             ),
                     ),
             )
-            // Center: Omni-Search + Mode Selector + Ctrl+K hint
+            // Center: Omni-Search (with Inbound ExternalPaths drop target for similar-file) + Mode Selector
             .child(
                 div()
+                    .id("omni-search-drop-zone")
                     .flex_1()
                     .max_w(px(640.0))
+                    .p(px(2.0))
+                    .rounded(Theme::radius_control())
+                    .border_1()
+                    .border_color(t.chrome)
+                    .drag_over::<ExternalPaths>(move |style, _, _, _| {
+                        style.border_color(t.brass).bg(t.brass_subtle)
+                    })
+                    .on_drop(cx.listener(|_, paths: &ExternalPaths, _, cx| {
+                        cx.stop_propagation();
+                        cx.emit(TopbarEvent::SearchFileDropped(paths.paths().to_vec()));
+                    }))
                     .flex()
                     .flex_row()
                     .items_center()

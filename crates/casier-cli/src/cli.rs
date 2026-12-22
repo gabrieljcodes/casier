@@ -310,6 +310,14 @@ pub enum ThunarCommand {
         #[arg(long, value_name = "PATH")]
         bin: Option<PathBuf>,
 
+        /// Also install the optional `Inspect in casier` GUI action (`casier-ui --item %f`).
+        #[arg(long)]
+        with_ui: bool,
+
+        /// Explicit `casier-ui` binary path (implies `--with-ui`).
+        #[arg(long, value_name = "PATH")]
+        ui_bin: Option<PathBuf>,
+
         /// Preview changes without creating backups or writing to disk.
         #[arg(long)]
         dry_run: bool,

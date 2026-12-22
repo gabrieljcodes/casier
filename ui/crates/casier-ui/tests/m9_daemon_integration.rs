@@ -390,6 +390,26 @@ fn live_casierd_capture_sse_move_routing_feedback_undo_and_reveal() {
             .find(|s| s.item.status != ItemStatus::Duplicate)
             .expect("canonical non-duplicate entry");
         assert_eq!(canonical.item.id, file_id);
+
+        // 5) Thin-client `casier-ui --item <path>` resolution via `GET /v1/items?path=...`
+        //    (works for both current_path AND a symlink pointing to current_path!).
+        let resolved_direct = bridge
+            .resolve_item_by_path(path_before_move.clone())
+            .recv()
+            .await
+            .expect("resolve direct channel")
+            .expect("resolve direct ok");
+        assert_eq!(resolved_direct, Some(file_id));
+
+        let recent_link = daemon.root.join("recent").join("recent_link_shader.rs");
+        std::os::unix::fs::symlink(&path_before_move, &recent_link).expect("create symlink");
+        let resolved_via_symlink = bridge
+            .resolve_item_by_path(recent_link.to_string_lossy().into_owned())
+            .recv()
+            .await
+            .expect("resolve symlink channel")
+            .expect("resolve symlink ok");
+        assert_eq!(resolved_via_symlink, Some(file_id));
     });
 
     drop(bridge);

@@ -16,8 +16,11 @@ use crate::error::{CoreError, CoreResult};
 /// Prefix identifying all custom actions managed by `casier`.
 pub const CASIER_ACTION_PREFIX: &str = "casier-";
 
-/// Canonical Thunar action IDs managed by `casier`.
+/// Canonical Thunar action IDs managed by `casier` CLI.
 pub const CASIER_ACTION_IDS: &[&str] = &["casier-ingest", "casier-ingest-now", "casier-similar"];
+
+/// Optional Thunar action ID opening the selected file directly in `casier-ui`.
+pub const CASIER_UI_ACTION_ID: &str = "casier-inspect";
 
 /// Inspection summary of `casier-*` actions in a Thunar `uca.xml` file.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -81,6 +84,16 @@ const ACTION_SPECS: &[ActionSpec] = &[
         include_other: true,
     },
 ];
+
+const UI_INSPECT_SPEC: ActionSpec = ActionSpec {
+    unique_id: CASIER_UI_ACTION_ID,
+    name: "Inspect in casier",
+    command_args: "--item %f",
+    description: "Open and inspect selected file inside casier-ui",
+    icon: "casier",
+    include_text: true,
+    include_other: true,
+};
 
 struct ResolvedTarget {
     uca_path: PathBuf,
@@ -197,24 +210,47 @@ pub fn install_thunar_actions(
     casier_bin: &Path,
     dry_run: bool,
 ) -> CoreResult<ThunarActionResult> {
+    install_thunar_actions_with_ui(uca_path, casier_bin, None, dry_run)
+}
+
+/// Installs or idempotently updates `casier-*` custom actions in Thunar's `uca.xml`,
+/// optionally including the `casier-inspect` (`casier-ui --item %f`) GUI action when
+/// `casier_ui_bin` is `Some(...)`.
+pub fn install_thunar_actions_with_ui(
+    uca_path: &Path,
+    casier_bin: &Path,
+    casier_ui_bin: Option<&Path>,
+    dry_run: bool,
+) -> CoreResult<ThunarActionResult> {
     let target = resolve_uca_target_writable(uca_path)?;
     let bin_str = casier_bin.to_string_lossy();
-    let desired: BTreeMap<&'static str, String> = ACTION_SPECS
+    let mut ordered_ids: Vec<&'static str> =
+        ACTION_SPECS.iter().map(|spec| spec.unique_id).collect();
+    let mut desired: BTreeMap<&'static str, String> = ACTION_SPECS
         .iter()
         .map(|spec| (spec.unique_id, render_action_block(spec, &bin_str)))
         .collect();
 
+    if let Some(ui_bin) = casier_ui_bin {
+        let ui_bin_str = ui_bin.to_string_lossy();
+        ordered_ids.push(UI_INSPECT_SPEC.unique_id);
+        desired.insert(
+            UI_INSPECT_SPEC.unique_id,
+            render_action_block(&UI_INSPECT_SPEC, &ui_bin_str),
+        );
+    }
+
     let (new_xml, actions_changed) = if target.exists {
         let existing = std::fs::read_to_string(&target.resolved_path)?;
-        apply_install(&existing, &desired)?
+        apply_install(&existing, &ordered_ids, &desired)?
     } else {
         let mut out = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<actions>\n");
-        for spec in ACTION_SPECS {
-            out.push_str(&desired[spec.unique_id]);
+        for id in &ordered_ids {
+            out.push_str(&desired[id]);
             out.push('\n');
         }
         out.push_str("</actions>\n");
-        (out, ACTION_SPECS.len())
+        (out, ordered_ids.len())
     };
 
     finalize_uca_write(
@@ -520,6 +556,7 @@ fn parse_uca_xml(xml: &str) -> CoreResult<ParsedUca> {
 
 fn apply_install(
     xml: &str,
+    ordered_ids: &[&'static str],
     desired: &BTreeMap<&'static str, String>,
 ) -> CoreResult<(String, usize)> {
     let parsed = parse_uca_xml(xml)?;
@@ -529,8 +566,8 @@ fn apply_install(
             empty_end,
         } => {
             let mut block = String::from("<actions>\n");
-            for spec in ACTION_SPECS {
-                block.push_str(&desired[spec.unique_id]);
+            for id in ordered_ids {
+                block.push_str(&desired[id]);
                 block.push('\n');
             }
             block.push_str("</actions>");
@@ -538,7 +575,7 @@ fn apply_install(
             out.push_str(&xml[..empty_start]);
             out.push_str(&block);
             out.push_str(&xml[empty_end..]);
-            return Ok((out, ACTION_SPECS.len()));
+            return Ok((out, ordered_ids.len()));
         }
         ParsedUca::Normal {
             actions,
@@ -572,9 +609,9 @@ fn apply_install(
     }
 
     let mut missing = String::new();
-    for spec in ACTION_SPECS {
-        if !seen.contains(spec.unique_id) {
-            missing.push_str(&desired[spec.unique_id]);
+    for id in ordered_ids {
+        if !seen.contains(*id) {
+            missing.push_str(&desired[id]);
             missing.push('\n');
             changed += 1;
         }

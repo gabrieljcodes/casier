@@ -2,8 +2,9 @@ use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::Path;
 
 use casier_core::desktop::{
-    CASIER_ACTION_IDS, FileRevealer, MockFileRevealer, RevealOutcome, ThunarInspectStatus,
-    inspect_thunar_actions, install_thunar_actions, path_to_file_uri, uninstall_thunar_actions,
+    CASIER_ACTION_IDS, CASIER_UI_ACTION_ID, FileRevealer, MockFileRevealer, RevealOutcome,
+    ThunarInspectStatus, inspect_thunar_actions, install_thunar_actions,
+    install_thunar_actions_with_ui, path_to_file_uri, uninstall_thunar_actions,
 };
 use casier_core::{CoreError, Database};
 use casier_protocol::api::ThunarActionMode;
@@ -269,4 +270,64 @@ fn db_quick_check_and_wal_checkpoint_truncate() {
     let mem = Database::in_memory().unwrap();
     assert_eq!(mem.quick_check().unwrap(), "ok");
     assert_eq!(mem.wal_checkpoint_truncate().unwrap(), (0, 0, 0));
+}
+
+#[test]
+fn thunar_install_with_ui_adds_idempotent_casier_inspect_and_cleanly_uninstalls() {
+    let dir = tempdir().unwrap();
+    let dotfiles_dir = dir.path().join("dotfiles");
+    let thunar_dir = dir.path().join("config/Thunar");
+    std::fs::create_dir_all(&dotfiles_dir).unwrap();
+    std::fs::create_dir_all(&thunar_dir).unwrap();
+
+    let target = dotfiles_dir.join("uca.xml");
+    let initial = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<actions>\n<!-- user comment -->\n<action>\n\t<unique-id>user-custom</unique-id>\n\t<name>Custom</name>\n</action>\n</actions>\n";
+    std::fs::write(&target, initial).unwrap();
+    let link = thunar_dir.join("uca.xml");
+    symlink(&target, &link).unwrap();
+
+    let cli_bin = Path::new("/run/current-system/sw/bin/casier");
+    let ui_bin = Path::new("/run/current-system/sw/bin/casier-ui");
+
+    // Dry-run previews 4 actions including casier-inspect without mutating target.
+    let preview = install_thunar_actions_with_ui(&link, cli_bin, Some(ui_bin), true).unwrap();
+    assert_eq!(preview.actions_changed, 4);
+    assert!(preview.followed_symlink);
+    let preview_xml = preview.xml_preview.expect("dry-run xml preview");
+    assert!(preview_xml.contains(CASIER_UI_ACTION_ID));
+    assert!(preview_xml.contains("Inspect in casier"));
+    assert!(preview_xml.contains("/run/current-system/sw/bin/casier-ui --item %f"));
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), initial);
+
+    // Real install preserves symlink, creates backup, and writes all 4 actions.
+    let installed = install_thunar_actions_with_ui(&link, cli_bin, Some(ui_bin), false).unwrap();
+    assert_eq!(installed.actions_changed, 4);
+    assert!(installed.backup_path.as_ref().is_some_and(|p| p.exists()));
+    assert!(
+        std::fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(
+        inspect_thunar_actions(&link),
+        ThunarInspectStatus::Installed { count: 4 }
+    );
+    let written = std::fs::read_to_string(&target).unwrap();
+    assert!(written.contains("<!-- user comment -->"));
+    assert!(written.contains("<unique-id>user-custom</unique-id>"));
+    assert!(written.contains("<unique-id>casier-inspect</unique-id>"));
+    assert!(written.contains("<icon>casier</icon>"));
+
+    // Idempotent second run changes 0 actions.
+    let second = install_thunar_actions_with_ui(&link, cli_bin, Some(ui_bin), false).unwrap();
+    assert_eq!(second.actions_changed, 0);
+
+    // Uninstall removes all 4 casier-* actions (including casier-inspect) while keeping user action.
+    let removed = uninstall_thunar_actions(&link, false).unwrap();
+    assert_eq!(removed.actions_changed, 4);
+    let after = std::fs::read_to_string(&target).unwrap();
+    assert!(!after.contains("casier-inspect"));
+    assert!(after.contains("<unique-id>user-custom</unique-id>"));
+    assert!(after.contains("<!-- user comment -->"));
 }

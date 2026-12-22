@@ -734,6 +734,9 @@ fn cli_parses_reveal_thunar_and_doctor_subcommands() {
         "/tmp/uca.xml",
         "--bin",
         "/usr/local/bin/casier",
+        "--with-ui",
+        "--ui-bin",
+        "/usr/local/bin/casier-ui",
         "--dry-run",
     ])
     .expect("thunar install-actions");
@@ -742,10 +745,14 @@ fn cli_parses_reveal_thunar_and_doctor_subcommands() {
             ThunarCommand::InstallActions {
                 uca_path,
                 bin,
+                with_ui,
+                ui_bin,
                 dry_run,
             } => {
                 assert_eq!(uca_path, Some(PathBuf::from("/tmp/uca.xml")));
                 assert_eq!(bin, Some(PathBuf::from("/usr/local/bin/casier")));
+                assert!(with_ui);
+                assert_eq!(ui_bin, Some(PathBuf::from("/usr/local/bin/casier-ui")));
                 assert!(dry_run);
             }
             other @ ThunarCommand::UninstallActions { .. } => {

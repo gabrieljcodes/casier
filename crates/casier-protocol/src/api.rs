@@ -513,6 +513,9 @@ pub struct ListItemsQuery {
     pub pinned: Option<bool>,
     /// Optional filter by exact `BLAKE3` digest (for duplicate grouping/inspection).
     pub blake3: Option<String>,
+    /// Optional filter by local file path (matches `current_path`, `recent_symlink_path`,
+    /// canonicalized symlink target, or `mirror_md_path` for `casier-ui --item <path>`).
+    pub path: Option<String>,
     /// When `true`, omits sidecar file rows (`is_sidecar_of IS NOT NULL`) from results.
     pub exclude_sidecars: Option<bool>,
     /// Optional maximum number of items to return.

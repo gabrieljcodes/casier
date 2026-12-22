@@ -13,7 +13,7 @@ use casier_cli::{
 };
 use casier_core::desktop::reveal::{FileRevealer, RevealOutcome, ZbusFileRevealer};
 use casier_core::desktop::thunar::{
-    default_uca_path, install_thunar_actions, uninstall_thunar_actions,
+    default_uca_path, install_thunar_actions_with_ui, uninstall_thunar_actions,
 };
 use casier_core::doctor::{RealDoctorEnv, run_doctor};
 use casier_core::models::{PullProgress, PullStatus, list_model_status, pull_models};
@@ -220,6 +220,8 @@ fn run_thunar_command(command: &ThunarCommand, json_output: bool) -> Result<(), 
         ThunarCommand::InstallActions {
             uca_path,
             bin,
+            with_ui,
+            ui_bin,
             dry_run,
         } => {
             let resolved_uca = match uca_path {
@@ -230,7 +232,24 @@ fn run_thunar_command(command: &ThunarCommand, json_output: bool) -> Result<(), 
                 Some(path) => expand_path(path)?,
                 None => std::env::current_exe().unwrap_or_else(|_| PathBuf::from("casier")),
             };
-            install_thunar_actions(&resolved_uca, &resolved_bin, *dry_run)?
+            let resolved_ui_bin = match ui_bin {
+                Some(path) => Some(expand_path(path)?),
+                None if *with_ui => {
+                    let sibling = resolved_bin.with_file_name("casier-ui");
+                    if sibling.is_file() {
+                        Some(sibling)
+                    } else {
+                        Some(PathBuf::from("casier-ui"))
+                    }
+                }
+                None => None,
+            };
+            install_thunar_actions_with_ui(
+                &resolved_uca,
+                &resolved_bin,
+                resolved_ui_bin.as_deref(),
+                *dry_run,
+            )?
         }
         ThunarCommand::UninstallActions { uca_path, dry_run } => {
             let resolved_uca = match uca_path {
