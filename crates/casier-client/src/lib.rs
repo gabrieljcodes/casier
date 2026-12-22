@@ -242,6 +242,26 @@ impl CasierClient {
             .await
     }
 
+    /// Fetches a high-resolution `.webp` preview from `GET /v1/items/{id}/preview`
+    /// (with EXIF orientation applied and optional video keyframe index `0..=2`).
+    pub async fn preview_bytes(
+        &self,
+        id: Uuid,
+        max_edge: Option<u32>,
+        frame: Option<usize>,
+    ) -> Result<Bytes, ClientError> {
+        let mut pairs = Vec::new();
+        if let Some(edge) = max_edge {
+            pairs.push(("max_edge", edge.to_string()));
+        }
+        if let Some(idx) = frame {
+            pairs.push(("frame", idx.to_string()));
+        }
+        let target = format!("/v1/items/{id}/preview{}", build_query(&pairs));
+        self.request_raw(Method::GET, &target, "image/webp", None, Bytes::new())
+            .await
+    }
+
     /// Sends `POST /v1/inbox` to capture a link, note, or calendar event.
     pub async fn inbox_add(&self, req: &InboxRequest) -> Result<InboxResponse, ClientError> {
         self.request_json(Method::POST, "/v1/inbox", Some(req))

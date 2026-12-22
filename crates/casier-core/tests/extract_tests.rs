@@ -8,8 +8,8 @@ use casier_core::extract::ocr::run_tesseract_ocr;
 use casier_core::extract::pdf::{extract_pdf_text, render_pdf_cover};
 use casier_core::extract::subprocess::{SubprocessError, run_bounded_command};
 use casier_core::extract::thumb::{
-    DEFAULT_THUMB_MAX_EDGE, compute_phash_hex, load_bounded_image, phash_hamming_distance,
-    prepare_siglip_image_tensor, write_webp_thumbnail,
+    DEFAULT_THUMB_MAX_EDGE, apply_exif_orientation_code, compute_phash_hex, encode_webp_preview,
+    load_bounded_image, phash_hamming_distance, prepare_siglip_image_tensor, write_webp_thumbnail,
 };
 use casier_core::extract::video::{extract_video_keyframes, probe_video_duration_secs};
 use casier_core::extract::{CpuExtractor, DEFAULT_MAX_CONCURRENT_JOBS};
@@ -493,4 +493,82 @@ async fn pdf_video_and_tesseract_smoke_tests() {
             }
         }
     }
+}
+
+/// Inserts a minimal EXIF APP1 segment with Big-Endian TIFF Orientation=`orientation` right
+/// after JPEG SOI (`FF D8`).
+fn inject_jpeg_exif_orientation(jpeg: &[u8], orientation: u16) -> Vec<u8> {
+    assert!(jpeg.len() >= 2 && jpeg[0] == 0xFF && jpeg[1] == 0xD8);
+    // EXIF header (6) + TIFF header (8) + IFD count (2) + 1 entry (12) + next IFD (4) = 32 bytes
+    let mut app1 = Vec::with_capacity(36);
+    app1.extend_from_slice(&[0xFF, 0xE1]);
+    let seg_len: u16 = 2 + 6 + 8 + 2 + 12 + 4;
+    app1.extend_from_slice(&seg_len.to_be_bytes());
+    app1.extend_from_slice(b"Exif\0\0");
+    // Big-endian TIFF header ("MM", 42, IFD0 offset = 8)
+    app1.extend_from_slice(b"MM\x00\x2A\x00\x00\x00\x08");
+    // IFD0: 1 entry (tag 0x0112 Orientation, type 3 SHORT, count 1, value = orientation)
+    app1.extend_from_slice(&1_u16.to_be_bytes());
+    app1.extend_from_slice(&0x0112_u16.to_be_bytes());
+    app1.extend_from_slice(&3_u16.to_be_bytes());
+    app1.extend_from_slice(&1_u32.to_be_bytes());
+    app1.extend_from_slice(&orientation.to_be_bytes());
+    app1.extend_from_slice(&0_u16.to_be_bytes());
+    // Next IFD offset = 0
+    app1.extend_from_slice(&0_u32.to_be_bytes());
+
+    let mut out = Vec::with_capacity(jpeg.len() + app1.len());
+    out.extend_from_slice(&jpeg[..2]);
+    out.extend_from_slice(&app1);
+    out.extend_from_slice(&jpeg[2..]);
+    out
+}
+
+#[test]
+fn load_bounded_image_applies_exif_orientation_and_encodes_preview() {
+    let dir = tempdir().unwrap();
+
+    // 1) Create a 120x60 landscape JPEG with red left edge, tagged EXIF Orientation=6 (90° CW).
+    let mut raw = RgbImage::new(120, 60);
+    for (x, _y, px) in raw.enumerate_pixels_mut() {
+        *px = if x < 20 {
+            Rgb([240, 10, 10])
+        } else {
+            Rgb([15, 20, 220])
+        };
+    }
+    let mut jpeg_buf = std::io::Cursor::new(Vec::new());
+    DynamicImage::ImageRgb8(raw)
+        .write_to(&mut jpeg_buf, ImageFormat::Jpeg)
+        .unwrap();
+    let oriented_jpeg = inject_jpeg_exif_orientation(&jpeg_buf.into_inner(), 6);
+    let path = dir.path().join("portrait_exif6.jpg");
+    std::fs::write(&path, &oriented_jpeg).unwrap();
+
+    // Decoding via `load_bounded_image` must rotate 120x60 -> 60x120 portrait, with red at TOP!
+    let decoded = load_bounded_image(&path).expect("decode exif6 jpeg");
+    assert_eq!(decoded.width(), 60, "EXIF 6 must swap landscape to portrait width");
+    assert_eq!(decoded.height(), 120, "EXIF 6 must swap landscape to portrait height");
+    let top_px = decoded.to_rgb8().get_pixel(30, 5).0;
+    let bot_px = decoded.to_rgb8().get_pixel(30, 110).0;
+    assert!(top_px[0] > 180 && top_px[2] < 80, "top should be red, got {top_px:?}");
+    assert!(bot_px[2] > 160 && bot_px[0] < 80, "bottom should be blue, got {bot_px:?}");
+
+    // 2) Verify tags 2..=8 transform dimensions as expected via `apply_exif_orientation_code`.
+    for code in 2..=8_u16 {
+        let mut sample = DynamicImage::ImageRgb8(RgbImage::new(40, 20));
+        apply_exif_orientation_code(&mut sample, code);
+        if matches!(code, 5..=8) {
+            assert_eq!((sample.width(), sample.height()), (20, 40), "tag {code}");
+        } else {
+            assert_eq!((sample.width(), sample.height()), (40, 20), "tag {code}");
+        }
+    }
+
+    // 3) High-res WebP preview respects max_edge cap.
+    let big = DynamicImage::ImageRgb8(RgbImage::new(2400, 1200));
+    let preview_bytes = encode_webp_preview(&big, 1600).expect("encode preview");
+    let decoded_preview = image::load_from_memory(&preview_bytes).expect("decode preview webp");
+    assert_eq!(decoded_preview.width(), 1600);
+    assert_eq!(decoded_preview.height(), 800);
 }

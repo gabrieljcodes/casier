@@ -638,6 +638,7 @@ fn marco1_dtos_roundtrip_json() {
             file: Some(file.clone()),
             tags: vec!["video-code".to_owned()],
             sidecar_exts: vec!["srt".to_owned()],
+            summary_snippet: Some("Code-driven video clip".to_owned()),
         }],
         next_cursor: Some("cursor_1".to_owned()),
     });
@@ -1080,6 +1081,10 @@ fn marco6_meta_views_and_backwards_compat_dtos() {
             duplicates: 2,
             events: 1,
         },
+        top_tags: vec![casier_protocol::api::TagMeta {
+            slug: "video-code".to_owned(),
+            count: 5,
+        }],
     };
     assert_json_roundtrip(&meta);
 

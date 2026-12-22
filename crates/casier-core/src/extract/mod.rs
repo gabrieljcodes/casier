@@ -29,8 +29,9 @@ pub use subprocess::{
     DEFAULT_SUBPROCESS_TIMEOUT_SECS, SubprocessError, run_bounded_command,
 };
 pub use thumb::{
-    DEFAULT_THUMB_MAX_EDGE, MAX_IMAGE_ALLOC_BYTES, MAX_IMAGE_HEIGHT, MAX_IMAGE_WIDTH,
-    SIGLIP_IMAGE_SIZE, compute_phash_hex, load_bounded_image, phash_hamming_distance,
+    DEFAULT_PREVIEW_MAX_EDGE, DEFAULT_THUMB_MAX_EDGE, MAX_IMAGE_ALLOC_BYTES, MAX_IMAGE_HEIGHT,
+    MAX_IMAGE_WIDTH, MAX_PREVIEW_EDGE, SIGLIP_IMAGE_SIZE, apply_exif_orientation_code,
+    compute_phash_hex, encode_webp_preview, load_bounded_image, phash_hamming_distance,
     prepare_siglip_image_tensor, write_webp_thumbnail,
 };
 pub use video::{extract_video_keyframes, probe_video_duration_secs};

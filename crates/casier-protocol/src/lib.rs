@@ -12,8 +12,8 @@ pub use api::{
     ListItemsQuery, ListItemsResponse, ListView, MetaResponse, ModelKind, ModelStatusEntry,
     ModelStatusResponse, MoveRequest, MoveResponse, PinRequest, PinResponse, RelatedItemSummary,
     SearchHit, SearchMatchSource, SearchQuery, SearchResponse, SimilarFileRequest, SimilarQuery,
-    SseEvent, StatusResponse, ThunarActionMode, ThunarActionResult, UndoRequest, UndoResponse,
-    ViewCounts,
+    SseEvent, StatusResponse, TagMeta, ThunarActionMode, ThunarActionResult, UndoRequest,
+    UndoResponse, ViewCounts,
 };
 pub use config::{
     AiCpuConfig, AiGpuConfig, CasierConfig, CategoryConfig, GeneralConfig, InboxConfig,

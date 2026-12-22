@@ -17,7 +17,11 @@ use casier_core::CoreError;
 use casier_core::ai::f32_to_f16_le_bytes;
 use casier_core::db::repos::items::{ItemCursor, ItemListFilter};
 use casier_core::db::repos::{files, items, tags};
-use casier_core::extract::thumb::load_bounded_image;
+use casier_core::extract::pdf::render_pdf_cover;
+use casier_core::extract::thumb::{
+    DEFAULT_PREVIEW_MAX_EDGE, MAX_PREVIEW_EDGE, encode_webp_preview, load_bounded_image,
+};
+use casier_core::extract::video::extract_video_keyframes;
 use casier_core::fs::naming::validate_within_root;
 use casier_core::fs::pipeline::{IngestOptions, OrganizerService, build_item_detail};
 use casier_core::inbox::{extract_url, persist_inbox_item, resolve_inbox_url};
@@ -30,7 +34,7 @@ use casier_protocol::api::{
     InboxResponse, IngestRequest, IngestResponse, ItemDetail, ItemSummary, ListItemsQuery,
     ListItemsResponse, ListView, MetaResponse, ModelStatusResponse, MoveRequest, MoveResponse,
     PinRequest, PinResponse, SearchQuery, SearchResponse, SimilarFileRequest, SimilarQuery,
-    SseEvent, StatusResponse, UndoRequest, UndoResponse, ViewCounts,
+    SseEvent, StatusResponse, TagMeta, UndoRequest, UndoResponse, ViewCounts,
 };
 use casier_protocol::domain::{GpuState, ItemKind, ItemStatus, JobStatus, SearchMode};
 use chrono::Utc;
@@ -59,6 +63,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/gpu/evict", post(gpu_evict))
         .route("/v1/models", get(get_models))
         .route("/v1/thumbs/{id}", get(get_thumb))
+        .route("/v1/items/{id}/preview", get(get_item_preview))
         .route("/v1/inbox", post(capture_inbox))
         .route("/v1/items", get(list_items))
         .route("/v1/items/{id}", get(get_item))
@@ -323,7 +328,7 @@ async fn get_status(State(state): State<AppState>) -> Result<Json<StatusResponse
 
 async fn get_meta(State(state): State<AppState>) -> Result<Json<MetaResponse>, HttpApiError> {
     let categories_cfg = state.config.categories.clone();
-    let (counts, cat_counts) = run_db(&state, move |db| {
+    let (counts, cat_counts, top_tags) = run_db(&state, move |db| {
         let conn = db.conn();
         let mut counts = ViewCounts::default();
 
@@ -392,7 +397,15 @@ async fn get_meta(State(state): State<AppState>) -> Result<Json<MetaResponse>, H
             cat_counts.insert(slug, u64::try_from(count_i64).unwrap_or(0));
         }
 
-        Ok((counts, cat_counts))
+        let top_tags: Vec<TagMeta> = tags::list_canonical_top(conn, 30)?
+            .into_iter()
+            .map(|t| TagMeta {
+                slug: t.slug,
+                count: u64::try_from(t.usage_count).unwrap_or(0),
+            })
+            .collect();
+
+        Ok((counts, cat_counts, top_tags))
     })
     .await?;
 
@@ -409,7 +422,11 @@ async fn get_meta(State(state): State<AppState>) -> Result<Json<MetaResponse>, H
         })
         .collect();
 
-    Ok(Json(MetaResponse { categories, counts }))
+    Ok(Json(MetaResponse {
+        categories,
+        counts,
+        top_tags,
+    }))
 }
 
 async fn search_items(
@@ -625,6 +642,111 @@ async fn get_thumb(
     Ok(response)
 }
 
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(default)]
+struct PreviewQuery {
+    max_edge: Option<u32>,
+    frame: Option<usize>,
+}
+
+async fn get_item_preview(
+    State(state): State<AppState>,
+    AxumPath(raw_id): AxumPath<String>,
+    query_res: Result<Query<PreviewQuery>, QueryRejection>,
+) -> Result<Response, HttpApiError> {
+    let id = parse_uuid_param(&raw_id)?;
+    let query = extract_query(query_res)?;
+    let max_edge = query
+        .max_edge
+        .unwrap_or(DEFAULT_PREVIEW_MAX_EDGE)
+        .clamp(64, MAX_PREVIEW_EDGE);
+    let frame_idx = query.frame.unwrap_or(0).min(2);
+
+    let file = run_db(&state, move |db| files::get(db.conn(), id))
+        .await?
+        .ok_or_else(|| HttpApiError::not_found(format!("file preview for item {id} not found")))?;
+
+    let current_path = std::path::PathBuf::from(&file.current_path);
+    let allowed_roots = [
+        state.config.paths.library_dir.clone(),
+        state.config.paths.downloads_dir.clone(),
+        state.config.paths.quarantine_dir.clone(),
+    ];
+    let contained = allowed_roots
+        .iter()
+        .find_map(|root| validate_within_root(&current_path, root).ok())
+        .ok_or_else(|| {
+            HttpApiError::new(
+                StatusCode::BAD_REQUEST,
+                ErrorCode::ValidationFailed,
+                "preview path is outside managed casier directories",
+            )
+        })?;
+
+    let mime = file.mime_type.as_deref().unwrap_or("").to_ascii_lowercase();
+    let ext = file.ext.as_deref().unwrap_or("").to_ascii_lowercase();
+    let timeout = Duration::from_secs(state.config.ai_cpu.subprocess_timeout_secs.max(1));
+
+    let encoded: Result<Vec<u8>, CoreError> = if mime.starts_with("video/")
+        || matches!(ext.as_str(), "mp4" | "mkv" | "webm" | "mov" | "avi" | "m4v" | "mpg")
+    {
+        match extract_video_keyframes(&contained, timeout).await {
+            Ok(frames) if !frames.is_empty() => {
+                let chosen = frames[frame_idx.min(frames.len() - 1)].clone();
+                tokio::task::spawn_blocking(move || encode_webp_preview(&chosen, max_edge))
+                    .await
+                    .map_err(|err| CoreError::Io(std::io::Error::other(err.to_string())))?
+            }
+            _ => read_cached_thumb_fallback(&state, file.thumb_key.as_deref()).await,
+        }
+    } else if mime == "application/pdf" || ext == "pdf" {
+        match render_pdf_cover(&contained, timeout).await {
+            Ok(cover) => {
+                tokio::task::spawn_blocking(move || encode_webp_preview(&cover, max_edge))
+                    .await
+                    .map_err(|err| CoreError::Io(std::io::Error::other(err.to_string())))?
+            }
+            Err(_) => read_cached_thumb_fallback(&state, file.thumb_key.as_deref()).await,
+        }
+    } else {
+        tokio::task::spawn_blocking(move || {
+            let img = load_bounded_image(&contained)?;
+            encode_webp_preview(&img, max_edge)
+        })
+        .await
+        .map_err(|err| CoreError::Io(std::io::Error::other(err.to_string())))?
+    };
+
+    let bytes = encoded.map_err(HttpApiError::from)?;
+    Ok((
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "image/webp"),
+            (header::CACHE_CONTROL, "private, max-age=300"),
+        ],
+        bytes,
+    )
+        .into_response())
+}
+
+async fn read_cached_thumb_fallback(
+    state: &AppState,
+    thumb_key: Option<&str>,
+) -> Result<Vec<u8>, CoreError> {
+    let key = thumb_key
+        .filter(|k| is_safe_thumb_key(k))
+        .ok_or_else(|| CoreError::NotFound("preview unavailable".to_owned()))?
+        .to_owned();
+    let thumbs_root = state.config.paths.cache_dir.join("thumbs");
+    let candidate = thumbs_root.join(&key);
+    tokio::task::spawn_blocking(move || {
+        let contained = validate_within_root(&candidate, &thumbs_root)?;
+        std::fs::read(&contained).map_err(CoreError::Io)
+    })
+    .await
+    .map_err(|err| CoreError::Io(std::io::Error::other(err.to_string())))?
+}
+
 fn is_safe_thumb_key(key: &str) -> bool {
     if key.is_empty() || key.contains('\0') || key.contains('\\') || key.starts_with('/') {
         return false;
@@ -669,6 +791,19 @@ async fn gpu_evict(State(state): State<AppState>) -> Json<GpuActionResponse> {
         state: current,
         message: "evicted GPU VLM subprocess to free VRAM".to_owned(),
     })
+}
+
+fn build_summary_snippet(summary: &str) -> Option<String> {
+    let trimmed = summary.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.chars().count() <= 160 {
+        return Some(trimmed.to_owned());
+    }
+    let mut out: String = trimmed.chars().take(159).collect();
+    out.push('…');
+    Some(out)
 }
 
 fn resolve_path_candidates(raw: &str) -> Option<Vec<String>> {
@@ -759,12 +894,14 @@ async fn list_items(
     let (summaries, next_cursor) = run_db(&state, move |db| {
         let conn = db.conn();
         let (rows, next) = items::list(conn, &filter)?;
+        let all_ids: Vec<Uuid> = rows.iter().map(|item| item.id).collect();
         let file_ids: Vec<Uuid> = rows
             .iter()
             .filter(|item| item.kind == ItemKind::File)
             .map(|item| item.id)
             .collect();
         let mut sidecar_map = files::list_sidecar_exts_for_items(conn, &file_ids)?;
+        let mut tags_map = tags::list_tags_for_items_batch(conn, &all_ids)?;
 
         let mut summaries = Vec::with_capacity(rows.len());
         for item in rows {
@@ -773,16 +910,15 @@ async fn list_items(
             } else {
                 None
             };
-            let item_tags = tags::list_for_item(conn, item.id)?
-                .into_iter()
-                .map(|t| t.slug)
-                .collect();
+            let item_tags = tags_map.remove(&item.id).unwrap_or_default();
             let sidecar_exts = sidecar_map.remove(&item.id).unwrap_or_default();
+            let summary_snippet = build_summary_snippet(&item.summary);
             summaries.push(ItemSummary {
                 item,
                 file,
                 tags: item_tags,
                 sidecar_exts,
+                summary_snippet,
             });
         }
         Ok((summaries, next))

@@ -1,5 +1,7 @@
+use std::collections::HashMap;
+
 use casier_protocol::domain::{Tag, TagAssignment, TagSource};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, params, types::Value};
 use uuid::Uuid;
 
 use crate::db::fts::sync_item_fts;
@@ -144,7 +146,8 @@ pub fn detach(conn: &Connection, item_id: Uuid, raw_slug: &str) -> CoreResult<bo
     }
 }
 
-/// Lists tags assigned to `item_id`, ordered alphabetically by slug.
+/// Lists tags assigned to `item_id`, ordered by provenance relevance (`user` > `vlm` > `rule`
+/// > `extractor`), then usage count descending and slug ascending.
 ///
 /// # Errors
 /// Returns `CoreError::Sqlite` or `CoreError::InvalidInput` on invalid stored `source`.
@@ -154,7 +157,14 @@ pub fn list_for_item(conn: &Connection, item_id: Uuid) -> CoreResult<Vec<TagAssi
          FROM item_tags it
          JOIN tags t ON t.id = it.tag_id
          WHERE it.item_id = ?1
-         ORDER BY t.slug ASC",
+         ORDER BY CASE it.source
+                    WHEN 'user' THEN 0
+                    WHEN 'vlm' THEN 1
+                    WHEN 'rule' THEN 2
+                    ELSE 3
+                  END ASC,
+                  t.usage_count DESC,
+                  t.slug ASC",
     )?;
     let rows = stmt.query_map(params![item_id.to_string()], |row| {
         Ok((
@@ -176,6 +186,52 @@ pub fn list_for_item(conn: &Connection, item_id: Uuid) -> CoreResult<Vec<TagAssi
         });
     }
     Ok(out)
+}
+
+/// Batch-loads ordered tag slugs for all `item_ids` in a single query (zero N+1).
+///
+/// Ordered by provenance relevance (`user` > `vlm` > `rule` > `extractor`), then usage count
+/// descending and slug ascending.
+pub fn list_tags_for_items_batch(
+    conn: &Connection,
+    item_ids: &[Uuid],
+) -> CoreResult<HashMap<Uuid, Vec<String>>> {
+    let mut map: HashMap<Uuid, Vec<String>> = HashMap::new();
+    if item_ids.is_empty() {
+        return Ok(map);
+    }
+
+    let placeholders = vec!["?"; item_ids.len()].join(", ");
+    let sql = format!(
+        "SELECT it.item_id, t.slug
+         FROM item_tags it
+         JOIN tags t ON t.id = it.tag_id
+         WHERE it.item_id IN ({placeholders})
+         ORDER BY it.item_id ASC,
+                  CASE it.source
+                    WHEN 'user' THEN 0
+                    WHEN 'vlm' THEN 1
+                    WHEN 'rule' THEN 2
+                    ELSE 3
+                  END ASC,
+                  t.usage_count DESC,
+                  t.slug ASC"
+    );
+    let bind: Vec<Value> = item_ids
+        .iter()
+        .map(|id| Value::Text(id.to_string()))
+        .collect();
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(rusqlite::params_from_iter(bind), |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })?;
+    for row in rows {
+        let (raw_id, slug) = row?;
+        if let Ok(id) = Uuid::parse_str(&raw_id) {
+            map.entry(id).or_default().push(slug);
+        }
+    }
+    Ok(map)
 }
 
 /// Lists the top canonical tags currently in use (`usage_count > 0`) for VLM prompt injection.

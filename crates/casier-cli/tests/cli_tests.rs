@@ -491,6 +491,7 @@ fn formatters_core_views_produce_clean_output_and_valid_json() {
             file: Some(sample_file(id)),
             tags: vec!["lighting".to_owned()],
             sidecar_exts: Vec::new(),
+            summary_snippet: None,
         }],
         next_cursor: Some("cur1".to_owned()),
     };

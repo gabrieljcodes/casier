@@ -486,6 +486,15 @@ pub struct ViewCounts {
     pub events: u64,
 }
 
+/// Top canonical tag summary returned inside [`MetaResponse`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TagMeta {
+    /// Canonical lowercase tag slug.
+    pub slug: String,
+    /// Number of items carrying this tag.
+    pub count: u64,
+}
+
 /// Navigation metadata and sidebar counters returned by `GET /v1/meta`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MetaResponse {
@@ -493,6 +502,9 @@ pub struct MetaResponse {
     pub categories: Vec<CategoryMeta>,
     /// Aggregated counts per flow view.
     pub counts: ViewCounts,
+    /// Most frequently used canonical tags across the library (ordered by count desc).
+    #[serde(default)]
+    pub top_tags: Vec<TagMeta>,
 }
 
 /// Query parameters for `GET /v1/items`.
@@ -531,11 +543,15 @@ pub struct ItemSummary {
     pub item: Item,
     /// Attached file metadata when `item.kind == ItemKind::File`.
     pub file: Option<FileEntry>,
-    /// Canonical tag slugs attached to this item.
+    /// Canonical tag slugs attached to this item (ordered by provenance relevance).
+    #[serde(default)]
     pub tags: Vec<String>,
     /// Uppercase/lowercase extensions of sidecar files attached to this primary file (e.g. `["srt"]`).
     #[serde(default)]
     pub sidecar_exts: Vec<String>,
+    /// Optional concise AI summary excerpt (`<= 160` chars) for grid/list card display.
+    #[serde(default)]
+    pub summary_snippet: Option<String>,
 }
 
 /// Response payload for `GET /v1/items`.

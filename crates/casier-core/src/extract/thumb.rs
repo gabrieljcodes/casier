@@ -5,7 +5,8 @@ use std::io::{Cursor, Write};
 use std::path::Path;
 
 use image::imageops::FilterType;
-use image::{DynamicImage, ImageFormat, ImageReader, Limits};
+use image::metadata::Orientation;
+use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits};
 use tempfile::NamedTempFile;
 
 use crate::error::{CoreError, CoreResult};
@@ -22,14 +23,31 @@ pub const MAX_IMAGE_ALLOC_BYTES: u64 = 256 * 1024 * 1024;
 /// Default longest edge for cached `.webp` thumbnails.
 pub const DEFAULT_THUMB_MAX_EDGE: u32 = 512;
 
+/// Default longest edge for high-resolution Quick Look previews.
+pub const DEFAULT_PREVIEW_MAX_EDGE: u32 = 1600;
+
+/// Maximum permitted longest edge for Quick Look previews.
+pub const MAX_PREVIEW_EDGE: u32 = 1920;
+
 /// Input spatial dimension expected by `SigLIP 2 Base Patch16 256`.
 pub const SIGLIP_IMAGE_SIZE: u32 = 256;
 
 const PHASH_INPUT_SIZE: u32 = 32;
 const PHASH_DCT_SIZE: usize = 8;
 
+/// Applies a raw EXIF orientation tag value (`1..=8`) to `img` in place.
+///
+/// Invalid or unknown tags (including `1`) leave the image unchanged.
+pub fn apply_exif_orientation_code(img: &mut DynamicImage, exif_orientation: u16) {
+    if let Ok(code) = u8::try_from(exif_orientation)
+        && let Some(orient) = Orientation::from_exif(code)
+    {
+        img.apply_orientation(orient);
+    }
+}
+
 /// Decodes an image from `path` with strict dimension and allocation limits
-/// to guard against decompression bombs.
+/// to guard against decompression bombs, automatically applying EXIF orientation (tags 2–8).
 pub fn load_bounded_image(path: &Path) -> CoreResult<DynamicImage> {
     let mut limits = Limits::default();
     limits.max_image_width = Some(MAX_IMAGE_WIDTH);
@@ -39,12 +57,43 @@ pub fn load_bounded_image(path: &Path) -> CoreResult<DynamicImage> {
     let mut reader = ImageReader::open(path)?.with_guessed_format()?;
     reader.limits(limits);
 
-    reader.decode().map_err(|err| {
+    let mut decoder = reader.into_decoder().map_err(|err| {
         CoreError::Validation(format!(
             "bounded image decode failed for {}: {err}",
             path.display()
         ))
-    })
+    })?;
+    let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+    let mut img = DynamicImage::from_decoder(decoder).map_err(|err| {
+        CoreError::Validation(format!(
+            "bounded image decode failed for {}: {err}",
+            path.display()
+        ))
+    })?;
+    img.apply_orientation(orientation);
+    Ok(img)
+}
+
+/// Encodes `img` to WebP resized to fit within `max_edge` (clamped to `64..=MAX_PREVIEW_EDGE`).
+pub fn encode_webp_preview(img: &DynamicImage, max_edge: u32) -> CoreResult<Vec<u8>> {
+    let clamped = max_edge.clamp(64, MAX_PREVIEW_EDGE);
+    let resized = if img.width() > clamped || img.height() > clamped {
+        img.resize(clamped, clamped, FilterType::Triangle)
+    } else {
+        img.clone()
+    };
+
+    let normalized = if resized.color().has_alpha() {
+        DynamicImage::ImageRgba8(resized.to_rgba8())
+    } else {
+        DynamicImage::ImageRgb8(resized.to_rgb8())
+    };
+
+    let mut encoded = Cursor::new(Vec::new());
+    normalized
+        .write_to(&mut encoded, ImageFormat::WebP)
+        .map_err(|err| CoreError::Validation(format!("webp preview encode failed: {err}")))?;
+    Ok(encoded.into_inner())
 }
 
 /// Computes a pure-Rust 64-bit DCT perceptual hash (`16`-char lowercase hex).
