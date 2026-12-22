@@ -1431,8 +1431,11 @@ impl Render for CasierShell {
             .child(
                 div()
                     .id("casier-grid-drop-zone")
+                    .w_full()
                     .flex_1()
+                    .min_w_0()
                     .min_h_0()
+                    .overflow_hidden()
                     .flex()
                     .flex_row()
                     .border_1()
@@ -1445,20 +1448,25 @@ impl Render for CasierShell {
                         self.sidebar.clone().cached(
                             StyleRefinement::default()
                                 .w(px(layout::RAIL_WIDTH))
-                                .h_full(),
+                                .h_full()
+                                .flex_shrink_0(),
                         ),
                     )
                     .child(
-                        self.grid
-                            .clone()
-                            .cached(StyleRefinement::default().flex_1().h_full()),
+                        self.grid.clone().cached(
+                            StyleRefinement::default()
+                                .flex_1()
+                                .min_w_0()
+                                .h_full(),
+                        ),
                     )
                     .when(inspector_open, |el| {
                         el.child(
                             self.inspector_view.clone().cached(
                                 StyleRefinement::default()
                                     .w(px(layout::INSPECTOR_WIDTH))
-                                    .h_full(),
+                                    .h_full()
+                                    .flex_shrink_0(),
                             ),
                         )
                     }),

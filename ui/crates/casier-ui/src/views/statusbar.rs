@@ -82,6 +82,8 @@ impl Render for StatusBarView {
         };
 
         div()
+            .w_full()
+            .flex_shrink_0()
             .flex()
             .flex_row()
             .items_center()

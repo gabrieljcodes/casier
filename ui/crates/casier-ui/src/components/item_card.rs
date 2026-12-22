@@ -364,6 +364,9 @@ fn render_card_footer(entry: &CatalogEntry, t: &Theme) -> impl IntoElement {
                 .gap(px(6.0))
                 .child(
                     div()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
                         .font_family(FONT_SANS)
                         .text_size(px(font_size::BASE))
                         .font_weight(gpui::FontWeight::MEDIUM)
@@ -388,6 +391,9 @@ fn render_card_footer(entry: &CatalogEntry, t: &Theme) -> impl IntoElement {
         )
         .child(
             div()
+                .w_full()
+                .overflow_hidden()
+                .whitespace_nowrap()
                 .font_family(FONT_MONO)
                 .text_size(px(font_size::XS))
                 .text_color(t.text_secondary)
@@ -395,6 +401,9 @@ fn render_card_footer(entry: &CatalogEntry, t: &Theme) -> impl IntoElement {
         )
         .child(
             div()
+                .w_full()
+                .overflow_hidden()
+                .whitespace_nowrap()
                 .font_family(FONT_MONO)
                 .text_size(px(font_size::XS))
                 .text_color(t.text_muted)

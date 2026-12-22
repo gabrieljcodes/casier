@@ -590,12 +590,13 @@ impl GridView {
         .w_full();
 
         div()
+            .w_full()
             .flex_1()
             .min_h_0()
             .flex()
             .flex_col()
             .gap(px(8.0))
-            .child(div().flex_1().min_h_0().child(list))
+            .child(div().w_full().flex_1().min_h_0().child(list))
             .when(loading_more || has_more, |el| {
                 el.child(
                     div()
@@ -829,12 +830,13 @@ impl Render for GridView {
             .w_full();
 
             div()
+                .w_full()
                 .flex_1()
                 .min_h_0()
                 .flex()
                 .flex_col()
                 .gap(px(8.0))
-                .child(div().flex_1().min_h_0().child(list))
+                .child(div().w_full().flex_1().min_h_0().child(list))
                 .when(loading_more || has_more, |el| {
                     el.child(
                         div()
@@ -856,8 +858,8 @@ impl Render for GridView {
         };
 
         div()
-            .flex_1()
-            .h_full()
+            .size_full()
+            .min_w_0()
             .min_h_0()
             .flex()
             .flex_col()
