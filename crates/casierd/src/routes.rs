@@ -338,9 +338,12 @@ async fn get_status(State(state): State<AppState>) -> Result<Json<StatusResponse
     }))
 }
 
+#[allow(clippy::too_many_lines)]
 async fn get_meta(State(state): State<AppState>) -> Result<Json<MetaResponse>, HttpApiError> {
-    let categories_cfg = state.config().categories.clone();
-    let (counts, cat_counts, top_tags) = run_db(&state, move |db| {
+    let cfg = state.config();
+    let categories_cfg = cfg.categories.clone();
+    let reserved_cfg = cfg.ai_gpu.reserved_tags.clone();
+    let (counts, cat_counts, top_tags, reserved_tags) = run_db(&state, move |db| {
         let conn = db.conn();
         let mut counts = ViewCounts::default();
 
@@ -417,7 +420,26 @@ async fn get_meta(State(state): State<AppState>) -> Result<Json<MetaResponse>, H
             })
             .collect();
 
-        Ok((counts, cat_counts, top_tags))
+        let mut reserved_tags = Vec::new();
+        for raw in &reserved_cfg {
+            let Ok(slug) = tags::normalize_slug(raw) else {
+                continue;
+            };
+            let count_i64: Option<i64> = conn
+                .query_row(
+                    "SELECT usage_count FROM tags WHERE slug = ?1 AND is_canonical = 1",
+                    [&slug],
+                    |row| row.get(0),
+                )
+                .ok();
+            let count = count_i64.and_then(|c| u64::try_from(c).ok()).unwrap_or(0);
+            if count > 0 {
+                reserved_tags.push(TagMeta { slug, count });
+            }
+        }
+        reserved_tags.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.slug.cmp(&b.slug)));
+
+        Ok((counts, cat_counts, top_tags, reserved_tags))
     })
     .await?;
 
@@ -438,6 +460,7 @@ async fn get_meta(State(state): State<AppState>) -> Result<Json<MetaResponse>, H
         categories,
         counts,
         top_tags,
+        reserved_tags,
     }))
 }
 
@@ -1345,6 +1368,7 @@ async fn build_config_response(state: &AppState) -> Result<ConfigResponse, HttpA
 
     Ok(ConfigResponse {
         dry_run: cfg.general.dry_run,
+        locale: cfg.general.locale,
         cooling_period_secs: cfg.organizer.cooling_period_secs,
         downloads_dir: cfg.paths.downloads_dir.to_string_lossy().into_owned(),
         library_dir: cfg.paths.library_dir.to_string_lossy().into_owned(),
@@ -1387,6 +1411,9 @@ async fn patch_config(
     }
     if let Some(dry_run) = req.dry_run {
         next_cfg.general.dry_run = dry_run;
+    }
+    if let Some(locale) = req.locale {
+        next_cfg.general.locale = locale;
     }
     if let Some(cooling) = req.cooling_period_secs {
         next_cfg.organizer.cooling_period_secs = cooling;

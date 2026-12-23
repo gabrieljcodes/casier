@@ -394,6 +394,17 @@ fn sample_telemetry() -> GpuTelemetry {
         blocked_by_process: None,
         child_pid: Some(4242),
         preemptions: 1,
+        is_remote: false,
+        profile_label: Some("Fast Local".to_owned()),
+        active_job: None,
+        recent_completions: Vec::new(),
+        completed_session_count: 0,
+        avg_secs_per_item: None,
+        last_completed_filename: None,
+        last_completed_category: None,
+        last_completed_at: None,
+        queue_pending: 0,
+        cpu_queue_pending: 0,
     }
 }
 
@@ -1084,6 +1095,10 @@ fn marco6_meta_views_and_backwards_compat_dtos() {
         top_tags: vec![casier_protocol::api::TagMeta {
             slug: "video-code".to_owned(),
             count: 5,
+        }],
+        reserved_tags: vec![casier_protocol::api::TagMeta {
+            slug: "nsfw".to_owned(),
+            count: 2,
         }],
     };
     assert_json_roundtrip(&meta);

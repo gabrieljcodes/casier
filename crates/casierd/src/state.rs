@@ -248,6 +248,14 @@ impl AppState {
         } else {
             GpuState::Disabled
         };
+        let initial_remote = config.ai_gpu.effective_remote_profile();
+        let initial_is_remote = initial_remote.is_some();
+        let initial_profile_label = config
+            .ai_gpu
+            .active_vlm_profile()
+            .ok()
+            .map(|p| p.display_label(&config.ai_gpu.active_profile))
+            .or_else(|| initial_remote.as_ref().map(|r| r.label.clone()));
         let gpu_telemetry = Arc::new(Mutex::new(GpuTelemetry {
             state: initial_gpu_state,
             device_name: None,
@@ -261,6 +269,17 @@ impl AppState {
             blocked_by_process: None,
             child_pid: None,
             preemptions: 0,
+            is_remote: initial_is_remote,
+            profile_label: initial_profile_label,
+            active_job: None,
+            recent_completions: Vec::new(),
+            completed_session_count: 0,
+            avg_secs_per_item: None,
+            last_completed_filename: None,
+            last_completed_category: None,
+            last_completed_at: None,
+            queue_pending: 0,
+            cpu_queue_pending: 0,
         }));
         let disk_cfg = (*config).clone();
         Self {
@@ -447,9 +466,18 @@ impl AppState {
         let remote_label = next_remote
             .as_ref()
             .map(|r| format!("remote:{}", r.label));
+        let next_profile_label = next_arc
+            .ai_gpu
+            .active_vlm_profile()
+            .ok()
+            .map(|p| p.display_label(&next_arc.ai_gpu.active_profile))
+            .or_else(|| next_remote.as_ref().map(|r| r.label.clone()));
+        let next_is_remote = next_remote.is_some();
         let (telemetry, _) = self.update_gpu_telemetry(|tel| {
             tel.active_profile.clone_from(&next_arc.ai_gpu.active_profile);
             tel.util_window_secs = next_arc.ai_gpu.gpu_util_window_secs;
+            tel.is_remote = next_is_remote;
+            tel.profile_label = next_profile_label;
             if let Some(ref lbl) = remote_label {
                 tel.loaded_model = Some(lbl.clone());
                 tel.blocked_by_process = None;
@@ -462,6 +490,7 @@ impl AppState {
         self.publish_event(SseEvent::ConfigUpdated {
             active_profile: next_arc.ai_gpu.active_profile.clone(),
             dry_run: next_arc.general.dry_run,
+            locale: Some(next_arc.general.locale),
         });
         self.publish_event(SseEvent::GpuStateChanged { telemetry });
         self.gpu_drain_notify.notify_one();

@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::PoisonError;
 use std::sync::atomic::Ordering;
@@ -13,7 +14,7 @@ use casier_core::gpu::{
     select_few_shot_examples,
 };
 use casier_core::models::list_model_status;
-use casier_protocol::api::{ModelKind, SseEvent};
+use casier_protocol::api::{ActiveVlmJob, ModelKind, RecentVlmActivity, SseEvent};
 use casier_protocol::config::{CasierConfig, expand_path};
 use casier_protocol::domain::{
     FileEntry, GpuState, ItemStatus, Job, JobKind, JobStatus, VectorSpace,
@@ -31,6 +32,8 @@ const WATCHDOG_POLL_INTERVAL: Duration = Duration::from_millis(200);
 // Generous ceiling so reasoning-capable VLMs (which may emit reasoning_content before JSON)
 // do not truncate mid-output and return empty content.
 const VLM_MAX_TOKENS: u32 = 2048;
+const MAX_DURATION_SAMPLES: usize = 10;
+const MAX_RECENT_COMPLETIONS: usize = 5;
 
 type RemoteCacheKey = (String, Option<String>, Option<String>);
 
@@ -45,6 +48,9 @@ struct GpuLoopState {
     last_activity: Option<Instant>,
     baseline_external_vram_mib: Option<u64>,
     cached_remote: Option<CachedRemoteBackend>,
+    recent_durations_secs: VecDeque<f32>,
+    recent_completions: VecDeque<RecentVlmActivity>,
+    completed_session_count: u64,
 }
 
 impl GpuLoopState {
@@ -54,7 +60,41 @@ impl GpuLoopState {
             last_activity: None,
             baseline_external_vram_mib: None,
             cached_remote: None,
+            recent_durations_secs: VecDeque::with_capacity(MAX_DURATION_SAMPLES),
+            recent_completions: VecDeque::with_capacity(MAX_RECENT_COMPLETIONS),
+            completed_session_count: 0,
         }
+    }
+
+    fn record_completion(
+        &mut self,
+        activity: RecentVlmActivity,
+    ) -> (Option<f32>, Vec<RecentVlmActivity>, u64) {
+        if activity.duration_secs.is_finite() && activity.duration_secs > 0.0 {
+            if self.recent_durations_secs.len() >= MAX_DURATION_SAMPLES {
+                self.recent_durations_secs.pop_front();
+            }
+            self.recent_durations_secs.push_back(activity.duration_secs);
+        }
+        if self.recent_completions.len() >= MAX_RECENT_COMPLETIONS {
+            self.recent_completions.pop_back();
+        }
+        self.recent_completions.push_front(activity);
+        self.completed_session_count = self.completed_session_count.saturating_add(1);
+        (
+            self.avg_secs_per_item(),
+            self.recent_completions.iter().cloned().collect(),
+            self.completed_session_count,
+        )
+    }
+
+    fn avg_secs_per_item(&self) -> Option<f32> {
+        if self.recent_durations_secs.is_empty() {
+            return None;
+        }
+        let sum: f32 = self.recent_durations_secs.iter().copied().sum();
+        #[allow(clippy::cast_precision_loss)]
+        Some(sum / self.recent_durations_secs.len() as f32)
     }
 }
 
@@ -286,6 +326,8 @@ async fn run_remote_gpu_tick(
     };
 
     let snap = probe_gpu_async(state).await.ok().flatten();
+    let (gpu_q, cpu_q) = query_queue_split(state).await;
+    let (profile_label, is_remote) = active_profile_display(&state.config());
     if !has_queued_gpu_vlm_job(state).await {
         let (telemetry, changed) = state.update_gpu_telemetry(|tel| {
             if let Some(ref s) = snap {
@@ -295,6 +337,11 @@ async fn run_remote_gpu_tick(
             tel.blocked_by_process = None;
             tel.child_pid = None;
             tel.loaded_model = Some(remote_label.clone());
+            tel.is_remote = is_remote;
+            tel.profile_label = Some(profile_label.clone());
+            tel.active_job = None;
+            tel.queue_pending = gpu_q;
+            tel.cpu_queue_pending = cpu_q;
         });
         maybe_publish_telemetry(state, loop_state, telemetry, changed);
         return;
@@ -303,16 +350,6 @@ async fn run_remote_gpu_tick(
     let Some(job) = claim_next_gpu_vlm_job(state).await else {
         return;
     };
-    let (telemetry, changed) = state.update_gpu_telemetry(|tel| {
-        if let Some(ref s) = snap {
-            apply_snapshot(tel, s, None);
-        }
-        tel.state = GpuState::ModelLoaded;
-        tel.blocked_by_process = None;
-        tel.child_pid = None;
-        tel.loaded_model = Some(remote_label);
-    });
-    maybe_publish_telemetry(state, loop_state, telemetry, changed);
     state.publish_event(SseEvent::JobUpdated {
         job_id: job.id,
         item_id: job.item_id,
@@ -324,6 +361,7 @@ async fn run_remote_gpu_tick(
         Ok(Some(req)) => req,
         Ok(None) => {
             complete_gpu_job(state, &job, None).await;
+            clear_active_job_and_publish(state, loop_state).await;
             if has_queued_gpu_vlm_job(state).await {
                 state.gpu_drain_notify.notify_one();
             }
@@ -331,9 +369,35 @@ async fn run_remote_gpu_tick(
         }
         Err(err) => {
             fail_gpu_job(state, &job, &err.to_string()).await;
+            clear_active_job_and_publish(state, loop_state).await;
             return;
         }
     };
+
+    let started_instant = Instant::now();
+    let active_job = ActiveVlmJob {
+        item_id: job.item_id,
+        filename: short_display_filename(&prepared.file.current_path, &prepared.file.original_filename),
+        started_at: now_unix_secs(),
+        profile_label: profile_label.clone(),
+        is_remote,
+    };
+    let (gpu_q_now, cpu_q_now) = query_queue_split(state).await;
+    let (telemetry, _) = state.update_gpu_telemetry(|tel| {
+        if let Some(ref s) = snap {
+            apply_snapshot(tel, s, None);
+        }
+        tel.state = GpuState::ModelLoaded;
+        tel.blocked_by_process = None;
+        tel.child_pid = None;
+        tel.loaded_model = Some(remote_label);
+        tel.is_remote = is_remote;
+        tel.profile_label = Some(profile_label);
+        tel.active_job = Some(active_job);
+        tel.queue_pending = gpu_q_now;
+        tel.cpu_queue_pending = cpu_q_now;
+    });
+    publish_gpu_telemetry_now(state, loop_state, telemetry);
 
     let req_for_task = prepared.request;
     let classify_handle = tokio::task::spawn_blocking(move || backend.classify(&req_for_task));
@@ -361,6 +425,7 @@ async fn run_remote_gpu_tick(
         Some(Ok(Ok(json))) => json,
         Some(Ok(Err(err))) => {
             fail_gpu_job(state, &job, &err.to_string()).await;
+            clear_active_job_and_publish(state, loop_state).await;
             return;
         }
         Some(Err(join_err)) => {
@@ -370,6 +435,7 @@ async fn run_remote_gpu_tick(
                 &format!("remote VLM classify task panicked: {join_err}"),
             )
             .await;
+            clear_active_job_and_publish(state, loop_state).await;
             return;
         }
         None => return,
@@ -382,6 +448,7 @@ async fn run_remote_gpu_tick(
         &prepared.file,
         &prepared.allowed_categories,
         &raw_json,
+        started_instant,
     )
     .await;
 
@@ -566,6 +633,7 @@ async fn ensure_vlm_backend(
         .map(|c| std::sync::Arc::new(c) as std::sync::Arc<dyn VlmBackend>)
 }
 
+#[allow(clippy::too_many_lines)]
 async fn run_claimed_gpu_job(
     state: &AppState,
     loop_state: &mut GpuLoopState,
@@ -579,13 +647,34 @@ async fn run_claimed_gpu_job(
         Ok(Some(req)) => req,
         Ok(None) => {
             complete_gpu_job(state, job, None).await;
+            clear_active_job_and_publish(state, loop_state).await;
             return;
         }
         Err(err) => {
             fail_gpu_job(state, job, &err.to_string()).await;
+            clear_active_job_and_publish(state, loop_state).await;
             return;
         }
     };
+
+    let started_instant = Instant::now();
+    let (profile_label, is_remote) = active_profile_display(&state.config());
+    let active_job = ActiveVlmJob {
+        item_id: job.item_id,
+        filename: short_display_filename(&prepared.file.current_path, &prepared.file.original_filename),
+        started_at: now_unix_secs(),
+        profile_label: profile_label.clone(),
+        is_remote,
+    };
+    let (gpu_q_now, cpu_q_now) = query_queue_split(state).await;
+    let (telemetry, _) = state.update_gpu_telemetry(|tel| {
+        tel.is_remote = is_remote;
+        tel.profile_label = Some(profile_label);
+        tel.active_job = Some(active_job);
+        tel.queue_pending = gpu_q_now;
+        tel.cpu_queue_pending = cpu_q_now;
+    });
+    publish_gpu_telemetry_now(state, loop_state, telemetry);
 
     let req_for_task = prepared.request;
     let classify_handle = tokio::task::spawn_blocking(move || backend.classify(&req_for_task));
@@ -641,6 +730,7 @@ async fn run_claimed_gpu_job(
         Some(Ok(Ok(json))) => json,
         Some(Ok(Err(err))) => {
             fail_gpu_job(state, job, &err.to_string()).await;
+            clear_active_job_and_publish(state, loop_state).await;
             return;
         }
         Some(Err(join_err)) => {
@@ -650,6 +740,7 @@ async fn run_claimed_gpu_job(
                 &format!("VLM classify task panicked: {join_err}"),
             )
             .await;
+            clear_active_job_and_publish(state, loop_state).await;
             return;
         }
         None => return,
@@ -662,6 +753,7 @@ async fn run_claimed_gpu_job(
         &prepared.file,
         &prepared.allowed_categories,
         &raw_json,
+        started_instant,
     )
     .await;
 }
@@ -673,6 +765,7 @@ async fn finish_claimed_gpu_job(
     file: &FileEntry,
     allowed_categories: &[String],
     raw_json: &str,
+    started_instant: Instant,
 ) {
     let cfg = state.config();
     let sanitized = match sanitize_vlm_output(
@@ -685,6 +778,7 @@ async fn finish_claimed_gpu_job(
         Ok(out) => out,
         Err(err) => {
             fail_gpu_job(state, job, &err.to_string()).await;
+            clear_active_job_and_publish(state, loop_state).await;
             return;
         }
     };
@@ -712,17 +806,44 @@ async fn finish_claimed_gpu_job(
     match persist_res {
         Ok(Ok(detail)) => {
             loop_state.last_activity = Some(Instant::now());
-            if state.cpu_ai.text_available() {
-                let tag_slugs: Vec<String> = detail.tags.iter().map(|t| t.slug.clone()).collect();
-                if let Err(err) =
+            let tag_slugs: Vec<String> = detail.tags.iter().map(|t| t.slug.clone()).collect();
+            if state.cpu_ai.text_available()
+                && let Err(err) =
                     embed_text_for_item(state, &detail.item, detail.file.as_ref(), &tag_slugs).await
-                {
-                    tracing::warn!(item_id = %item_id, error = %err, "post-VLM text re-embed failed");
-                }
+            {
+                tracing::warn!(item_id = %item_id, error = %err, "post-VLM text re-embed failed");
             }
             complete_gpu_job(state, job, Some(detail.item.status)).await;
+            let completed_at = now_unix_secs();
+            let filename = short_display_filename(&file.current_path, &file.original_filename);
+            let category_slug = detail.item.category_slug.clone();
+            let activity = RecentVlmActivity {
+                item_id,
+                filename: filename.clone(),
+                category_slug: category_slug.clone(),
+                tags: tag_slugs.into_iter().take(4).collect(),
+                completed_at,
+                duration_secs: started_instant.elapsed().as_secs_f32(),
+            };
+            let (avg_secs, recent, count) = loop_state.record_completion(activity);
+            let (gpu_q_now, cpu_q_now) = query_queue_split(state).await;
+            let (telemetry, _) = state.update_gpu_telemetry(|tel| {
+                tel.active_job = None;
+                tel.avg_secs_per_item = avg_secs;
+                tel.recent_completions = recent;
+                tel.completed_session_count = count;
+                tel.last_completed_filename = Some(filename);
+                tel.last_completed_category = category_slug;
+                tel.last_completed_at = Some(completed_at);
+                tel.queue_pending = gpu_q_now;
+                tel.cpu_queue_pending = cpu_q_now;
+            });
+            publish_gpu_telemetry_now(state, loop_state, telemetry);
         }
-        Ok(Err(err)) => fail_gpu_job(state, job, &err.to_string()).await,
+        Ok(Err(err)) => {
+            fail_gpu_job(state, job, &err.to_string()).await;
+            clear_active_job_and_publish(state, loop_state).await;
+        }
         Err(join_err) => {
             fail_gpu_job(
                 state,
@@ -730,6 +851,7 @@ async fn finish_claimed_gpu_job(
                 &format!("persist VLM task panicked: {join_err}"),
             )
             .await;
+            clear_active_job_and_publish(state, loop_state).await;
         }
     }
 }
@@ -930,6 +1052,7 @@ async fn requeue_preempted_gpu_job(
             tel.state = next_state;
             tel.child_pid = None;
             tel.loaded_model = None;
+            tel.active_job = None;
         });
         state.publish_event(SseEvent::GpuStateChanged { telemetry });
         state.publish_event(SseEvent::JobUpdated {
@@ -1136,4 +1259,69 @@ fn maybe_publish_telemetry(
         loop_state.last_sse_emit = Some(now);
         state.publish_event(SseEvent::GpuStateChanged { telemetry });
     }
+}
+
+fn publish_gpu_telemetry_now(
+    state: &AppState,
+    loop_state: &mut GpuLoopState,
+    telemetry: casier_protocol::api::GpuTelemetry,
+) {
+    loop_state.last_sse_emit = Some(Instant::now());
+    state.publish_event(SseEvent::GpuStateChanged { telemetry });
+}
+
+async fn clear_active_job_and_publish(state: &AppState, loop_state: &mut GpuLoopState) {
+    let (gpu_q_now, cpu_q_now) = query_queue_split(state).await;
+    let (telemetry, _) = state.update_gpu_telemetry(|tel| {
+        tel.active_job = None;
+        tel.queue_pending = gpu_q_now;
+        tel.cpu_queue_pending = cpu_q_now;
+    });
+    publish_gpu_telemetry_now(state, loop_state, telemetry);
+}
+
+fn active_profile_display(config: &CasierConfig) -> (String, bool) {
+    let is_remote = config.ai_gpu.effective_remote_profile().is_some();
+    let label = config.ai_gpu.active_vlm_profile().ok().map_or_else(
+        || config.ai_gpu.active_profile.clone(),
+        |p| p.display_label(&config.ai_gpu.active_profile),
+    );
+    (label, is_remote)
+}
+
+fn short_display_filename(current_path: &str, original_filename: &str) -> String {
+    std::path::Path::new(current_path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(original_filename)
+        .to_owned()
+}
+
+async fn query_queue_split(state: &AppState) -> (u64, u64) {
+    let db = state.db.clone();
+    tokio::task::spawn_blocking(move || {
+        let db_guard = db.lock().unwrap_or_else(PoisonError::into_inner);
+        let conn = db_guard.conn();
+        let gpu_q: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM jobs WHERE kind = 'gpu_vlm' AND status = 'queued'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap_or(0);
+        let cpu_q: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM jobs WHERE kind != 'gpu_vlm' AND status = 'queued'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap_or(0);
+        (
+            u64::try_from(gpu_q).unwrap_or(0),
+            u64::try_from(cpu_q).unwrap_or(0),
+        )
+    })
+    .await
+    .unwrap_or((0, 0))
 }

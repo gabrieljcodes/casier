@@ -6,13 +6,13 @@ pub mod domain;
 pub mod error;
 
 pub use api::{
-    ApiError, CategoryMeta, ConfigResponse, CpuRuntimeStatus, DoctorCheck, DoctorReport,
-    DoctorStatus, DryRunAction, DryRunResponse, ErrorCode, EventInput, GpuActionResponse,
-    GpuTelemetry, InboxRequest, InboxResponse, IngestRequest, IngestResponse, ItemDetail,
-    ItemSummary, ListItemsQuery, ListItemsResponse, ListView, MetaResponse, ModelKind,
+    ActiveVlmJob, ApiError, CategoryMeta, ConfigResponse, CpuRuntimeStatus, DoctorCheck,
+    DoctorReport, DoctorStatus, DryRunAction, DryRunResponse, ErrorCode, EventInput,
+    GpuActionResponse, GpuTelemetry, InboxRequest, InboxResponse, IngestRequest, IngestResponse,
+    ItemDetail, ItemSummary, ListItemsQuery, ListItemsResponse, ListView, MetaResponse, ModelKind,
     ModelStatusEntry, ModelStatusResponse, MoveRequest, MoveResponse, PatchConfigRequest,
-    PinRequest, PinResponse, ProfileSummaryDto, RelatedItemSummary, RetriageRequest,
-    RetriageResponse, SearchHit, SearchMatchSource, SearchQuery, SearchResponse,
+    PinRequest, PinResponse, ProfileSummaryDto, RecentVlmActivity, RelatedItemSummary,
+    RetriageRequest, RetriageResponse, SearchHit, SearchMatchSource, SearchQuery, SearchResponse,
     SimilarFileRequest, SimilarQuery, SseEvent, StatusResponse, TagMeta, TestProfileRequest,
     TestProfileResponse, ThunarActionMode, ThunarActionResult, UndoRequest, UndoResponse,
     UpsertProfileRequest, ViewCounts,
@@ -20,7 +20,7 @@ pub use api::{
 pub use config::{
     AiCpuConfig, AiGpuConfig, CasierConfig, CategoryConfig, GeneralConfig, InboxConfig,
     MirrorConfig, NotesMirrorMode, OcrConfig, OrganizerConfig, PathsConfig, ResolvedRemoteProfile,
-    ServerConfig, VlmProfile, VlmProfileKind, default_categories, default_config_path,
+    ServerConfig, UiLocale, VlmProfile, VlmProfileKind, default_categories, default_config_path,
     default_config_path_with_lookup, default_reserved_tags, default_uds_path,
     default_uds_path_with_lookup, default_vlm_profiles, expand_path, expand_path_with_lookup,
 };

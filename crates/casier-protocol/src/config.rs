@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 
@@ -86,6 +87,62 @@ impl CasierConfig {
     }
 }
 
+/// UI display language persisted in `general.locale`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum UiLocale {
+    /// English (default).
+    #[default]
+    #[serde(rename = "en")]
+    En,
+    /// Brazilian Portuguese.
+    #[serde(rename = "pt-BR")]
+    PtBr,
+}
+
+impl UiLocale {
+    /// All supported UI locales in declaration order.
+    pub const ALL: &'static [Self] = &[Self::En, Self::PtBr];
+
+    /// Returns the canonical BCP-47 tag (`"en"` or `"pt-BR"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::En => "en",
+            Self::PtBr => "pt-BR",
+        }
+    }
+
+    /// Returns the native display label for locale pickers.
+    #[must_use]
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::En => "English (en)",
+            Self::PtBr => "Português (pt-BR)",
+        }
+    }
+}
+
+impl fmt::Display for UiLocale {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for UiLocale {
+    type Err = ProtocolError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim() {
+            "en" | "EN" | "en-US" | "en_US" => Ok(Self::En),
+            "pt-BR" | "pt-br" | "pt_BR" | "pt" => Ok(Self::PtBr),
+            other => Err(ProtocolError::InvalidEnumValue {
+                enum_name: "UiLocale",
+                value: other.to_owned(),
+            }),
+        }
+    }
+}
+
 /// General runtime preferences.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -94,6 +151,8 @@ pub struct GeneralConfig {
     pub dry_run: bool,
     /// Log level filter (e.g. `"info"`, `"debug"`).
     pub log_level: String,
+    /// UI display language (`"en"` or `"pt-BR"`).
+    pub locale: UiLocale,
     /// Language used for auto-generated filenames of generic downloads.
     pub rename_language: String,
     /// Language used for the canonical tag vocabulary.
@@ -105,6 +164,7 @@ impl Default for GeneralConfig {
         Self {
             dry_run: false,
             log_level: "info".to_owned(),
+            locale: UiLocale::default(),
             rename_language: "en".to_owned(),
             tags_language: "en".to_owned(),
         }
@@ -310,7 +370,7 @@ pub fn default_categories() -> Vec<CategoryConfig> {
     vec![
         CategoryConfig {
             slug: "references-visual".to_owned(),
-            folder: "Referências Visuais".to_owned(),
+            folder: "Visual References".to_owned(),
             description: "Visual inspiration, concept art, design references, and screenshots"
                 .to_owned(),
             path_override: None,
@@ -318,14 +378,14 @@ pub fn default_categories() -> Vec<CategoryConfig> {
         },
         CategoryConfig {
             slug: "videos-clips".to_owned(),
-            folder: "Vídeos & Clipes".to_owned(),
+            folder: "Videos & Clips".to_owned(),
             description: "Videos, screen recordings, animations, and short clips".to_owned(),
             path_override: None,
             deterministic_exts: vec_strings(&["mp4", "mkv", "webm", "mov", "avi", "m4v"]),
         },
         CategoryConfig {
             slug: "documents-pdfs".to_owned(),
-            folder: "Documentos & PDFs".to_owned(),
+            folder: "Documents & PDFs".to_owned(),
             description: "Documents, PDFs, papers, ebooks, spreadsheets, and slides".to_owned(),
             path_override: None,
             deterministic_exts: vec_strings(&[
@@ -334,7 +394,7 @@ pub fn default_categories() -> Vec<CategoryConfig> {
         },
         CategoryConfig {
             slug: "code-assets".to_owned(),
-            folder: "Código & Ativos".to_owned(),
+            folder: "Code & Assets".to_owned(),
             description: "Source code, configuration files, fonts, shaders, and 3D assets"
                 .to_owned(),
             path_override: None,
@@ -346,7 +406,7 @@ pub fn default_categories() -> Vec<CategoryConfig> {
         },
         CategoryConfig {
             slug: "installers-archives".to_owned(),
-            folder: "Instaladores & Pacotes".to_owned(),
+            folder: "Installers & Archives".to_owned(),
             description: "Archives, disk images, packages, and executable installers".to_owned(),
             path_override: None,
             deterministic_exts: vec_strings(&[

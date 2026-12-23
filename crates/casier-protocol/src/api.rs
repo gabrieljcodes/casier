@@ -7,7 +7,7 @@ use std::str::FromStr;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::config::VlmProfileKind;
+use crate::config::{UiLocale, VlmProfileKind};
 use crate::domain::{
     EventEntry, FileEntry, GpuState, Item, ItemKind, ItemRelation, ItemStatus, ItemVectorMeta,
     JobKind, JobStatus, LedgerOp, LedgerOpKind, RelationKind, SearchMode, TagAssignment,
@@ -88,6 +88,40 @@ pub struct ApiError {
     pub details: Option<serde_json::Value>,
 }
 
+/// Currently executing `gpu_vlm` classification job exposed in [`GpuTelemetry`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActiveVlmJob {
+    /// Item `UUIDv7` currently being analyzed.
+    pub item_id: Uuid,
+    /// Short display filename (e.g. `"sketch.png"`).
+    pub filename: String,
+    /// Unix epoch timestamp (seconds) when VLM inference began.
+    pub started_at: i64,
+    /// Active VLM profile label or model identifier.
+    pub profile_label: String,
+    /// `true` when executed against a remote OpenAI-compatible server.
+    pub is_remote: bool,
+}
+
+/// Summary of a recently completed `gpu_vlm` classification job.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RecentVlmActivity {
+    /// Classified item `UUIDv7`.
+    pub item_id: Uuid,
+    /// Short display filename.
+    pub filename: String,
+    /// Assigned category slug, if any.
+    #[serde(default)]
+    pub category_slug: Option<String>,
+    /// Up to a few top tags attached during classification.
+    #[serde(default)]
+    pub tags: Vec<String>,
+    /// Unix epoch timestamp (seconds) when classification completed.
+    pub completed_at: i64,
+    /// Measured wall-clock inference duration in seconds.
+    pub duration_secs: f32,
+}
+
 /// Live GPU telemetry and scheduler status snapshot.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GpuTelemetry {
@@ -117,6 +151,39 @@ pub struct GpuTelemetry {
     /// Total number of mid-batch or idle-safe GPU preemptions since daemon start.
     #[serde(default)]
     pub preemptions: u64,
+    /// `true` when the active VLM profile routes to a remote OpenAI-compatible server.
+    #[serde(default)]
+    pub is_remote: bool,
+    /// Human-readable active VLM profile label.
+    #[serde(default)]
+    pub profile_label: Option<String>,
+    /// Currently executing `gpu_vlm` job, when actively classifying.
+    #[serde(default)]
+    pub active_job: Option<ActiveVlmJob>,
+    /// Up to 5 most recently completed `gpu_vlm` jobs (newest first).
+    #[serde(default)]
+    pub recent_completions: Vec<RecentVlmActivity>,
+    /// Number of `gpu_vlm` jobs completed since daemon start.
+    #[serde(default)]
+    pub completed_session_count: u64,
+    /// Rolling average seconds per classified item across the last ~10 jobs.
+    #[serde(default)]
+    pub avg_secs_per_item: Option<f32>,
+    /// Filename of the most recently classified item.
+    #[serde(default)]
+    pub last_completed_filename: Option<String>,
+    /// Category slug assigned to the most recently classified item.
+    #[serde(default)]
+    pub last_completed_category: Option<String>,
+    /// Unix epoch timestamp (seconds) of the most recent completion.
+    #[serde(default)]
+    pub last_completed_at: Option<i64>,
+    /// Queued `gpu_vlm` jobs waiting for classification.
+    #[serde(default)]
+    pub queue_pending: u64,
+    /// Queued Tier 1 CPU jobs (`cpu_extract`, `cpu_embed`, `cpu_ocr`).
+    #[serde(default)]
+    pub cpu_queue_pending: u64,
 }
 
 /// Response payload for `POST /v1/gpu/drain` and `POST /v1/gpu/evict`.
@@ -506,6 +573,9 @@ pub struct MetaResponse {
     /// Most frequently used canonical tags across the library (ordered by count desc).
     #[serde(default)]
     pub top_tags: Vec<TagMeta>,
+    /// Configured `ai_gpu.reserved_tags` that currently have `usage_count > 0`, for pinning in the sidebar.
+    #[serde(default)]
+    pub reserved_tags: Vec<TagMeta>,
 }
 
 /// Query parameters for `GET /v1/items`.
@@ -791,6 +861,7 @@ pub struct UndoResponse {
 }
 
 /// Server-Sent Event payload emitted on `GET /v1/events`.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "event", content = "data", rename_all = "snake_case")]
 pub enum SseEvent {
@@ -854,6 +925,9 @@ pub enum SseEvent {
         active_profile: String,
         /// Current `dry_run` flag.
         dry_run: bool,
+        /// Current UI locale when provided.
+        #[serde(default)]
+        locale: Option<UiLocale>,
     },
     /// Periodic keep-alive tick.
     Heartbeat {
@@ -1086,6 +1160,9 @@ pub struct ProfileSummaryDto {
 pub struct ConfigResponse {
     /// Whether `dry_run` simulation mode is active.
     pub dry_run: bool,
+    /// UI display language (`"en"` or `"pt-BR"`).
+    #[serde(default)]
+    pub locale: UiLocale,
     /// Cooling period in seconds before moving classified items.
     pub cooling_period_secs: u64,
     /// Resolved watched downloads directory.
@@ -1124,6 +1201,9 @@ pub struct PatchConfigRequest {
     /// Toggle `general.dry_run`.
     #[serde(default)]
     pub dry_run: Option<bool>,
+    /// Update `general.locale`.
+    #[serde(default)]
+    pub locale: Option<UiLocale>,
     /// Update `organizer.cooling_period_secs`.
     #[serde(default)]
     pub cooling_period_secs: Option<u64>,

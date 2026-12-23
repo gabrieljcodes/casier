@@ -539,7 +539,11 @@ pub fn format_sse_event(event: &SseEvent) -> String {
         SseEvent::ConfigUpdated {
             active_profile,
             dry_run,
-        } => format!("config_updated   profile={active_profile}  dry_run={dry_run}"),
+            locale,
+        } => match locale {
+            Some(loc) => format!("config_updated   profile={active_profile}  dry_run={dry_run}  locale={loc}"),
+            None => format!("config_updated   profile={active_profile}  dry_run={dry_run}"),
+        },
         SseEvent::Heartbeat { ts } => format!("heartbeat        ts={ts}"),
     }
 }
