@@ -13,6 +13,19 @@ use crate::gpu::supervisor::parse_loopback_bind_addr;
 
 const MAX_ERROR_BODY_CHARS: usize = 512;
 const CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(10);
+const MAX_IDLE_CONNECTIONS: usize = 4;
+const MAX_IDLE_CONNECTIONS_PER_HOST: usize = 2;
+const MAX_IDLE_CONN_AGE: Duration = Duration::from_secs(120);
+
+fn build_pooled_agent() -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .max_idle_connections(MAX_IDLE_CONNECTIONS)
+        .max_idle_connections_per_host(MAX_IDLE_CONNECTIONS_PER_HOST)
+        .max_idle_age(MAX_IDLE_CONN_AGE)
+        .build()
+        .into()
+}
 
 /// Structured request issued to a [`VlmBackend`].
 #[derive(Debug, Clone)]
@@ -37,11 +50,25 @@ pub trait VlmBackend: Send + Sync {
 
 /// HTTP client speaking `OpenAI` `/v1/chat/completions` over loopback or an explicitly
 /// configured remote HTTPS/HTTP endpoint.
-#[derive(Debug, Clone)]
+///
+/// Reuses a pooled [`ureq::Agent`] so consecutive requests keep TLS/TCP connections alive
+/// (avoiding repeated DNS lookups and TLS handshakes).
+#[derive(Clone)]
 pub struct OpenAiVlmClient {
     base_url: String,
     model: Option<String>,
     api_key: Option<String>,
+    agent: ureq::Agent,
+}
+
+impl std::fmt::Debug for OpenAiVlmClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OpenAiVlmClient")
+            .field("base_url", &self.base_url)
+            .field("model", &self.model)
+            .field("has_api_key", &self.api_key.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 impl OpenAiVlmClient {
@@ -64,6 +91,7 @@ impl OpenAiVlmClient {
             base_url: format!("http://{authority}"),
             model: None,
             api_key: None,
+            agent: build_pooled_agent(),
         })
     }
 
@@ -111,6 +139,7 @@ impl OpenAiVlmClient {
             base_url: normalized,
             model,
             api_key,
+            agent: build_pooled_agent(),
         })
     }
 
@@ -144,13 +173,13 @@ impl OpenAiVlmClient {
     pub fn probe_models(&self, timeout: Duration) -> CoreResult<(u16, Vec<String>, u64)> {
         let endpoint = format!("{}/v1/models", self.base_url);
         let started = Instant::now();
-        let agent: ureq::Agent = ureq::Agent::config_builder()
-            .http_status_as_error(false)
-            .timeout_global(Some(timeout))
-            .build()
-            .into();
 
-        let mut request = agent.get(&endpoint);
+        let mut request = self
+            .agent
+            .get(&endpoint)
+            .config()
+            .timeout_global(Some(timeout))
+            .build();
         if let Some(ref key) = self.api_key {
             request = request.header("authorization", &format!("Bearer {key}"));
         }
@@ -222,14 +251,12 @@ impl VlmBackend for OpenAiVlmClient {
         let endpoint = format!("{}/v1/chat/completions", self.base_url);
         let payload =
             serde_json::to_vec(&Self::build_request_body_with_model(req, self.model.as_deref()))?;
-        let agent: ureq::Agent = ureq::Agent::config_builder()
-            .http_status_as_error(false)
+        let mut request = self
+            .agent
+            .post(&endpoint)
+            .config()
             .timeout_global(Some(req.timeout))
             .build()
-            .into();
-
-        let mut request = agent
-            .post(&endpoint)
             .header("content-type", "application/json");
         if let Some(ref key) = self.api_key {
             request = request.header("authorization", &format!("Bearer {key}"));
@@ -443,5 +470,88 @@ mod tests {
         };
         let body = OpenAiVlmClient::build_request_body_with_model(&req, Some("qwen3-vl"));
         assert_eq!(body["model"], "qwen3-vl");
+    }
+
+    #[test]
+    fn reuses_keep_alive_connection_across_calls() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicUsize;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let accepts_srv = Arc::clone(&accepts);
+
+        let handle = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept client");
+            accepts_srv.fetch_add(1, Ordering::SeqCst);
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .expect("set read timeout");
+
+            let body = r#"{"choices":[{"message":{"content":"{\"ok\":true}"}}]}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{body}",
+                body.len()
+            );
+
+            for _ in 0..2 {
+                let mut buf = Vec::new();
+                let mut chunk = [0_u8; 4096];
+                let header_end = loop {
+                    let n = stream.read(&mut chunk).expect("read request headers");
+                    assert!(n > 0, "client closed connection prematurely");
+                    buf.extend_from_slice(&chunk[..n]);
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos + 4;
+                    }
+                };
+                let headers = String::from_utf8_lossy(&buf[..header_end]);
+                let content_len: usize = headers
+                    .lines()
+                    .find_map(|line| {
+                        let (k, v) = line.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                while buf.len() < header_end + content_len {
+                    let n = stream.read(&mut chunk).expect("read request body");
+                    assert!(n > 0, "client closed body prematurely");
+                    buf.extend_from_slice(&chunk[..n]);
+                }
+                stream
+                    .write_all(response.as_bytes())
+                    .expect("write response");
+                stream.flush().expect("flush response");
+            }
+        });
+
+        let client = OpenAiVlmClient::new(&format!("http://{addr}")).expect("loopback client");
+        let req = VlmRequest {
+            messages: vec![json!({"role": "user", "content": "hi"})],
+            json_schema: json!({"type": "object"}),
+            max_tokens: 64,
+            timeout: Duration::from_secs(5),
+            reasoning_off: true,
+        };
+        assert_eq!(
+            client.classify(&req).expect("first call"),
+            r#"{"ok":true}"#
+        );
+        assert_eq!(
+            client.classify(&req).expect("second call"),
+            r#"{"ok":true}"#
+        );
+        drop(client);
+        handle.join().expect("server thread joined");
+        assert_eq!(
+            accepts.load(Ordering::SeqCst),
+            1,
+            "expected both calls to share one keep-alive TCP connection"
+        );
     }
 }

@@ -28,12 +28,23 @@ use crate::worker::{OCR_MARKER, embed_text_for_item, load_visual_images};
 
 const GPU_SSE_THROTTLE: Duration = Duration::from_secs(3);
 const WATCHDOG_POLL_INTERVAL: Duration = Duration::from_millis(200);
-const VLM_MAX_TOKENS: u32 = 1024;
+// Generous ceiling so reasoning-capable VLMs (which may emit reasoning_content before JSON)
+// do not truncate mid-output and return empty content.
+const VLM_MAX_TOKENS: u32 = 2048;
+
+type RemoteCacheKey = (String, Option<String>, Option<String>);
+
+struct CachedRemoteBackend {
+    key: RemoteCacheKey,
+    backend: std::sync::Arc<dyn VlmBackend>,
+    label: String,
+}
 
 struct GpuLoopState {
     last_sse_emit: Option<Instant>,
     last_activity: Option<Instant>,
     baseline_external_vram_mib: Option<u64>,
+    cached_remote: Option<CachedRemoteBackend>,
 }
 
 impl GpuLoopState {
@@ -42,6 +53,7 @@ impl GpuLoopState {
             last_sse_emit: None,
             last_activity: None,
             baseline_external_vram_mib: None,
+            cached_remote: None,
         }
     }
 }
@@ -99,17 +111,19 @@ async fn run_gpu_tick(
     if state.gpu_evict_requested.swap(false, Ordering::AcqRel) {
         loop_state.baseline_external_vram_mib = None;
         loop_state.last_activity = None;
+        loop_state.cached_remote = None;
         state.shutdown_gpu_supervisor(Some(GpuState::Idle)).await;
         return;
     }
 
     let cfg = state.config();
     if state.vlm_backend_override.is_none()
-        && let Some(remote_res) = build_remote_vlm_backend(&cfg)
+        && let Some(remote_res) = build_remote_vlm_backend(&cfg, &mut loop_state.cached_remote)
     {
         run_remote_gpu_tick(state, loop_state, remote_res, shutdown).await;
         return;
     }
+    loop_state.cached_remote = None;
 
     let snap = match probe_gpu_async(state).await {
         Ok(Some(snap)) => snap,
@@ -196,6 +210,7 @@ async fn run_gpu_tick(
 
 fn build_remote_vlm_backend(
     config: &CasierConfig,
+    cache: &mut Option<CachedRemoteBackend>,
 ) -> Option<casier_core::CoreResult<(std::sync::Arc<dyn VlmBackend>, String)>> {
     let remote = config.ai_gpu.effective_remote_profile()?;
 
@@ -222,6 +237,7 @@ fn build_remote_vlm_backend(
                 }
             }
             Err(err) => {
+                *cache = None;
                 return Some(Err(CoreError::Io(std::io::Error::other(format!(
                     "failed reading remote profile api_key_file: {err}"
                 )))));
@@ -229,12 +245,28 @@ fn build_remote_vlm_backend(
         }
     }
 
+    let cache_key: RemoteCacheKey = (remote.base_url.clone(), remote.model.clone(), api_key.clone());
+    if let Some(cached) = cache.as_ref()
+        && cached.key == cache_key
+    {
+        return Some(Ok((std::sync::Arc::clone(&cached.backend), cached.label.clone())));
+    }
+
     let client = match OpenAiVlmClient::new_remote(&remote.base_url, remote.model, api_key) {
         Ok(c) => c,
-        Err(err) => return Some(Err(err)),
+        Err(err) => {
+            *cache = None;
+            return Some(Err(err));
+        }
     };
     let label = client.display_label();
-    Some(Ok((std::sync::Arc::new(client), label)))
+    let backend: std::sync::Arc<dyn VlmBackend> = std::sync::Arc::new(client);
+    *cache = Some(CachedRemoteBackend {
+        key: cache_key,
+        backend: std::sync::Arc::clone(&backend),
+        label: label.clone(),
+    });
+    Some(Ok((backend, label)))
 }
 
 #[allow(clippy::too_many_lines)]
