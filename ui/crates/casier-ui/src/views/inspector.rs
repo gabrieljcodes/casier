@@ -587,11 +587,12 @@ impl InspectorView {
         }
         content = content.child(tags_box);
 
-        // 3) Transcript & OCR / Texto expansível
+        // 3) Transcript (collapsed by default so AI Description & Tags lead) & OCR / Text
         let (ocr_prefix, maybe_transcript) = split_body_and_transcript(&detail.item.body_text);
         if maybe_transcript.is_some() || detail.item.transcript_source.is_some() {
             let expanded = self.transcript_expanded;
             let tr_strings = i18n::strings(self.nav.read(cx).locale);
+            let char_count = maybe_transcript.map_or(0, |s| s.chars().count());
             let source_badge = detail
                 .item
                 .transcript_source
@@ -601,99 +602,87 @@ impl InspectorView {
                     }
                     _ => src.as_str().to_owned(),
                 });
-            let tr_text = maybe_transcript.unwrap_or(tr_strings.insp_transcript_empty);
-            let preview_text: String = if expanded {
-                tr_text.chars().take(6000).collect()
+            let toggle_label = if expanded {
+                tr_strings.insp_hide_transcript.to_owned()
             } else {
-                let mut s: String = tr_text.chars().take(200).collect();
-                if tr_text.chars().count() > 200 {
-                    s.push('…');
-                }
-                s
+                format!("{} ({char_count} chars)", tr_strings.insp_show_transcript_prefix)
             };
-            content = content.child(
-                div()
-                    .p(px(10.0))
-                    .bg(t.card)
-                    .border_1()
-                    .border_color(t.border_hairline)
-                    .rounded(Theme::radius_panel())
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.0))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(6.0))
-                            .child(
+            let mut tr_card = div()
+                .p(px(10.0))
+                .bg(t.card)
+                .border_1()
+                .border_color(t.border_hairline)
+                .rounded(Theme::radius_panel())
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .font_family(FONT_MONO)
+                                .text_size(px(10.0))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(t.text_muted)
+                                .child(tr_strings.insp_sec_transcript),
+                        )
+                        .when_some(source_badge, |el, badge| {
+                            el.child(
                                 div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(6.0))
-                                    .child(
-                                        div()
-                                            .font_family(FONT_MONO)
-                                            .text_size(px(10.0))
-                                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                                            .text_color(t.text_muted)
-                                            .child(tr_strings.insp_sec_transcript),
-                                    )
-                                    .when_some(source_badge, |el, badge| {
-                                        el.child(
-                                            div()
-                                                .px(px(5.0))
-                                                .py(px(1.0))
-                                                .bg(t.rail)
-                                                .border_1()
-                                                .border_color(t.border_hairline)
-                                                .rounded(Theme::radius_control())
-                                                .font_family(FONT_MONO)
-                                                .text_size(px(9.0))
-                                                .text_color(t.status_ok)
-                                                .child(badge),
-                                        )
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .id("insp-transcript-toggle")
-                                    .px(px(6.0))
+                                    .px(px(5.0))
                                     .py(px(1.0))
                                     .bg(t.rail)
                                     .border_1()
                                     .border_color(t.border_hairline)
                                     .rounded(Theme::radius_control())
                                     .font_family(FONT_MONO)
-                                    .text_size(px(9.5))
-                                    .text_color(t.text_secondary)
-                                    .hover(|s| s.bg(t.hover))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.transcript_expanded = !this.transcript_expanded;
-                                        cx.notify();
-                                    }))
-                                    .child(if expanded {
-                                        tr_strings.insp_show_less
-                                    } else {
-                                        tr_strings.insp_show_more
-                                    }),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .font_family(FONT_SANS)
-                            .text_size(px(font_size::XS))
-                            .text_color(if maybe_transcript.is_some() {
-                                t.text_secondary
-                            } else {
-                                t.text_muted
-                            })
-                            .child(preview_text),
-                    ),
-            );
+                                    .text_size(px(9.0))
+                                    .text_color(t.status_ok)
+                                    .child(badge),
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .id("insp-transcript-toggle")
+                        .px(px(7.0))
+                        .py(px(3.0))
+                        .bg(t.rail)
+                        .border_1()
+                        .border_color(t.border_hairline)
+                        .rounded(Theme::radius_control())
+                        .font_family(FONT_MONO)
+                        .text_size(px(9.5))
+                        .text_color(t.text_secondary)
+                        .hover(|s| s.bg(t.hover))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.transcript_expanded = !this.transcript_expanded;
+                            cx.notify();
+                        }))
+                        .child(toggle_label),
+                );
+            if expanded {
+                let tr_text = maybe_transcript.map_or_else(
+                    || tr_strings.insp_transcript_empty.to_owned(),
+                    |s| s.chars().take(6000).collect::<String>(),
+                );
+                tr_card = tr_card.child(
+                    div()
+                        .font_family(FONT_SANS)
+                        .text_size(px(font_size::XS))
+                        .text_color(if maybe_transcript.is_some() {
+                            t.text_secondary
+                        } else {
+                            t.text_muted
+                        })
+                        .child(tr_text),
+                );
+            }
+            content = content.child(tr_card);
         }
 
         if !ocr_prefix.is_empty() {
@@ -767,11 +756,12 @@ impl InspectorView {
             );
         }
 
-        // 4) Proveniência técnica (JetBrains Mono)
-        let mut prov = section_card("PROVENIÊNCIA", &t);
-        prov = prov.child(kv_row("status", detail.item.status.as_str(), &t));
+        // 4) Provenance (JetBrains Mono)
+        let p_strings = i18n::strings(self.nav.read(cx).locale);
+        let mut prov = section_card(p_strings.insp_sec_provenance, &t);
+        prov = prov.child(kv_row(p_strings.insp_kv_status, detail.item.status.as_str(), &t));
         if let Some(ref folder) = category_folder {
-            prov = prov.child(kv_row("categoria", folder, &t));
+            prov = prov.child(kv_row(p_strings.insp_kv_category, folder, &t));
         }
         if let Some(ref url) = detail.item.origin_url {
             prov = prov.child(kv_row("origin_url", url, &t));
@@ -780,8 +770,8 @@ impl InspectorView {
             prov = prov.child(kv_row("referrer", referrer, &t));
         }
         if let Some(ref file) = detail.file {
-            prov = prov.child(kv_row("arquivo", &file.original_filename, &t));
-            prov = prov.child(kv_row("destino", &file.current_path, &t));
+            prov = prov.child(kv_row(p_strings.insp_kv_file, &file.original_filename, &t));
+            prov = prov.child(kv_row(p_strings.insp_kv_dest, &file.current_path, &t));
             if let Some(ref symlink) = file.recent_symlink_path {
                 prov = prov.child(kv_row("symlink", symlink, &t));
             }
@@ -793,9 +783,9 @@ impl InspectorView {
             }
         }
         if let Some(ref event) = detail.event {
-            prov = prov.child(kv_row("fuso", &event.timezone, &t));
+            prov = prov.child(kv_row(p_strings.insp_kv_timezone, &event.timezone, &t));
             if let Some(ref loc) = event.location {
-                prov = prov.child(kv_row("local", loc, &t));
+                prov = prov.child(kv_row(p_strings.insp_kv_location, loc, &t));
             }
             if let Some(ref ics) = event.ics_path {
                 prov = prov.child(kv_row("ics", ics, &t));
@@ -808,7 +798,7 @@ impl InspectorView {
 
         // Sidecars section
         if !detail.sidecars.is_empty() {
-            let mut sc = section_card("SIDECARS ANEXADOS", &t);
+            let mut sc = section_card(p_strings.insp_sec_sidecars, &t);
             for sidecar in &detail.sidecars {
                 sc = sc.child(
                     div()
@@ -835,7 +825,7 @@ impl InspectorView {
 
         // Relations section
         if !detail.relations.is_empty() {
-            let mut rels = section_card("RELAÇÕES", &t);
+            let mut rels = section_card(p_strings.insp_sec_relations, &t);
             for (idx, rel) in detail.relations.iter().take(6).enumerate() {
                 let dst_id = rel.dst_item_id;
                 rels = rels.child(
@@ -874,7 +864,7 @@ impl InspectorView {
 
         // Ledger history section
         if !detail.ledger_ops.is_empty() {
-            let mut ledger = section_card("HISTÓRICO DO LEDGER", &t);
+            let mut ledger = section_card(p_strings.insp_sec_ledger, &t);
             for op in detail.ledger_ops.iter().take(6) {
                 let undone = op.undone_at.is_some();
                 let dst = op.dst_path.as_deref().unwrap_or("-");
@@ -903,7 +893,7 @@ impl InspectorView {
                                         .child(op.op_kind.as_str()),
                                 )
                                 .when(undone, |el| {
-                                    el.child(div().text_color(t.brass).child("REVERTIDO"))
+                                    el.child(div().text_color(t.brass).child(p_strings.insp_ledger_reverted))
                                 }),
                         )
                         .child(

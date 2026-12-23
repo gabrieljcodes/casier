@@ -942,7 +942,7 @@ impl Render for GridView {
                             .category_slug
                             .as_deref()
                             .map_or_else(
-                                || "Sem categoria".to_owned(),
+                                || i18n::strings(nav_snapshot.locale).ql_uncategorized.to_owned(),
                                 |slug| nav_snapshot.category_folder_label(slug),
                             );
                         let thumb_lookup = if let Some(ref f) = entry.file

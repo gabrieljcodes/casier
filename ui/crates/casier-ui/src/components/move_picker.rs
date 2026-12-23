@@ -563,7 +563,11 @@ impl Render for MovePicker {
                                                 .font_family(FONT_MONO)
                                                 .text_size(px(font_size::XS))
                                                 .text_color(t.text_secondary)
-                                                .child(format!("arquivo final: {preview}")),
+                                                .child(format!(
+                                                    "{} {preview}",
+                                                    i18n::strings(self.nav.read(cx).locale)
+                                                        .move_final_file_prefix
+                                                )),
                                         )
                                     }),
                             )

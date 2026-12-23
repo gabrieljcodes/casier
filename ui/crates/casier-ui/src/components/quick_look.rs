@@ -60,6 +60,7 @@ pub struct QuickLookModal {
     loading_preview: bool,
     preview_error: Option<String>,
     active_frame: u8,
+    transcript_expanded: bool,
     request_gen: u64,
     detail_op: Option<CancellableOp>,
     preview_op: Option<CancellableOp>,
@@ -83,6 +84,7 @@ impl QuickLookModal {
             loading_preview: false,
             preview_error: None,
             active_frame: 0,
+            transcript_expanded: false,
             request_gen: 0,
             detail_op: None,
             preview_op: None,
@@ -111,6 +113,13 @@ impl QuickLookModal {
     #[must_use]
     pub const fn has_preview_texture(&self) -> bool {
         self.preview_image.is_some()
+    }
+
+    /// Returns whether the Transcript section is expanded (defaults to `false`).
+    #[cfg(test)]
+    #[must_use]
+    pub const fn is_transcript_expanded(&self) -> bool {
+        self.transcript_expanded
     }
 
     /// Returns the best `xdg-open` target for the currently loaded item (file path or URL).
@@ -154,6 +163,7 @@ impl QuickLookModal {
         self.item_id = Some(item_id);
         self.detail = cached_detail.filter(|d| d.item.id == item_id);
         self.active_frame = 0;
+        self.transcript_expanded = false;
         self.preview_error = None;
 
         let Some(bridge) = self.bridge.clone() else {
@@ -520,12 +530,13 @@ impl QuickLookModal {
                 .into_any_element();
         };
 
+        let strings = i18n::strings(self.nav.read(cx).locale);
         let kind_label = match detail.item.kind {
-            ItemKind::Link => "LINK ARQUIVADO",
-            ItemKind::Note => "NOTA MARKDOWN",
-            ItemKind::Event => "COMPROMISSO .ICS",
-            ItemKind::File if is_pdf => "DOCUMENTO PDF",
-            ItemKind::File => "ARQUIVO",
+            ItemKind::Link => strings.ql_kind_link,
+            ItemKind::Note => strings.ql_kind_note,
+            ItemKind::Event => strings.ql_kind_event,
+            ItemKind::File if is_pdf => strings.ql_kind_pdf,
+            ItemKind::File => strings.ql_kind_file,
         };
 
         let mut reader = div()
@@ -588,13 +599,13 @@ impl QuickLookModal {
                 .text_size(px(font_size::XS))
                 .text_color(t.text_secondary)
                 .font_features(tabular_nums())
-                .child(format!("Fuso: {}", ev.timezone))
-                .child(format!("Início (UTC): {}", ev.dtstart_utc));
+                .child(format!("{} {}", strings.ql_timezone, ev.timezone))
+                .child(format!("{} {}", strings.ql_start_utc, ev.dtstart_utc));
             if let Some(end) = ev.dtend_utc {
-                ev_box = ev_box.child(format!("Fim (UTC): {end}"));
+                ev_box = ev_box.child(format!("{} {end}", strings.ql_end_utc));
             }
             if let Some(ref loc) = ev.location {
-                ev_box = ev_box.child(format!("Local: {loc}"));
+                ev_box = ev_box.child(format!("{} {loc}", strings.ql_location));
             }
             reader = reader.child(ev_box);
         }
@@ -686,6 +697,7 @@ impl QuickLookModal {
     #[allow(clippy::too_many_lines)]
     fn render_sidebar(&self, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme;
+        let strings = i18n::strings(self.nav.read(cx).locale);
         let Some(ref detail) = self.detail else {
             return div()
                 .w(px(340.0))
@@ -699,9 +711,9 @@ impl QuickLookModal {
                 .text_size(px(font_size::XS))
                 .text_color(t.text_muted)
                 .child(if self.loading_detail {
-                    "Carregando metadados..."
+                    strings.ql_loading_meta
                 } else {
-                    "Sem metadados carregados."
+                    strings.ql_no_meta
                 })
                 .into_any_element();
         };
@@ -713,14 +725,13 @@ impl QuickLookModal {
             .category_slug
             .as_deref()
             .map_or_else(
-                || "Sem categoria".to_owned(),
+                || strings.ql_uncategorized.to_owned(),
                 |slug| self.nav.read(cx).category_folder_label(slug),
             );
         let open_target = select_open_target(detail);
         let reveal_path = select_reveal_path(detail);
         let can_transcribe = is_audio_or_video(detail) && detail.item.transcript_source.is_none();
         let has_undo = detail.ledger_ops.iter().any(|op| op.undone_at.is_none());
-        let strings = i18n::strings(self.nav.read(cx).locale);
 
         let mut pane = div()
             .id("ql-meta-scroll")
@@ -769,7 +780,7 @@ impl QuickLookModal {
         if let Some(target) = open_target {
             actions = actions.child(ql_button(
                 "ql-act-open",
-                "Abrir no app padrão",
+                strings.ql_btn_open_default,
                 true,
                 &t,
                 cx.listener(move |_, _, _, cx| {
@@ -780,7 +791,7 @@ impl QuickLookModal {
         if let Some(path) = reveal_path {
             actions = actions.child(ql_button(
                 "ql-act-thunar",
-                "Thunar",
+                strings.ql_btn_thunar,
                 false,
                 &t,
                 cx.listener(move |_, _, _, cx| {
@@ -791,7 +802,7 @@ impl QuickLookModal {
         actions = actions
             .child(ql_button(
                 "ql-act-move",
-                "Mover pasta",
+                strings.ql_btn_move,
                 false,
                 &t,
                 cx.listener(move |_, _, _, cx| {
@@ -800,7 +811,7 @@ impl QuickLookModal {
             ))
             .child(ql_button(
                 "ql-act-similar",
-                "Similares",
+                strings.ql_btn_similar,
                 false,
                 &t,
                 cx.listener(move |_, _, _, cx| {
@@ -824,7 +835,7 @@ impl QuickLookModal {
         if has_undo {
             actions = actions.child(ql_button(
                 "ql-act-undo",
-                "Desfazer",
+                strings.ql_btn_undo,
                 false,
                 &t,
                 cx.listener(move |_, _, _, cx| {
@@ -836,7 +847,7 @@ impl QuickLookModal {
 
         // Full AI Description
         pane = pane.child(
-            ql_card("DESCRIÇÃO DA IA", &t).child(
+            ql_card(strings.ql_sec_ai_desc, &t).child(
                 div()
                     .font_family(FONT_SANS)
                     .text_size(px(font_size::SM))
@@ -846,7 +857,7 @@ impl QuickLookModal {
                         t.text_primary
                     })
                     .child(if detail.item.summary.trim().is_empty() {
-                        i18n::strings(self.nav.read(cx).locale).insp_no_ai_desc.to_owned()
+                        strings.insp_no_ai_desc.to_owned()
                     } else {
                         detail.item.summary.clone()
                     }),
@@ -854,7 +865,7 @@ impl QuickLookModal {
         );
 
         // Clickable Tags
-        let mut tags_card = ql_card("TAGS", &t);
+        let mut tags_card = ql_card(strings.ql_sec_tags, &t);
         if detail.tags.is_empty() {
             tags_card = tags_card.child(
                 div()
@@ -909,9 +920,11 @@ impl QuickLookModal {
         }
         pane = pane.child(tags_card);
 
-        // Transcript (for videos/audio with subtitles or Whisper output)
+        // Transcript (collapsed by default so AI Description & Tags lead the visual hierarchy)
         let (_, maybe_transcript) = split_body_and_transcript(&detail.item.body_text);
         if maybe_transcript.is_some() || detail.item.transcript_source.is_some() {
+            let expanded = self.transcript_expanded;
+            let char_count = maybe_transcript.map_or(0, |s| s.chars().count());
             let source_badge = detail
                 .item
                 .transcript_source
@@ -921,48 +934,111 @@ impl QuickLookModal {
                     }
                     _ => src.as_str().to_owned(),
                 });
-            let tr_text = maybe_transcript.map_or_else(
-                || strings.insp_transcript_empty.to_owned(),
-                |s| s.chars().take(6000).collect::<String>(),
-            );
-            let mut tr_card = ql_card(strings.insp_sec_transcript, &t);
-            if let Some(badge) = source_badge {
-                tr_card = tr_card.child(
+            let toggle_label = if expanded {
+                strings.insp_hide_transcript.to_owned()
+            } else {
+                format!("{} ({char_count} chars)", strings.insp_show_transcript_prefix)
+            };
+            let mut tr_card = div()
+                .p(px(10.0))
+                .bg(t.card)
+                .border_1()
+                .border_color(t.border_hairline)
+                .rounded(Theme::radius_panel())
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .child(
                     div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .font_family(FONT_MONO)
+                                        .text_size(px(10.0))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(t.text_muted)
+                                        .child(strings.insp_sec_transcript),
+                                )
+                                .when_some(source_badge, |el, badge| {
+                                    el.child(
+                                        div()
+                                            .px(px(5.0))
+                                            .py(px(1.0))
+                                            .bg(t.rail)
+                                            .border_1()
+                                            .border_color(t.border_hairline)
+                                            .rounded(Theme::radius_control())
+                                            .font_family(FONT_MONO)
+                                            .text_size(px(9.0))
+                                            .text_color(t.status_ok)
+                                            .child(badge),
+                                    )
+                                }),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("ql-transcript-toggle")
+                        .px(px(7.0))
+                        .py(px(3.0))
+                        .bg(t.rail)
+                        .border_1()
+                        .border_color(t.border_hairline)
+                        .rounded(Theme::radius_control())
                         .font_family(FONT_MONO)
                         .text_size(px(9.5))
-                        .text_color(t.status_ok)
-                        .child(badge),
+                        .text_color(t.text_secondary)
+                        .hover(|s| s.bg(t.hover))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.transcript_expanded = !this.transcript_expanded;
+                            cx.notify();
+                        }))
+                        .child(toggle_label),
+                );
+            if expanded {
+                let tr_text = maybe_transcript.map_or_else(
+                    || strings.insp_transcript_empty.to_owned(),
+                    |s| s.chars().take(6000).collect::<String>(),
+                );
+                tr_card = tr_card.child(
+                    div()
+                        .font_family(FONT_SANS)
+                        .text_size(px(font_size::XS))
+                        .text_color(if maybe_transcript.is_some() {
+                            t.text_secondary
+                        } else {
+                            t.text_muted
+                        })
+                        .child(tr_text),
                 );
             }
-            tr_card = tr_card.child(
-                div()
-                    .font_family(FONT_SANS)
-                    .text_size(px(font_size::XS))
-                    .text_color(if maybe_transcript.is_some() {
-                        t.text_secondary
-                    } else {
-                        t.text_muted
-                    })
-                    .child(tr_text),
-            );
             pane = pane.child(tr_card);
         }
 
         // Origin & technical details
-        let mut orig = ql_card(i18n::strings(self.nav.read(cx).locale).insp_sec_provenance, &t);
+        let mut orig = ql_card(strings.insp_sec_provenance, &t);
         if let Some(conf) = detail.item.ai_confidence {
-            orig = orig.child(ql_kv("confiança", &format!("{:.0}%", conf * 100.0), &t));
+            orig = orig.child(ql_kv(strings.ql_kv_confidence, &format!("{:.0}%", conf * 100.0), &t));
         }
         if let Some(ref dom) = detail.item.origin_domain {
-            orig = orig.child(ql_kv("domínio", dom, &t));
+            orig = orig.child(ql_kv(strings.ql_kv_domain, dom, &t));
         }
         if let Some(ref url) = detail.item.origin_url {
             orig = orig.child(ql_kv("origin_url", url, &t));
         }
         if let Some(ref f) = detail.file {
-            orig = orig.child(ql_kv("original", &f.original_filename, &t));
-            orig = orig.child(ql_kv("caminho", &f.current_path, &t));
+            orig = orig.child(ql_kv(strings.ql_kv_original, &f.original_filename, &t));
+            orig = orig.child(ql_kv(strings.ql_kv_path, &f.current_path, &t));
         }
         pane = pane.child(orig);
 
@@ -1066,7 +1142,7 @@ impl Render for QuickLookModal {
                                     .gap(px(6.0))
                                     .child(ql_button(
                                         "ql-nav-prev",
-                                        "← Anterior",
+                                        i18n::strings(self.nav.read(cx).locale).ql_nav_prev,
                                         false,
                                         &t,
                                         cx.listener(|_, _, _, cx| {
@@ -1075,7 +1151,7 @@ impl Render for QuickLookModal {
                                     ))
                                     .child(ql_button(
                                         "ql-nav-next",
-                                        "Próximo →",
+                                        i18n::strings(self.nav.read(cx).locale).ql_nav_next,
                                         false,
                                         &t,
                                         cx.listener(|_, _, _, cx| {
@@ -1084,7 +1160,7 @@ impl Render for QuickLookModal {
                                     ))
                                     .child(ql_button(
                                         "ql-close-btn",
-                                        "Fechar (Space / Esc)",
+                                        i18n::strings(self.nav.read(cx).locale).ql_close_btn,
                                         false,
                                         &t,
                                         cx.listener(|_, _, _, cx| {

@@ -1095,15 +1095,20 @@ impl CasierShell {
                     insp.action_in_flight = None;
                     cx.notify();
                 });
+                let strings = i18n::strings(shell.nav.read(cx).locale);
                 match outcome {
                     Ok(OpenOutcome::Launched { .. }) => {
-                        shell.show_toast(true, "Aberto no aplicativo padrão", cx);
+                        shell.show_toast(true, strings.toast_opened_default, cx);
                     }
                     Ok(OpenOutcome::Unavailable { reason, .. }) => {
                         shell.show_toast(false, reason, cx);
                     }
                     Err(err) => {
-                        shell.show_toast(false, format!("Erro ao abrir: {err}"), cx);
+                        shell.show_toast(
+                            false,
+                            format!("{}: {err}", strings.toast_open_error),
+                            cx,
+                        );
                     }
                 }
             });
@@ -2818,6 +2823,7 @@ mod tests {
         cx.simulate_keystrokes("space");
         cx.run_until_parked();
         assert_eq!(nav.read_with(&cx, |n, _| n.quick_look_item_id), Some(id0));
+        assert!(!quick_look.read_with(&cx, |ql, _| ql.is_transcript_expanded()));
 
         // Inject synthetic high-res texture for item 0, then navigate Right (`->`) to item 1:
         // switching items MUST drop item 0's texture via explicit drop_image!
