@@ -16,7 +16,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
-use tempfile::{NamedTempFile, tempdir};
+use tempfile::tempdir;
 
 use crate::error::{CoreError, CoreResult};
 
@@ -123,7 +123,7 @@ impl AudioTranscriber for WhisperCliTranscriber {
         }
 
         let deadline = Instant::now() + req.timeout;
-        let wav_file = NamedTempFile::new()?;
+        let wav_file = tempfile::Builder::new().suffix(".wav").tempfile()?;
         let wav_path = wav_file.path().to_owned();
 
         // 1. Extract 16 kHz mono pcm_s16le WAV via ffmpeg (bounded & preemptible).
@@ -140,6 +140,8 @@ impl AudioTranscriber for WhisperCliTranscriber {
             OsString::from("16000"),
             OsString::from("-c:a"),
             OsString::from("pcm_s16le"),
+            OsString::from("-f"),
+            OsString::from("wav"),
             wav_path.as_os_str().to_owned(),
         ];
         run_preemptible_subprocess("ffmpeg", &ffmpeg_args, deadline, &cancel_flag)?;
@@ -471,6 +473,8 @@ impl AudioTranscriber for MockAudioTranscriber {
 
 #[cfg(test)]
 mod tests {
+    use tempfile::NamedTempFile;
+
     use super::*;
 
     #[test]
