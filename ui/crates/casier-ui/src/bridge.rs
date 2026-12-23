@@ -60,6 +60,7 @@ pub enum ThumbFetchError {
 }
 
 /// Non-telemetry events pushed from the Tokio I/O runtime into GPUI's foreground executor.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone)]
 pub enum BridgeEvent {
     /// UDS / SSE connection state changed.
@@ -1080,6 +1081,17 @@ mod tests {
             blocked_by_process: None,
             child_pid: None,
             preemptions: 0,
+            is_remote: false,
+            profile_label: None,
+            active_job: None,
+            recent_completions: Vec::new(),
+            completed_session_count: 0,
+            avg_secs_per_item: None,
+            last_completed_filename: None,
+            last_completed_category: None,
+            last_completed_at: None,
+            queue_pending: 0,
+            cpu_queue_pending: 0,
         }
     }
 
@@ -1118,6 +1130,7 @@ mod tests {
                 events: 1,
             },
             top_tags: Vec::new(),
+            reserved_tags: Vec::new(),
         }
     }
 

@@ -5,6 +5,7 @@ pub mod bridge;
 pub mod components;
 pub mod desktop;
 pub mod fonts;
+pub mod i18n;
 pub mod single_instance;
 pub mod state;
 pub mod theme;

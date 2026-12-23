@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use casier_protocol::ListView;
 use gpui::{Context, Entity, SharedString, Subscription, Window, div, prelude::*, px};
 
+use crate::i18n;
 use crate::state::{NavDestination, NavEntity};
 use crate::theme::{FONT_MONO, FONT_SANS, Theme, font_size, layout, tabular_nums};
 
@@ -135,7 +136,9 @@ impl Render for SidebarView {
 
         let nav = self.nav.read(cx).clone();
         let t = self.theme;
+        let s = i18n::strings(nav.locale);
         let review_total = nav.counts.cooling.saturating_add(nav.counts.needs_review);
+        let pinned_reserved = nav.pinned_reserved_tags();
 
         let mut categories_list = div().flex().flex_col().gap(px(2.0));
         if nav.categories.is_empty() {
@@ -146,7 +149,7 @@ impl Render for SidebarView {
                     .font_family(FONT_MONO)
                     .text_size(px(font_size::XS))
                     .text_color(t.text_muted)
-                    .child("aguardando /v1/meta..."),
+                    .child(s.sidebar_waiting_meta),
             );
         } else {
             for cat in &nav.categories {
@@ -164,7 +167,7 @@ impl Render for SidebarView {
         }
 
         let mut tags_list = div().flex().flex_col().gap(px(2.0));
-        if nav.top_tags.is_empty() {
+        if nav.top_tags.is_empty() && pinned_reserved.is_empty() {
             tags_list = tags_list.child(
                 div()
                     .px(px(10.0))
@@ -172,7 +175,7 @@ impl Render for SidebarView {
                     .font_family(FONT_MONO)
                     .text_size(px(font_size::XS))
                     .text_color(t.text_muted)
-                    .child("nenhuma tag ainda"),
+                    .child(s.sidebar_no_tags),
             );
         } else {
             for tag in nav.top_tags.iter().take(18) {
@@ -197,7 +200,7 @@ impl Render for SidebarView {
                         .text_color(if active { t.brass } else { t.text_secondary })
                         .font_family(FONT_MONO)
                         .text_size(px(font_size::XS))
-                        .hover(move |s| s.bg(t.hover).text_color(t.text_primary))
+                        .hover(move |st| st.bg(t.hover).text_color(t.text_primary))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.nav.update(cx, |n, cx| {
                                 n.toggle_tag_filter(&click_slug);
@@ -227,6 +230,72 @@ impl Render for SidebarView {
                         ),
                 );
             }
+            if !pinned_reserved.is_empty() {
+                tags_list = tags_list.child(
+                    div()
+                        .mt(px(4.0))
+                        .pt(px(4.0))
+                        .px(px(8.0))
+                        .border_t_1()
+                        .border_color(t.border_hairline)
+                        .font_family(FONT_MONO)
+                        .text_size(px(9.5))
+                        .text_color(t.text_muted)
+                        .child(s.sidebar_pinned_tags_hint.to_ascii_uppercase()),
+                );
+                for tag in &pinned_reserved {
+                    let slug = tag.slug.clone();
+                    let active = nav.active_tag.as_deref() == Some(slug.as_str());
+                    let id = SharedString::from(format!("nav-rtag-{slug}"));
+                    let label = format!("#{slug}");
+                    let click_slug = slug.clone();
+                    tags_list = tags_list.child(
+                        div()
+                            .id(id)
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .h(px(26.0))
+                            .px(px(8.0))
+                            .rounded(Theme::radius_control())
+                            .bg(if active { t.brass_subtle } else { t.rail })
+                            .border_1()
+                            .border_color(if active { t.brass } else { t.rail })
+                            .text_color(if active { t.brass } else { t.text_secondary })
+                            .font_family(FONT_MONO)
+                            .text_size(px(font_size::XS))
+                            .hover(move |st| st.bg(t.hover).text_color(t.text_primary))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.nav.update(cx, |n, cx| {
+                                    n.toggle_tag_filter(&click_slug);
+                                    cx.notify();
+                                });
+                            }))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .child(label),
+                            )
+                            .child(
+                                div()
+                                    .px(px(5.0))
+                                    .py(px(1.0))
+                                    .bg(if active { t.elevated } else { t.canvas })
+                                    .border_1()
+                                    .border_color(t.border_hairline)
+                                    .rounded(Theme::radius_control())
+                                    .font_family(FONT_MONO)
+                                    .text_size(px(10.0))
+                                    .text_color(if active { t.brass } else { t.text_muted })
+                                    .font_features(tabular_nums())
+                                    .child(tag.count.to_string()),
+                            ),
+                    );
+                }
+            }
         }
 
         div()
@@ -248,16 +317,16 @@ impl Render for SidebarView {
                     .flex_col()
                     .gap(px(16.0))
                     .p(px(10.0))
-                    // FLUXO section
+                    // FLOW section
                     .child(
                         div()
                             .flex()
                             .flex_col()
                             .gap(px(2.0))
-                            .child(section_label("FLUXO", &t))
+                            .child(section_label(s.sidebar_section_flow, &t))
                             .child(self.render_nav_row(
                                 "nav-flow-recent",
-                                "Recentes",
+                                s.sidebar_recent,
                                 Some(nav.counts.recent),
                                 nav.destination == NavDestination::Flow(ListView::Recent),
                                 NavDestination::Flow(ListView::Recent),
@@ -265,7 +334,7 @@ impl Render for SidebarView {
                             ))
                             .child(self.render_nav_row(
                                 "nav-flow-review",
-                                "Carência / Revisão",
+                                s.sidebar_review,
                                 Some(review_total),
                                 nav.destination == NavDestination::Flow(ListView::Review),
                                 NavDestination::Flow(ListView::Review),
@@ -273,7 +342,7 @@ impl Render for SidebarView {
                             ))
                             .child(self.render_nav_row(
                                 "nav-flow-inbox",
-                                "Chat-Inbox",
+                                s.sidebar_inbox,
                                 Some(nav.counts.inbox),
                                 nav.destination == NavDestination::Flow(ListView::Inbox),
                                 NavDestination::Flow(ListView::Inbox),
@@ -281,20 +350,20 @@ impl Render for SidebarView {
                             ))
                             .child(self.render_nav_row(
                                 "nav-flow-duplicates",
-                                "Duplicatas (BLAKE3)",
+                                s.sidebar_duplicates,
                                 Some(nav.counts.duplicates),
                                 nav.destination == NavDestination::Flow(ListView::Duplicates),
                                 NavDestination::Flow(ListView::Duplicates),
                                 cx,
                             )),
                     )
-                    // BIBLIOTECA section
+                    // LIBRARY section
                     .child(
                         div()
                             .flex()
                             .flex_col()
                             .gap(px(2.0))
-                            .child(section_label("BIBLIOTECA (THUNAR)", &t))
+                            .child(section_label(s.sidebar_section_library, &t))
                             .child(categories_list),
                     )
                     // TAGS section
@@ -303,7 +372,7 @@ impl Render for SidebarView {
                             .flex()
                             .flex_col()
                             .gap(px(2.0))
-                            .child(section_label("TAGS", &t))
+                            .child(section_label(s.sidebar_section_tags, &t))
                             .child(tags_list),
                     ),
             )

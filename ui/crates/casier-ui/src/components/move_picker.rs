@@ -10,6 +10,7 @@ use uuid::Uuid;
 
 use crate::bridge::DaemonBridge;
 use crate::components::{TextInput, TextInputEvent};
+use crate::i18n;
 use crate::state::NavEntity;
 use crate::theme::{FONT_MONO, FONT_SANS, Theme, font_size, tabular_nums};
 
@@ -354,7 +355,7 @@ impl MovePicker {
                                         .font_family(FONT_MONO)
                                         .text_size(px(9.0))
                                         .text_color(t.text_muted)
-                                        .child("ATUAL"),
+                                        .child(i18n::strings(self.nav.read(cx).locale).move_current_badge),
                                 )
                             }),
                     )
@@ -413,7 +414,7 @@ impl Render for MovePicker {
                     .rounded(Theme::radius_control())
                     .text_size(px(font_size::SM))
                     .text_color(t.text_muted)
-                    .child("Nenhuma categoria carregada de /v1/meta."),
+                    .child(i18n::strings(self.nav.read(cx).locale).move_no_categories),
             );
         } else {
             for cat in &categories {
@@ -474,7 +475,7 @@ impl Render for MovePicker {
                                             .text_size(px(font_size::XS))
                                             .font_weight(gpui::FontWeight::SEMIBOLD)
                                             .text_color(t.brass)
-                                            .child("CORRIGIR PASTA · ROUTING FEEDBACK"),
+                                            .child(i18n::strings(self.nav.read(cx).locale).move_title),
                                     )
                                     .when_some(target.as_ref(), |el, tgt| {
                                         el.child(
@@ -517,7 +518,7 @@ impl Render for MovePicker {
                                     .font_family(FONT_MONO)
                                     .text_size(px(font_size::XS))
                                     .text_color(t.text_muted)
-                                    .child("PASTA DE DESTINO"),
+                                    .child(i18n::strings(self.nav.read(cx).locale).move_dest_label),
                             )
                             .child(cat_list),
                     )
@@ -609,7 +610,7 @@ impl Render for MovePicker {
                                             cx.emit(MovePickerEvent::Cancelled);
                                         }
                                     }))
-                                    .child("Cancelar"),
+                                    .child(i18n::strings(self.nav.read(cx).locale).move_cancel),
                             )
                             .child(
                                 div()
@@ -635,9 +636,9 @@ impl Render for MovePicker {
                                         this.submit(cx);
                                     }))
                                     .child(if in_flight {
-                                        "Movendo..."
+                                        i18n::strings(self.nav.read(cx).locale).move_applying
                                     } else {
-                                        "Aplicar pasta"
+                                        i18n::strings(self.nav.read(cx).locale).move_apply
                                     }),
                             ),
                     ),

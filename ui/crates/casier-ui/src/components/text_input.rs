@@ -153,6 +153,16 @@ impl TextInput {
         self
     }
 
+    /// Updates placeholder text dynamically (e.g. on live UI locale switch).
+    pub fn set_placeholder(
+        &mut self,
+        placeholder: impl Into<SharedString>,
+        cx: &mut Context<Self>,
+    ) {
+        self.placeholder = placeholder.into();
+        cx.notify();
+    }
+
     /// Programmatically replaces text without requiring a `&Window` reference (used when
     /// hydrating async form values from `GET /v1/config`).
     pub fn set_text_value(&mut self, value: &str, cx: &mut Context<Self>) {

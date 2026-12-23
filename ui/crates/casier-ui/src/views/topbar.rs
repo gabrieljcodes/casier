@@ -9,17 +9,18 @@ use casier_protocol::SearchMode;
 use gpui::{Context, Entity, EventEmitter, ExternalPaths, Subscription, Window, div, prelude::*, px};
 
 use crate::components::{GpuPillView, TextInput};
+use crate::i18n;
 use crate::state::NavEntity;
 use crate::theme::{
     BRAND_ACCENT_COL, BRAND_ACCENT_ROW, BRAND_GRID_COLS, BRAND_GRID_ROWS, FONT_MONO, FONT_SANS,
     Theme, font_size, layout,
 };
 
-const SEARCH_MODES: &[(SearchMode, &str)] = &[
-    (SearchMode::All, "Tudo"),
-    (SearchMode::Visual, "Visual"),
-    (SearchMode::Text, "Texto"),
-    (SearchMode::Links, "Links"),
+const SEARCH_MODES: &[SearchMode] = &[
+    SearchMode::All,
+    SearchMode::Visual,
+    SearchMode::Text,
+    SearchMode::Links,
 ];
 
 /// Events emitted by [`TopbarView`] up to [`crate::views::CasierShell`].
@@ -104,7 +105,10 @@ impl Render for TopbarView {
     #[allow(clippy::too_many_lines)]
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
-        let active_mode = self.nav.read(cx).search_mode;
+        let nav_snapshot = self.nav.read(cx);
+        let active_mode = nav_snapshot.search_mode;
+        let s = i18n::strings(nav_snapshot.locale);
+        let settings_open = nav_snapshot.settings_open;
 
         let mut mode_bar = div()
             .flex()
@@ -117,7 +121,13 @@ impl Render for TopbarView {
             .border_color(t.border_hairline)
             .rounded(Theme::radius_control());
 
-        for &(mode, label) in SEARCH_MODES {
+        for &mode in SEARCH_MODES {
+            let label = match mode {
+                SearchMode::All => s.mode_all,
+                SearchMode::Visual => s.mode_visual,
+                SearchMode::Text => s.mode_text,
+                SearchMode::Links => s.mode_links,
+            };
             let selected = mode == active_mode;
             let id_str = format!("search-mode-{}", mode.as_str());
             mode_bar = mode_bar.child(
@@ -192,7 +202,7 @@ impl Render for TopbarView {
                                     .text_size(px(10.0))
                                     .line_height(px(12.0))
                                     .text_color(t.text_muted)
-                                    .child("v0.1.0 · linux-native"),
+                                    .child(s.brand_subtitle),
                             ),
                     ),
             )
@@ -248,13 +258,13 @@ impl Render for TopbarView {
                             .px(px(9.0))
                             .flex()
                             .items_center()
-                            .bg(if self.nav.read(cx).settings_open {
+                            .bg(if settings_open {
                                 t.brass_subtle
                             } else {
                                 t.card
                             })
                             .border_1()
-                            .border_color(if self.nav.read(cx).settings_open {
+                            .border_color(if settings_open {
                                 t.brass
                             } else {
                                 t.border_hairline
@@ -262,7 +272,7 @@ impl Render for TopbarView {
                             .rounded(Theme::radius_control())
                             .font_family(FONT_MONO)
                             .text_size(px(font_size::XS))
-                            .text_color(if self.nav.read(cx).settings_open {
+                            .text_color(if settings_open {
                                 t.brass
                             } else {
                                 t.text_secondary
@@ -274,7 +284,7 @@ impl Render for TopbarView {
                                     cx.notify();
                                 });
                             }))
-                            .child("Config"),
+                            .child(s.topbar_settings),
                     )
                     .child(
                         div()
@@ -296,7 +306,7 @@ impl Render for TopbarView {
                                     cx.notify();
                                 });
                             }))
-                            .child("Capturar"),
+                            .child(s.topbar_capture),
                     ),
             )
     }

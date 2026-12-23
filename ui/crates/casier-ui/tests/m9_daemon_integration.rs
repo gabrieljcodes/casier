@@ -290,8 +290,8 @@ fn live_casierd_capture_sse_move_routing_feedback_undo_and_reveal() {
         match reveal_outcome {
             RevealOutcome::Shown { uri, .. } => {
                 assert!(
-                    uri.contains("Refer%C3%AAncias%20Visuais"),
-                    "RFC 3986 URI must encode UTF-8 folder: {uri}"
+                    uri.contains("Visual%20References"),
+                    "RFC 3986 URI must encode space in English default folder: {uri}"
                 );
             }
             RevealOutcome::Unavailable { reason, .. } => {

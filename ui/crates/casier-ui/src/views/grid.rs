@@ -28,6 +28,7 @@ use crate::components::{
     CARD_HEIGHT, CardCallbacks, InboxComposerEvent, InboxInlineComposer, format_bytes,
     render_item_card, render_item_list_row,
 };
+use crate::i18n;
 use crate::state::{
     CatalogEntity, CatalogEntry, NavDestination, NavEntity, ReviewSubfilter, ViewLayoutMode,
 };
@@ -209,16 +210,30 @@ impl GridView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let t = self.theme;
-        let is_review = nav.similar_source.is_none()
-            && nav.search_query.trim().is_empty()
-            && nav.destination == NavDestination::Flow(ListView::Review);
+        let s = i18n::strings(nav.locale);
+        let is_plain_view = nav.similar_source.is_none() && nav.search_query.trim().is_empty();
+        let is_review = is_plain_view && nav.destination == NavDestination::Flow(ListView::Review);
 
-        let mut meta_label = format!("{shown_count} itens");
-        if let Some(ms) = took_ms {
-            meta_label = format!("{shown_count} resultados · {ms} ms");
-        }
+        let view_total = if is_review {
+            match nav.review_subfilter {
+                ReviewSubfilter::All => nav.counts.cooling.saturating_add(nav.counts.needs_review),
+                ReviewSubfilter::Cooling => nav.counts.cooling,
+                ReviewSubfilter::NeedsReview => nav.counts.needs_review,
+            }
+        } else {
+            nav.active_count()
+        };
+
+        let mut meta_label = if let Some(ms) = took_ms {
+            format!("{shown_count} {} · {ms} ms", s.grid_results_prefix)
+        } else if is_plain_view && nav.active_tag.is_none() && view_total > shown_count as u64 {
+            format!("{shown_count} / {view_total} {}", s.grid_items_suffix)
+        } else {
+            format!("{shown_count} {}", s.grid_items_suffix)
+        };
         if loading {
-            meta_label.push_str(" · atualizando...");
+            meta_label.push_str(" · ");
+            meta_label.push_str(s.grid_loading_suffix);
         }
 
         let mut right_controls = div().flex().flex_row().items_center().gap(px(6.0));
@@ -273,7 +288,7 @@ impl GridView {
                                 cx.notify();
                             });
                         }))
-                        .child(sub.label()),
+                        .child(sub.label(nav.locale)),
                 );
             }
         }
@@ -312,7 +327,7 @@ impl GridView {
                                     }
                                 });
                             }))
-                            .child("Mosaico"),
+                            .child(s.grid_layout_mosaic),
                     )
                     .child(
                         div()
@@ -338,7 +353,7 @@ impl GridView {
                                     }
                                 });
                             }))
-                            .child("Lista Detalhada"),
+                            .child(s.grid_layout_list),
                     ),
             )
             // Direct Inspector (I) toggle button
@@ -373,7 +388,7 @@ impl GridView {
                             cx.notify();
                         });
                     }))
-                    .child("Inspetor (I)"),
+                    .child(s.grid_inspector_btn),
             );
 
         div()
@@ -413,6 +428,7 @@ impl GridView {
 
     fn render_similar_banner(&self, title: &str, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
+        let s = i18n::strings(self.nav.read(cx).locale);
         div()
             .w_full()
             .px(px(12.0))
@@ -438,7 +454,7 @@ impl GridView {
                             .text_size(px(font_size::XS))
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(t.brass)
-                            .child("SIMILARES A:"),
+                            .child(s.grid_similar_banner),
                     )
                     .child(
                         div()
@@ -464,7 +480,7 @@ impl GridView {
                     .on_click(cx.listener(|_, _, _, cx| {
                         cx.emit(GridViewEvent::ExitSimilar);
                     }))
-                    .child("Voltar (Esc)"),
+                    .child(s.grid_back_esc),
             )
     }
 
@@ -543,18 +559,19 @@ impl GridView {
                         .and_then(|c| c.file.as_ref())
                         .map(|f| PathBuf::from(&f.current_path));
                     let nav_ref = this.nav.read(cx);
+                    let s = i18n::strings(nav_ref.locale);
                     let canon_label = canonical.map_or_else(
-                        || "Canônico: buscando ou ausente...".to_owned(),
+                        || format!("{} {}", s.grid_duplicates_canon_prefix, s.grid_duplicates_canon_missing),
                         |c| {
                             let name = c
                                 .file
                                 .as_ref()
                                 .map_or_else(|| c.item.title.clone(), |f| f.original_filename.clone());
                             let cat_name = c.item.category_slug.as_deref().map_or_else(
-                                || "biblioteca".to_owned(),
+                                || "library".to_owned(),
                                 |slug| nav_ref.category_folder_label(slug),
                             );
-                            format!("Canônico: {name} ({cat_name})")
+                            format!("{} {name} ({cat_name})", s.grid_duplicates_canon_prefix)
                         },
                     );
                     let canon_path_text = canonical
@@ -614,7 +631,7 @@ impl GridView {
                                                             .font_family(FONT_MONO)
                                                             .text_size(px(9.0))
                                                             .text_color(t.status_error)
-                                                            .child("QUARENTENA"),
+                                                            .child(s.grid_duplicates_quarantine),
                                                     )
                                                     .child(
                                                         div()
@@ -676,7 +693,7 @@ impl GridView {
                                                         cx.stop_propagation();
                                                         cx.emit(GridViewEvent::UndoItem(item_id));
                                                     }))
-                                                    .child("Desfazer"),
+                                                    .child(s.grid_duplicates_undo),
                                             )
                                             .when_some(canon_id, |el, cid| {
                                                 el.child(
@@ -700,7 +717,7 @@ impl GridView {
                                                                 cid,
                                                             ));
                                                         }))
-                                                        .child("Abrir canônico"),
+                                                        .child(s.grid_duplicates_open_canon),
                                                 )
                                             })
                                             .when_some(canon_path, |el, path| {
@@ -758,9 +775,9 @@ impl GridView {
                         .text_size(px(font_size::XS))
                         .text_color(t.text_muted)
                         .child(if loading_more {
-                            "Carregando mais duplicatas..."
+                            i18n::strings(self.nav.read(cx).locale).grid_loading_more
                         } else {
-                            "Role para carregar mais"
+                            i18n::strings(self.nav.read(cx).locale).grid_scroll_more
                         }),
                 )
             })
@@ -775,41 +792,26 @@ impl GridView {
         error: Option<&str>,
     ) -> impl IntoElement {
         let t = self.theme;
+        let s = i18n::strings(nav.locale);
         let (title, subtitle) = if let Some(err) = error {
-            ("Falha ao consultar casierd", err.to_owned())
+            ("casierd request failed", err.to_owned())
         } else if loading || !has_settled {
-            (
-                "Carregando catálogo...",
-                "Consultando casierd via Unix Domain Socket.".to_owned(),
-            )
+            (s.grid_loading_title, s.grid_loading_body.to_owned())
         } else if let Some(ref sim) = nav.similar_source {
-            (
-                "Nenhum item similar encontrado",
-                format!(
-                    "Sem vizinhos indexados para \"{}\". Pressione Esc para voltar.",
-                    sim.title
-                ),
-            )
+            (s.grid_empty_title, format!("{} — Esc", sim.title))
         } else if let Some(ref tag) = nav.active_tag {
-            (
-                "Nenhum item com esta tag",
-                format!("Sem correspondências para #{tag} nesta visão."),
-            )
+            (s.grid_empty_title, format!("#{tag}"))
         } else if !nav.search_query.trim().is_empty() {
             (
-                "Nenhum resultado encontrado",
+                s.grid_empty_title,
                 format!(
-                    "Sem correspondências para \"{}\" no modo {}.",
+                    "\"{}\" ({})",
                     nav.search_query.trim(),
                     nav.search_mode.as_str()
                 ),
             )
         } else {
-            (
-                "Nenhum item nesta visão",
-                "Novos downloads ou capturas do Chat-Inbox aparecerão aqui automaticamente."
-                    .to_owned(),
-            )
+            (s.grid_empty_title, s.grid_empty_body.to_owned())
         };
 
         div()
@@ -962,6 +964,7 @@ impl Render for GridView {
                             is_selected,
                             thumb_lookup,
                             &this.theme,
+                            nav_snapshot.locale,
                             CardCallbacks {
                                 on_select: Self::select_item,
                                 on_quick_look: Self::open_quick_look,
@@ -996,9 +999,9 @@ impl Render for GridView {
                             .text_size(px(font_size::XS))
                             .text_color(t.text_muted)
                             .child(if loading_more {
-                                "Carregando mais itens..."
+                                i18n::strings(nav.locale).grid_loading_more
                             } else {
-                                "Role para carregar mais"
+                                i18n::strings(nav.locale).grid_scroll_more
                             }),
                     )
                 })
@@ -1082,6 +1085,7 @@ impl Render for GridView {
                                 is_selected,
                                 thumb_lookup,
                                 &this.theme,
+                                nav_snapshot.locale,
                                 CardCallbacks {
                                     on_select: Self::select_item,
                                     on_quick_look: Self::open_quick_look,
@@ -1124,9 +1128,9 @@ impl Render for GridView {
                             .text_size(px(font_size::XS))
                             .text_color(t.text_muted)
                             .child(if loading_more {
-                                "Carregando mais itens..."
+                                i18n::strings(nav.locale).grid_loading_more
                             } else {
-                                "Role para carregar mais"
+                                i18n::strings(nav.locale).grid_scroll_more
                             }),
                     )
                 })

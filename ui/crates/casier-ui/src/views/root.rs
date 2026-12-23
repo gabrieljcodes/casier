@@ -130,6 +130,7 @@ pub struct CasierShell {
     statusbar: Entity<StatusBarView>,
     bridge: Option<Arc<DaemonBridge>>,
     sse_refresh_task: Option<Task<()>>,
+    spinner_timer_task: Option<Task<()>>,
     toast_timer_task: Option<Task<()>>,
     inactive_evict_task: Option<Task<()>>,
     pending_capture_clear: bool,
@@ -310,8 +311,12 @@ impl CasierShell {
         let catalog = cx.new(|_| CatalogEntity::new());
         let inspector_state = cx.new(|_| InspectorEntity::new());
         let thumbs = cx.new(|_| ThumbCacheEntity::new(DEFAULT_THUMB_LRU_CAPACITY));
-        let search_input =
-            cx.new(|cx| TextInput::new("Buscar visual, texto ou links... (Ctrl+K)", cx));
+        let search_input = cx.new(|cx| {
+            TextInput::new(
+                crate::i18n::strings(casier_protocol::UiLocale::default()).search_placeholder,
+                cx,
+            )
+        });
 
         let gpu_pill = cx.new(|cx| {
             let mut pill = GpuPillView::new(telemetry.clone(), bridge.clone(), cx);
@@ -674,7 +679,7 @@ impl CasierShell {
             },
         ));
 
-        // Wire GpuPillView `"Configurar (Ctrl+,)"` button.
+        // Wire GpuPillView events (OpenSettings, InspectItem from Live Activity).
         subs.push(cx.subscribe(
             &gpu_pill,
             |this, _pill, event: &GpuPillEvent, cx| match event {
@@ -682,6 +687,19 @@ impl CasierShell {
                     this.nav.update(cx, |nav, cx| {
                         nav.settings_open = true;
                         cx.notify();
+                    });
+                }
+                GpuPillEvent::InspectItem(item_id) => {
+                    this.catalog.update(cx, |cat, cx| {
+                        cat.select_id(*item_id);
+                        cx.notify();
+                    });
+                    this.nav.update(cx, |nav, cx| {
+                        nav.inspector_open = true;
+                        cx.notify();
+                    });
+                    this.inspector_state.update(cx, |insp, cx| {
+                        insp.load_if_open(Some(*item_id), true, true, this.bridge.clone(), cx);
                     });
                 }
             },
@@ -701,10 +719,12 @@ impl CasierShell {
                     this.dismiss_top_overlay(None, cx);
                 }
                 SettingsModalEvent::ConfigSaved(cfg) => {
+                    let next_locale = cfg.locale;
                     this.telemetry.update(cx, |tel, cx| {
                         tel.apply_config(cfg);
                         cx.notify();
                     });
+                    this.apply_locale_to_ui(next_locale, cx);
                     if let Some(ref bridge) = this.bridge {
                         bridge.trigger_rehydrate();
                     }
@@ -764,6 +784,7 @@ impl CasierShell {
             statusbar,
             bridge,
             sse_refresh_task: None,
+            spinner_timer_task: None,
             toast_timer_task: None,
             inactive_evict_task: None,
             pending_capture_clear: false,
@@ -1258,6 +1279,7 @@ impl CasierShell {
         self.sse_refresh_task = Some(task);
     }
 
+    #[allow(clippy::too_many_lines)]
     fn spawn_bridge_consumers(&mut self, receivers: BridgeReceivers, cx: &mut Context<Self>) {
         let telemetry_ev = self.telemetry.clone();
         let nav_ev = self.nav.clone();
@@ -1276,6 +1298,7 @@ impl CasierShell {
                         meta,
                         config,
                     } => {
+                        let next_locale = config.as_ref().map(|c| c.locale);
                         telemetry_ev.update(cx, |tel, cx| {
                             tel.apply_status(*status);
                             if let Some(ref cfg) = config {
@@ -1285,9 +1308,21 @@ impl CasierShell {
                         });
                         nav_ev.update(cx, |nav, cx| {
                             nav.apply_meta(*meta);
+                            if let Some(loc) = next_locale {
+                                nav.locale = loc;
+                            }
                             cx.notify();
                         });
                         let _ = this.update(cx, |shell, cx| {
+                            if let Some(loc) = next_locale {
+                                shell.search_input.update(cx, |inp, cx| {
+                                    inp.set_placeholder(
+                                        crate::i18n::strings(loc).search_placeholder,
+                                        cx,
+                                    );
+                                });
+                            }
+                            shell.sync_spinner_timer(cx);
                             if let Some(cfg) = config {
                                 shell
                                     .settings_modal
@@ -1303,13 +1338,17 @@ impl CasierShell {
                         if let SseEvent::ConfigUpdated {
                             active_profile,
                             dry_run,
+                            locale,
                         } = sse
                         {
                             telemetry_ev.update(cx, |tel, cx| {
-                                tel.apply_config_updated(active_profile, dry_run);
+                                tel.apply_config_updated(active_profile, dry_run, locale);
                                 cx.notify();
                             });
                             let _ = this.update(cx, |shell, cx| {
+                                if let Some(loc) = locale {
+                                    shell.apply_locale_to_ui(loc, cx);
+                                }
                                 if let Some(ref bridge) = shell.bridge {
                                     bridge.trigger_rehydrate();
                                 }
@@ -1347,15 +1386,76 @@ impl CasierShell {
         // Dedicated latest-wins GPU telemetry consumer: touches ONLY TelemetryEntity.
         let telemetry_gpu = self.telemetry.clone();
         let gpu_rx = receivers.gpu_latest;
-        cx.spawn(async move |_this, cx| {
+        cx.spawn(async move |this, cx| {
             while let Some(gpu) = gpu_rx.recv_latest().await {
                 telemetry_gpu.update(cx, |tel, cx| {
                     tel.apply_gpu_telemetry(gpu);
                     cx.notify();
                 });
+                let _ = this.update(cx, Self::sync_spinner_timer);
             }
         })
         .detach();
+    }
+
+    /// Starts a 1s spinner/elapsed tick ONLY while `active_job.is_some()`, pausing completely when idle.
+    ///
+    /// Mutates **only** [`TelemetryEntity`], preserving 0 re-renders in `GridView`, `SidebarView`,
+    /// and open `InspectorView`.
+    fn sync_spinner_timer(&mut self, cx: &mut Context<Self>) {
+        let active = self.telemetry.read(cx).has_active_job();
+        if !active {
+            self.spinner_timer_task = None;
+            return;
+        }
+        if self.spinner_timer_task.is_some() {
+            return;
+        }
+        let telemetry = self.telemetry.clone();
+        let task = cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_secs(1))
+                    .await;
+                let still_active = telemetry.update(cx, |tel, cx| {
+                    if !tel.has_active_job() {
+                        return false;
+                    }
+                    tel.advance_spinner_tick();
+                    cx.notify();
+                    true
+                });
+                if !still_active {
+                    let _ = this.update(cx, |shell, _| {
+                        shell.spinner_timer_task = None;
+                    });
+                    break;
+                }
+            }
+        });
+        self.spinner_timer_task = Some(task);
+    }
+
+    /// Applies a live UI locale update across `NavEntity`, `TelemetryEntity`, and Omni-Search.
+    fn apply_locale_to_ui(&mut self, locale: casier_protocol::UiLocale, cx: &mut Context<Self>) {
+        let changed = self.nav.read(cx).locale != locale;
+        self.nav.update(cx, |nav, cx| {
+            if nav.locale != locale {
+                nav.locale = locale;
+                cx.notify();
+            }
+        });
+        self.telemetry.update(cx, |tel, cx| {
+            if tel.locale != locale {
+                tel.set_locale(locale);
+                cx.notify();
+            }
+        });
+        if changed {
+            self.search_input.update(cx, |inp, cx| {
+                inp.set_placeholder(crate::i18n::strings(locale).search_placeholder, cx);
+            });
+        }
     }
 
     /// Exposes the isolated [`TelemetryEntity`] handle.
@@ -1970,6 +2070,17 @@ mod tests {
             blocked_by_process: None,
             child_pid: None,
             preemptions: 0,
+            is_remote: false,
+            profile_label: None,
+            active_job: None,
+            recent_completions: Vec::new(),
+            completed_session_count: 0,
+            avg_secs_per_item: None,
+            last_completed_filename: None,
+            last_completed_category: None,
+            last_completed_at: None,
+            queue_pending: 0,
+            cpu_queue_pending: 0,
         }
     }
 
@@ -2077,6 +2188,7 @@ mod tests {
 
         let entries = sample_entries();
         let first_item = entries[0].item.clone();
+        let first_item_id = first_item.id;
         let first_file = entries[0].file.clone();
 
         // Populate CatalogEntity + open InspectorView with a populated ItemDetail!
@@ -2132,15 +2244,28 @@ mod tests {
 
         let telemetry = shell.read_with(&cx, |s, _| s.telemetry());
 
-        // Deliver 100 consecutive GpuStateChanged ticks with InspectorView OPEN!
+        // Deliver 100 consecutive GpuStateChanged ticks WITH active_job + spinner_tick while InspectorView is OPEN!
         for tick in 1..=100_u32 {
             let state = if tick % 2 == 0 {
                 GpuState::ModelLoaded
             } else {
                 GpuState::Idle
             };
+            let mut gpu = sample_gpu(7000 + tick, state);
+            gpu.is_remote = true;
+            gpu.profile_label = Some("Nemochonk 95B".to_owned());
+            gpu.avg_secs_per_item = Some(16.0);
+            gpu.queue_pending = 358;
+            gpu.active_job = Some(casier_protocol::ActiveVlmJob {
+                item_id: first_item_id,
+                filename: "sketch_ref.png".to_owned(),
+                started_at: 1_700_000_000,
+                profile_label: "Nemochonk 95B".to_owned(),
+                is_remote: true,
+            });
             telemetry.update(&mut cx, |tel, cx| {
-                tel.apply_gpu_telemetry(sample_gpu(7000 + tick, state));
+                tel.apply_gpu_telemetry(gpu);
+                tel.advance_spinner_tick();
                 cx.notify();
             });
             cx.run_until_parked();
@@ -2791,6 +2916,7 @@ mod tests {
         // Hydrate synthetic redacted ConfigResponse with local + remote profiles.
         let sample_cfg = ConfigResponse {
             dry_run: false,
+            locale: casier_protocol::UiLocale::En,
             cooling_period_secs: 600,
             downloads_dir: "/home/user/Downloads".to_owned(),
             library_dir: "/home/user/Biblioteca".to_owned(),

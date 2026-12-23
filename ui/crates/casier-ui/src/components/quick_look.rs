@@ -15,6 +15,7 @@ use uuid::Uuid;
 use crate::bridge::{CancellableOp, DaemonBridge, ThumbFetchError};
 use crate::components::format_bytes;
 use crate::desktop::{select_open_target, select_reveal_path};
+use crate::i18n;
 use crate::state::NavEntity;
 use crate::theme::{FONT_MONO, FONT_SANS, Theme, font_size, tabular_nums};
 use crate::thumbs::DropHook;
@@ -337,7 +338,7 @@ impl QuickLookModal {
                 .font_family(FONT_MONO)
                 .text_size(px(font_size::SM))
                 .text_color(t.text_muted)
-                .child("Carregando prévia em alta resolução...")
+                .child(i18n::strings(self.nav.read(cx).locale).ql_loading_preview)
                 .into_any_element()
         } else if let Some(ref err) = self.preview_error {
             div()
@@ -349,7 +350,7 @@ impl QuickLookModal {
                 .font_family(FONT_MONO)
                 .text_size(px(font_size::XS))
                 .text_color(t.status_error)
-                .child(format!("Prévia indisponível: {err}"))
+                .child(format!("{} {err}", i18n::strings(self.nav.read(cx).locale).ql_preview_unavailable))
                 .into_any_element()
         } else {
             div()
@@ -360,7 +361,7 @@ impl QuickLookModal {
                 .font_family(FONT_MONO)
                 .text_size(px(font_size::SM))
                 .text_color(t.text_muted)
-                .child("Sem prévia visual — use Enter para abrir no aplicativo padrão.")
+                .child(i18n::strings(self.nav.read(cx).locale).ql_no_visual_preview)
                 .into_any_element()
         };
 
@@ -430,7 +431,7 @@ impl QuickLookModal {
                                         .font_family(FONT_MONO)
                                         .text_size(px(10.0))
                                         .text_color(t.text_muted)
-                                        .child("KEYFRAMES:"),
+                                        .child(i18n::strings(self.nav.read(cx).locale).ql_keyframes),
                                 )
                                 .children((0_u8..3).map(|idx| {
                                     let active = active_frame == idx;
@@ -491,7 +492,7 @@ impl QuickLookModal {
                                     .on_click(cx.listener(move |_, _, _, cx| {
                                         cx.emit(QuickLookEvent::OpenExternal(target.clone()));
                                     }))
-                                    .child("Abrir no player (Enter)"),
+                                    .child(i18n::strings(self.nav.read(cx).locale).ql_open_player),
                             )
                         }),
                 )
@@ -500,7 +501,7 @@ impl QuickLookModal {
     }
 
     #[allow(clippy::too_many_lines)]
-    fn render_document_stage(&self, is_pdf: bool, _cx: &mut Context<Self>) -> AnyElement {
+    fn render_document_stage(&self, is_pdf: bool, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme;
         let Some(ref detail) = self.detail else {
             return div()
@@ -513,7 +514,7 @@ impl QuickLookModal {
                 .font_family(FONT_MONO)
                 .text_size(px(font_size::SM))
                 .text_color(t.text_muted)
-                .child("Carregando documento...")
+                .child(i18n::strings(self.nav.read(cx).locale).ql_loading_doc)
                 .into_any_element();
         };
 
@@ -627,7 +628,7 @@ impl QuickLookModal {
                             .font_family(FONT_MONO)
                             .text_size(px(10.0))
                             .text_color(t.text_muted)
-                            .child("RESUMO"),
+                            .child(i18n::strings(self.nav.read(cx).locale).ql_sec_summary),
                     )
                     .child(
                         div()
@@ -656,7 +657,7 @@ impl QuickLookModal {
                             .font_family(FONT_MONO)
                             .text_size(px(10.0))
                             .text_color(t.text_muted)
-                            .child("TEXTO / OCR / MARKDOWN"),
+                            .child(i18n::strings(self.nav.read(cx).locale).ql_sec_body),
                     )
                     .child(
                         div()
@@ -830,7 +831,7 @@ impl QuickLookModal {
                         t.text_primary
                     })
                     .child(if detail.item.summary.trim().is_empty() {
-                        "Sem descrição da IA disponível.".to_owned()
+                        i18n::strings(self.nav.read(cx).locale).insp_no_ai_desc.to_owned()
                     } else {
                         detail.item.summary.clone()
                     }),
@@ -845,7 +846,7 @@ impl QuickLookModal {
                     .font_family(FONT_MONO)
                     .text_size(px(font_size::XS))
                     .text_color(t.text_muted)
-                    .child("Nenhuma tag atribuída."),
+                    .child(i18n::strings(self.nav.read(cx).locale).insp_no_tags),
             );
         } else {
             let mut wrap = div().flex().flex_row().flex_wrap().gap(px(4.0));
@@ -894,7 +895,7 @@ impl QuickLookModal {
         pane = pane.child(tags_card);
 
         // Origin & technical details
-        let mut orig = ql_card("PROVENIÊNCIA", &t);
+        let mut orig = ql_card(i18n::strings(self.nav.read(cx).locale).insp_sec_provenance, &t);
         if let Some(conf) = detail.item.ai_confidence {
             orig = orig.child(ql_kv("confiança", &format!("{:.0}%", conf * 100.0), &t));
         }

@@ -6,13 +6,14 @@
 
 use std::sync::Arc;
 
-use casier_protocol::{ItemKind, ItemStatus, SearchMatchSource};
+use casier_protocol::{ItemKind, ItemStatus, SearchMatchSource, UiLocale};
 use gpui::{
     AnyElement, ClickEvent, Context, ObjectFit, RenderImage, SharedString, div, img, prelude::*,
     px,
 };
 use uuid::Uuid;
 
+use crate::i18n;
 use crate::state::{CatalogEntry, calibrate_search_score_pct};
 use crate::theme::{FONT_MONO, FONT_SANS, Theme, font_size, tabular_nums};
 use crate::thumbs::ThumbLookup;
@@ -35,13 +36,14 @@ pub struct CardCallbacks<S, Q, T> {
 
 /// Renders a single fixed-height typed card (media or typographic) with clickable tag chips,
 /// readable category label, calibrated match pill, and double-click Quick Look trigger.
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 pub fn render_item_card<V, S, Q, T>(
     entry: &CatalogEntry,
     category_label: &str,
     selected: bool,
     thumb: ThumbLookup<Arc<RenderImage>>,
     theme: &Theme,
+    locale: UiLocale,
     callbacks: CardCallbacks<S, Q, T>,
     cx: &mut Context<V>,
 ) -> AnyElement
@@ -61,9 +63,9 @@ where
     } = callbacks;
 
     let stage = if entry.is_media_card() {
-        render_media_stage(entry, thumb, &t).into_any_element()
+        render_media_stage(entry, thumb, &t, locale).into_any_element()
     } else {
-        render_typographic_stage(entry, &t).into_any_element()
+        render_typographic_stage(entry, &t, locale).into_any_element()
     };
 
     let footer = render_card_footer(entry, category_label, &t, on_tag_click, cx);
@@ -104,13 +106,14 @@ where
 
 /// Renders a fixed-height detailed list row showing thumbnail, title, up to 2 lines of AI
 /// description, clickable tag chips, readable category, VLM confidence, and size/origin.
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 pub fn render_item_list_row<V, S, Q, T>(
     entry: &CatalogEntry,
     category_label: &str,
     selected: bool,
     thumb: ThumbLookup<Arc<RenderImage>>,
     theme: &Theme,
+    locale: UiLocale,
     callbacks: CardCallbacks<S, Q, T>,
     cx: &mut Context<V>,
 ) -> AnyElement
@@ -122,6 +125,7 @@ where
 {
     let item_id = entry.item.id;
     let t = *theme;
+    let s = i18n::strings(locale);
     let CardCallbacks {
         on_select,
         on_quick_look,
@@ -131,11 +135,14 @@ where
     let display_name = item_display_name(entry);
     let summary_text = item_summary_text(entry);
     let sidecar_badge = entry.sidecar_badge();
-    let status_badge = status_chip(entry.item.status);
+    let status_badge = status_chip(entry.item.status, locale);
 
     let ext_label = match entry.item.kind {
         ItemKind::Link => "LINK".to_owned(),
-        ItemKind::Note => "NOTA".to_owned(),
+        ItemKind::Note => match locale {
+            UiLocale::En => "NOTE".to_owned(),
+            UiLocale::PtBr => "NOTA".to_owned(),
+        },
         ItemKind::Event => "ICS".to_owned(),
         ItemKind::File => entry
             .file
@@ -197,7 +204,7 @@ where
     let conf_text = entry
         .item
         .ai_confidence
-        .map(|c| format!("IA {:.0}%", (c * 100.0).clamp(0.0, 100.0)));
+        .map(|c| format!("AI {:.0}%", (c * 100.0).clamp(0.0, 100.0)));
 
     let tags_row = render_clickable_tag_chips(item_id, "list", &entry.tags, 5, &t, on_tag_click, cx);
 
@@ -349,8 +356,8 @@ where
                                 .child(
                                     summary_text
                                         .map_or_else(
-                                            || "Sem descrição da IA ainda.".to_owned(),
-                                            |s| truncate_chars(s, 175),
+                                            || s.card_no_description.to_owned(),
+                                            |txt| truncate_chars(txt, 175),
                                         ),
                                 ),
                         )
@@ -417,6 +424,7 @@ fn render_media_stage(
     entry: &CatalogEntry,
     thumb: ThumbLookup<Arc<RenderImage>>,
     t: &Theme,
+    locale: UiLocale,
 ) -> impl IntoElement {
     let ext_label = entry
         .file
@@ -425,7 +433,7 @@ fn render_media_stage(
         .unwrap_or("FILE")
         .to_ascii_uppercase();
     let sidecar_badge = entry.sidecar_badge();
-    let status_badge = status_chip(entry.item.status);
+    let status_badge = status_chip(entry.item.status, locale);
 
     let visual_content = match thumb {
         ThumbLookup::Ready(render_img) => img(render_img)
@@ -523,20 +531,31 @@ fn render_media_stage(
 }
 
 #[allow(clippy::too_many_lines)]
-fn render_typographic_stage(entry: &CatalogEntry, t: &Theme) -> impl IntoElement {
+fn render_typographic_stage(
+    entry: &CatalogEntry,
+    t: &Theme,
+    locale: UiLocale,
+) -> impl IntoElement {
+    let s = i18n::strings(locale);
     let kind_label = match entry.item.kind {
         ItemKind::Link => "LINK",
-        ItemKind::Note => "NOTA",
-        ItemKind::Event => "EVENTO .ICS",
+        ItemKind::Note => match locale {
+            UiLocale::En => "NOTE",
+            UiLocale::PtBr => "NOTA",
+        },
+        ItemKind::Event => match locale {
+            UiLocale::En => "EVENT .ICS",
+            UiLocale::PtBr => "EVENTO .ICS",
+        },
         ItemKind::File => entry
             .file
             .as_ref()
             .and_then(|f| f.ext.as_deref())
-            .unwrap_or("ARQUIVO"),
+            .unwrap_or("FILE"),
     }
     .to_ascii_uppercase();
 
-    let excerpt = item_summary_text(entry).unwrap_or("Sem resumo indexado.");
+    let excerpt = item_summary_text(entry).unwrap_or(s.card_no_description);
     let excerpt_short = truncate_chars(excerpt, 128);
     let title_short = truncate_chars(&entry.item.title, 64);
 
@@ -897,13 +916,14 @@ fn item_summary_text(entry: &CatalogEntry) -> Option<&str> {
         })
 }
 
-const fn status_chip(status: ItemStatus) -> Option<(&'static str, bool)> {
+const fn status_chip(status: ItemStatus, locale: UiLocale) -> Option<(&'static str, bool)> {
+    let s = i18n::strings(locale);
     match status {
-        ItemStatus::Cooling => Some(("CARÊNCIA", false)),
-        ItemStatus::NeedsReview => Some(("REVISÃO", false)),
-        ItemStatus::Duplicate => Some(("DUPLICATA", true)),
-        ItemStatus::Missing => Some(("AUSENTE", true)),
-        ItemStatus::Stabilizing | ItemStatus::QueuedVlm => Some(("PROCESSANDO", false)),
+        ItemStatus::Cooling => Some((s.badge_cooling, false)),
+        ItemStatus::NeedsReview => Some((s.badge_review, false)),
+        ItemStatus::Duplicate => Some((s.badge_duplicate, true)),
+        ItemStatus::Missing => Some((s.badge_missing, true)),
+        ItemStatus::Stabilizing | ItemStatus::QueuedVlm => Some((s.badge_processing, false)),
         ItemStatus::Archived | ItemStatus::Ignored => None,
     }
 }

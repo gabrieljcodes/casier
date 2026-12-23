@@ -2,8 +2,12 @@
 
 use std::path::PathBuf;
 
-use casier_protocol::{CategoryMeta, ListView, MetaResponse, SearchMode, TagMeta, ViewCounts};
+use casier_protocol::{
+    CategoryMeta, ListView, MetaResponse, SearchMode, TagMeta, UiLocale, ViewCounts,
+};
 use uuid::Uuid;
+
+use crate::i18n;
 
 /// Layout presentation mode for the central catalog pane.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -43,13 +47,14 @@ pub enum ReviewSubfilter {
 }
 
 impl ReviewSubfilter {
-    /// Display label for quick filter chips.
+    /// Localized display label for quick filter chips.
     #[must_use]
-    pub const fn label(self) -> &'static str {
+    pub const fn label(self, locale: UiLocale) -> &'static str {
+        let s = i18n::strings(locale);
         match self {
-            Self::All => "Todos",
-            Self::Cooling => "Em Carência",
-            Self::NeedsReview => "Revisão Manual",
+            Self::All => s.subfilter_all,
+            Self::Cooling => s.subfilter_cooling,
+            Self::NeedsReview => s.subfilter_needs_review,
         }
     }
 }
@@ -84,6 +89,7 @@ pub struct ToastMessage {
 /// GPUI entity owning sidebar selection, search parameters, overlays, and `GET /v1/meta` counters.
 #[derive(Debug, Clone)]
 pub struct NavEntity {
+    pub locale: UiLocale,
     pub destination: NavDestination,
     pub review_subfilter: ReviewSubfilter,
     pub layout_mode: ViewLayoutMode,
@@ -93,6 +99,7 @@ pub struct NavEntity {
     pub similar_source: Option<SimilarAnchor>,
     pub categories: Vec<CategoryMeta>,
     pub top_tags: Vec<TagMeta>,
+    pub reserved_tags: Vec<TagMeta>,
     pub counts: ViewCounts,
     pub search_result_count: Option<usize>,
     pub inspector_open: bool,
@@ -106,6 +113,7 @@ pub struct NavEntity {
 impl Default for NavEntity {
     fn default() -> Self {
         Self {
+            locale: UiLocale::default(),
             destination: NavDestination::default(),
             review_subfilter: ReviewSubfilter::default(),
             layout_mode: ViewLayoutMode::default(),
@@ -115,6 +123,7 @@ impl Default for NavEntity {
             similar_source: None,
             categories: Vec::new(),
             top_tags: Vec::new(),
+            reserved_tags: Vec::new(),
             counts: ViewCounts::default(),
             search_result_count: None,
             inspector_open: false,
@@ -128,11 +137,23 @@ impl Default for NavEntity {
 }
 
 impl NavEntity {
-    /// Applies a `GET /v1/meta` snapshot updating categories, top tags, and sidebar counters.
+    /// Applies a `GET /v1/meta` snapshot updating categories, top tags, reserved tags, and sidebar counters.
     pub fn apply_meta(&mut self, meta: MetaResponse) {
         self.categories = meta.categories;
         self.top_tags = meta.top_tags;
+        self.reserved_tags = meta.reserved_tags;
         self.counts = meta.counts;
+    }
+
+    /// Returns non-zero configured `reserved_tags` that are not already in the top 18 sidebar tags.
+    #[must_use]
+    pub fn pinned_reserved_tags(&self) -> Vec<TagMeta> {
+        self.reserved_tags
+            .iter()
+            .filter(|rt| rt.count > 0)
+            .filter(|rt| !self.top_tags.iter().take(18).any(|tt| tt.slug == rt.slug))
+            .cloned()
+            .collect()
     }
 
     /// Selects a workflow view or category destination, exiting any active Similar mode.
@@ -214,31 +235,40 @@ impl NavEntity {
         });
     }
 
-    /// Returns the human-readable heading for the currently active view/category.
+    /// Returns the localized heading for the currently active view/category.
     #[must_use]
     pub fn active_heading(&self) -> String {
+        let s = i18n::strings(self.locale);
         if let Some(ref sim) = self.similar_source {
-            return format!("SIMILARES A · {}", sim.title);
+            return format!("{} · {}", s.heading_similar_prefix, sim.title);
         }
         if !self.search_query.trim().is_empty() {
             return format!(
-                "BUSCA {} · \"{}\"",
+                "{} · \"{}\"",
                 self.search_mode.as_str().to_ascii_uppercase(),
                 self.search_query.trim()
             );
         }
         match &self.destination {
-            NavDestination::Flow(ListView::Recent) => "FLUXO / RECENTES".to_owned(),
-            NavDestination::Flow(ListView::Review) => "FLUXO / CARÊNCIA & REVISÃO".to_owned(),
-            NavDestination::Flow(ListView::Inbox) => "FLUXO / CHAT-INBOX".to_owned(),
-            NavDestination::Flow(ListView::Duplicates) => "FLUXO / DUPLICATAS (BLAKE3)".to_owned(),
+            NavDestination::Flow(ListView::Recent) => {
+                format!("{} / {}", s.sidebar_section_flow, s.heading_recent)
+            }
+            NavDestination::Flow(ListView::Review) => {
+                format!("{} / {}", s.sidebar_section_flow, s.heading_review)
+            }
+            NavDestination::Flow(ListView::Inbox) => {
+                format!("{} / {}", s.sidebar_section_flow, s.heading_inbox)
+            }
+            NavDestination::Flow(ListView::Duplicates) => {
+                format!("{} / {}", s.sidebar_section_flow, s.heading_duplicates)
+            }
             NavDestination::Category(slug) => self
                 .categories
                 .iter()
                 .find(|c| c.slug == *slug)
                 .map_or_else(
-                    || format!("BIBLIOTECA / {slug}"),
-                    |c| format!("BIBLIOTECA / {}", c.folder.to_ascii_uppercase()),
+                    || format!("LIBRARY / {slug}"),
+                    |c| format!("{} / {}", s.sidebar_section_library, c.folder.to_ascii_uppercase()),
                 ),
         }
     }
@@ -259,5 +289,46 @@ impl NavEntity {
                 .find(|c| c.slug == *slug)
                 .map_or(0, |c| c.count),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pinned_reserved_tags_include_only_nonzero_tags_outside_top_18() {
+        let mut nav = NavEntity::default();
+        assert_eq!(nav.locale, UiLocale::En);
+        assert_eq!(nav.active_heading(), "FLOW / RECENT");
+
+        nav.locale = UiLocale::PtBr;
+        assert_eq!(nav.active_heading(), "FLUXO / RECENTES");
+
+        nav.top_tags = (0..18)
+            .map(|i| TagMeta {
+                slug: format!("tag-{i}"),
+                count: 100 - i,
+            })
+            .collect();
+        nav.reserved_tags = vec![
+            TagMeta {
+                slug: "tag-2".to_owned(),
+                count: 98,
+            },
+            TagMeta {
+                slug: "nsfw".to_owned(),
+                count: 18,
+            },
+            TagMeta {
+                slug: "ecchi".to_owned(),
+                count: 0,
+            },
+        ];
+
+        let pinned = nav.pinned_reserved_tags();
+        assert_eq!(pinned.len(), 1);
+        assert_eq!(pinned[0].slug, "nsfw");
+        assert_eq!(pinned[0].count, 18);
     }
 }

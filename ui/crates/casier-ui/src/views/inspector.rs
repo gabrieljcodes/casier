@@ -19,6 +19,7 @@ use uuid::Uuid;
 use crate::bridge::DaemonBridge;
 use crate::components::format_bytes;
 use crate::desktop::{select_open_target, select_reveal_path};
+use crate::i18n;
 use crate::state::{CatalogEntity, InspectorAction, InspectorEntity, NavEntity};
 use crate::theme::{FONT_MONO, FONT_SANS, Theme, font_size, tabular_nums};
 use crate::thumbs::{ThumbCacheEntity, ThumbCacheKey, ThumbLookup};
@@ -123,7 +124,7 @@ impl InspectorView {
                 .font_family(FONT_MONO)
                 .text_size(px(font_size::XS))
                 .text_color(t.text_muted)
-                .child("Carregando prévia...")
+                .child(i18n::strings(self.nav.read(cx).locale).insp_loading_preview)
                 .into_any_element(),
             ThumbLookup::Missing => return None,
         };
@@ -167,21 +168,21 @@ impl InspectorView {
         let reveal_path = select_reveal_path(detail);
 
         let open_label = if in_flight == Some(InspectorAction::OpenExternal) {
-            "Abrindo..."
+            i18n::strings(self.nav.read(cx).locale).insp_act_opening
         } else {
-            "Abrir no app padrão"
+            i18n::strings(self.nav.read(cx).locale).insp_act_open
         };
         let pin_label = if in_flight == Some(InspectorAction::Pin) {
-            "Salvando..."
+            i18n::strings(self.nav.read(cx).locale).insp_act_saving
         } else if pinned {
-            "Desafixar (p)"
+            i18n::strings(self.nav.read(cx).locale).insp_act_unpin
         } else {
-            "Fixar (p)"
+            i18n::strings(self.nav.read(cx).locale).insp_act_pin
         };
         let undo_label = if in_flight == Some(InspectorAction::Undo) {
-            "Desfazendo..."
+            i18n::strings(self.nav.read(cx).locale).insp_act_undoing
         } else {
-            "Desfazer (u)"
+            i18n::strings(self.nav.read(cx).locale).insp_act_undo
         };
 
         div()
@@ -205,7 +206,7 @@ impl InspectorView {
             })
             .child(action_chip(
                 "insp-act-quicklook",
-                "Quick Look (Space)",
+                i18n::strings(self.nav.read(cx).locale).insp_act_quicklook,
                 false,
                 busy,
                 &t,
@@ -215,7 +216,7 @@ impl InspectorView {
             ))
             .child(action_chip(
                 "insp-act-move",
-                "Corrigir pasta (m)",
+                i18n::strings(self.nav.read(cx).locale).insp_act_move,
                 false,
                 busy,
                 &t,
@@ -242,7 +243,7 @@ impl InspectorView {
             ))
             .child(action_chip(
                 "insp-act-similar",
-                "Similares (s)",
+                i18n::strings(self.nav.read(cx).locale).insp_act_similar,
                 false,
                 busy,
                 &t,
@@ -257,9 +258,9 @@ impl InspectorView {
             ))
             .when_some(reveal_path, |el, path| {
                 let reveal_label = if in_flight == Some(InspectorAction::Reveal) {
-                    "Abrindo..."
+                    i18n::strings(self.nav.read(cx).locale).insp_act_opening
                 } else {
-                    "Thunar (o)"
+                    i18n::strings(self.nav.read(cx).locale).insp_act_reveal
                 };
                 el.child(action_chip(
                     "insp-act-reveal",
@@ -321,7 +322,7 @@ impl InspectorView {
                     .text_size(px(font_size::XS))
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .text_color(t.status_error)
-                    .child("DUPLICATA EXATA (BLAKE3)"),
+                    .child(i18n::strings(self.nav.read(cx).locale).insp_dup_banner),
             );
 
         if let Some(canon) = canonical {
@@ -340,7 +341,7 @@ impl InspectorView {
                     div()
                         .text_size(px(font_size::SM))
                         .text_color(t.text_primary)
-                        .child(format!("Canônico: {canon_label}")),
+                        .child(format!("{} {canon_label}", i18n::strings(self.nav.read(cx).locale).insp_dup_canonical)),
                 )
                 .when_some(canon.file.as_ref(), |el, f| {
                     el.child(
@@ -358,7 +359,7 @@ impl InspectorView {
                         .gap(px(6.0))
                         .child(action_chip(
                             "insp-open-canon",
-                            "Abrir canônico",
+                            i18n::strings(self.nav.read(cx).locale).insp_dup_open_canon,
                             true,
                             false,
                             &t,
@@ -369,7 +370,7 @@ impl InspectorView {
                         .when_some(canon_path, |el, p| {
                             el.child(action_chip(
                                 "insp-reveal-canon",
-                                "Thunar canônico",
+                                i18n::strings(self.nav.read(cx).locale).insp_dup_reveal_canon,
                                 false,
                                 false,
                                 &t,
@@ -460,13 +461,13 @@ impl InspectorView {
         }
 
         // 1) Descrição da IA + Confiança
-        let mut ai_desc = section_card("DESCRIÇÃO DA IA", &t);
+        let mut ai_desc = section_card(i18n::strings(self.nav.read(cx).locale).insp_sec_ai_desc, &t);
         if detail.item.summary.trim().is_empty() {
             ai_desc = ai_desc.child(
                 div()
                     .text_size(px(font_size::XS))
                     .text_color(t.text_muted)
-                    .child("Sem descrição da IA gerada ainda."),
+                    .child(i18n::strings(self.nav.read(cx).locale).insp_no_ai_desc),
             );
         } else {
             ai_desc = ai_desc.child(
@@ -489,7 +490,7 @@ impl InspectorView {
                     .font_family(FONT_MONO)
                     .text_size(px(font_size::XS))
                     .font_features(tabular_nums())
-                    .child(div().text_color(t.text_muted).child("CONFIANÇA VLM"))
+                    .child(div().text_color(t.text_muted).child(i18n::strings(self.nav.read(cx).locale).insp_vlm_confidence))
                     .child(
                         div()
                             .px(px(6.0))
@@ -506,13 +507,13 @@ impl InspectorView {
         content = content.child(ai_desc);
 
         // 2) Tags clicáveis (com origem vlm / user / rule)
-        let mut tags_box = section_card("TAGS CLICÁVEIS", &t);
+        let mut tags_box = section_card(i18n::strings(self.nav.read(cx).locale).insp_sec_tags, &t);
         if detail.tags.is_empty() {
             tags_box = tags_box.child(
                 div()
                     .text_size(px(font_size::XS))
                     .text_color(t.text_muted)
-                    .child("Nenhuma tag atribuída."),
+                    .child(i18n::strings(self.nav.read(cx).locale).insp_no_tags),
             );
         } else {
             let mut tag_wrap = div().flex().flex_row().flex_wrap().gap(px(4.0));
@@ -595,7 +596,7 @@ impl InspectorView {
                                     .text_size(px(10.0))
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(t.text_muted)
-                                    .child("OCR / TEXTO"),
+                                    .child(i18n::strings(self.nav.read(cx).locale).insp_sec_ocr),
                             )
                             .child(
                                 div()
@@ -812,7 +813,7 @@ impl Render for InspectorView {
                 .font_family(FONT_MONO)
                 .text_size(px(font_size::XS))
                 .text_color(t.text_muted)
-                .child("Carregando metadados do item...")
+                .child(i18n::strings(self.nav.read(cx).locale).insp_loading_detail)
                 .into_any_element()
         } else if let Some(err) = error {
             div()
@@ -834,7 +835,7 @@ impl Render for InspectorView {
                 .rounded(Theme::radius_panel())
                 .text_size(px(font_size::SM))
                 .text_color(t.text_muted)
-                .child("Selecione um item na grade para ver proveniência, tags, sidecars e histórico reversível do ledger.")
+                .child(i18n::strings(self.nav.read(cx).locale).insp_empty_body)
                 .into_any_element()
         };
 
@@ -864,7 +865,7 @@ impl Render for InspectorView {
                             .text_size(px(font_size::XS))
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(t.text_secondary)
-                            .child("INSPETOR · I / ESC"),
+                            .child("INSPECTOR · I / ESC"),
                     )
                     .child(
                         div()
@@ -882,7 +883,7 @@ impl Render for InspectorView {
                             .on_click(cx.listener(|_, _, _, cx| {
                                 cx.emit(InspectorViewEvent::CloseInspector);
                             }))
-                            .child("Fechar"),
+                            .child(i18n::strings(self.nav.read(cx).locale).insp_collapse),
                     ),
             )
             // Scrollable body

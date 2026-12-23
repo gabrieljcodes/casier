@@ -10,7 +10,7 @@
 use std::sync::Arc;
 
 use casier_protocol::{
-    ConfigResponse, PatchConfigRequest, ProfileSummaryDto, TestProfileRequest,
+    ConfigResponse, PatchConfigRequest, ProfileSummaryDto, TestProfileRequest, UiLocale,
     UpsertProfileRequest, VlmProfileKind,
 };
 use gpui::{
@@ -20,6 +20,7 @@ use gpui::{
 
 use crate::bridge::DaemonBridge;
 use crate::components::{TextInput, TextInputEvent};
+use crate::i18n;
 use crate::state::GpuControlAction;
 use crate::theme::{FONT_MONO, FONT_SANS, Theme, font_size, tabular_nums};
 
@@ -38,12 +39,22 @@ pub enum SettingsTab {
 }
 
 impl SettingsTab {
-    const ALL: &'static [(Self, &'static str)] = &[
-        (Self::Profiles, "Perfis de IA (VLM)"),
-        (Self::Triage, "Triagem & Tags"),
-        (Self::General, "Geral & Organização"),
-        (Self::GpuGate, "GPU & VRAM Gate"),
+    const ALL: &'static [Self] = &[
+        Self::Profiles,
+        Self::Triage,
+        Self::General,
+        Self::GpuGate,
     ];
+
+    const fn label(self, locale: UiLocale) -> &'static str {
+        let s = i18n::strings(locale);
+        match self {
+            Self::Profiles => s.set_tab_profiles,
+            Self::Triage => s.set_tab_triage,
+            Self::General => s.set_tab_general,
+            Self::GpuGate => s.set_tab_gpu,
+        }
+    }
 }
 
 /// Events emitted by [`SettingsModal`] up to [`crate::views::CasierShell`].
@@ -89,6 +100,7 @@ pub struct SettingsModal {
     reserved_tags_input: Entity<TextInput>,
     idle_secs_input: Entity<TextInput>,
     // General tab inputs
+    locale_draft: UiLocale,
     dry_run_draft: bool,
     cooling_secs_input: Entity<TextInput>,
     // GPU Gate tab inputs
@@ -193,6 +205,7 @@ impl SettingsModal {
             tagging_instructions_input,
             reserved_tags_input,
             idle_secs_input,
+            locale_draft: UiLocale::default(),
             dry_run_draft: false,
             cooling_secs_input,
             req_vram_override_input,
@@ -247,6 +260,7 @@ impl SettingsModal {
 
     /// Applies a [`ConfigResponse`] snapshot into the modal fields (also used in headless tests).
     pub fn apply_config(&mut self, cfg: ConfigResponse, cx: &mut Context<Self>) {
+        self.locale_draft = cfg.locale;
         self.dry_run_draft = cfg.dry_run;
         self.tagging_instructions_input.update(cx, |i, cx| {
             i.set_text_value(cfg.tagging_instructions.as_deref().unwrap_or(""), cx);
@@ -644,11 +658,29 @@ impl SettingsModal {
         };
         self.submit_patch(
             PatchConfigRequest {
+                locale: Some(self.locale_draft),
                 dry_run: Some(self.dry_run_draft),
                 cooling_period_secs: Some(cooling),
                 ..PatchConfigRequest::default()
             },
-            "Configurações gerais salvas.",
+            "General settings saved.",
+            cx,
+        );
+    }
+
+    /// Immediately saves a locale change via `PATCH /v1/config` so the entire UI updates live.
+    pub fn switch_locale(&mut self, locale: UiLocale, cx: &mut Context<Self>) {
+        self.locale_draft = locale;
+        cx.notify();
+        self.submit_patch(
+            PatchConfigRequest {
+                locale: Some(locale),
+                ..PatchConfigRequest::default()
+            },
+            match locale {
+                UiLocale::En => "Language switched to English (en).",
+                UiLocale::PtBr => "Idioma alterado para Português (pt-BR).",
+            },
             cx,
         );
     }
@@ -1050,26 +1082,34 @@ impl SettingsModal {
 
     fn render_triage_tab(&self, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme;
+        let s = i18n::strings(self.locale_draft);
         div()
             .flex()
             .flex_col()
             .gap(px(12.0))
-            .child(section_heading("TRIAGEM & TAGS (IA)", &t))
+            .child(section_heading(s.set_tab_triage, &t))
             .child(field_box(
-                "ai_gpu.tagging_instructions (injetado no system prompt)",
+                s.set_triage_instructions,
                 self.tagging_instructions_input.clone(),
                 &t,
             ))
             .child(field_box(
-                "ai_gpu.reserved_tags (sempre enviadas ao VLM fora do top-64)",
+                s.set_triage_reserved_tags,
                 self.reserved_tags_input.clone(),
                 &t,
             ))
             .child(field_box(
-                "ai_gpu.idle_shutdown_secs (tempo ocioso para descarregar llama-server local)",
+                s.set_triage_idle_shutdown,
                 self.idle_secs_input.clone(),
                 &t,
             ))
+            .child(
+                div()
+                    .font_family(FONT_MONO)
+                    .text_size(px(font_size::XS))
+                    .text_color(t.text_muted)
+                    .child(s.set_triage_hint),
+            )
             .child(
                 div()
                     .flex()
@@ -1077,9 +1117,9 @@ impl SettingsModal {
                     .child(settings_btn(
                         SharedString::from("set-save-triage"),
                         if self.busy {
-                            "Salvando..."
+                            s.set_saving
                         } else {
-                            "Salvar Triagem & Tags"
+                            s.set_save_btn
                         },
                         true,
                         self.busy,
@@ -1093,6 +1133,7 @@ impl SettingsModal {
     #[allow(clippy::too_many_lines)]
     fn render_general_tab(&self, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme;
+        let s = i18n::strings(self.locale_draft);
         let downloads_dir = self
             .config
             .as_ref()
@@ -1134,16 +1175,66 @@ impl SettingsModal {
                             .text_size(px(font_size::XS))
                             .text_color(t.text_muted)
                             .font_features(tabular_nums())
-                            .child(format!("{} itens", cat.count)),
+                            .child(format!("{} {}", cat.count, s.status_items_unit)),
                     ),
             );
+        }
+
+        let mut locale_row = div().flex().flex_row().gap(px(6.0));
+        for &loc in UiLocale::ALL {
+            let active = self.locale_draft == loc;
+            locale_row = locale_row.child(settings_btn(
+                SharedString::from(format!("set-locale-{}", loc.as_str())),
+                loc.display_name(),
+                active,
+                false,
+                &t,
+                cx.listener(move |this, _, _, cx| {
+                    this.switch_locale(loc, cx);
+                }),
+            ));
         }
 
         div()
             .flex()
             .flex_col()
             .gap(px(12.0))
-            .child(section_heading("GERAL & ORGANIZAÇÃO", &t))
+            .child(section_heading(s.set_tab_general, &t))
+            // Interface Language (live switch)
+            .child(
+                div()
+                    .p(px(10.0))
+                    .bg(t.card)
+                    .border_1()
+                    .border_color(t.border_hairline)
+                    .rounded(Theme::radius_panel())
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_size(px(font_size::SM))
+                                    .text_color(t.text_primary)
+                                    .child(s.set_gen_locale),
+                            )
+                            .child(
+                                div()
+                                    .font_family(FONT_MONO)
+                                    .text_size(px(font_size::XS))
+                                    .text_color(t.text_muted)
+                                    .child(s.set_gen_locale_hint),
+                            ),
+                    )
+                    .child(locale_row),
+            )
             .child(
                 div()
                     .p(px(10.0))
@@ -1165,7 +1256,7 @@ impl SettingsModal {
                                     .font_weight(gpui::FontWeight::MEDIUM)
                                     .text_size(px(font_size::SM))
                                     .text_color(t.text_primary)
-                                    .child("Modo de operação (general.dry_run)"),
+                                    .child(s.set_gen_dry_run),
                             )
                             .child(
                                 div()
@@ -1173,9 +1264,9 @@ impl SettingsModal {
                                     .text_size(px(font_size::XS))
                                     .text_color(t.text_muted)
                                     .child(if self.dry_run_draft {
-                                        "Simulação: não move arquivos no disco"
+                                        s.set_gen_dry_run_on
                                     } else {
-                                        "Ativo: organiza arquivos após a carência"
+                                        s.set_gen_dry_run_off
                                     }),
                             ),
                     )
@@ -1196,7 +1287,7 @@ impl SettingsModal {
                     )),
             )
             .child(field_box(
-                "organizer.cooling_period_secs (tempo de carência antes de mover)",
+                s.set_gen_cooling,
                 self.cooling_secs_input.clone(),
                 &t,
             ))
@@ -1204,9 +1295,9 @@ impl SettingsModal {
                 div().flex().flex_row().child(settings_btn(
                     SharedString::from("set-save-general"),
                     if self.busy {
-                        "Salvando..."
+                        s.set_saving
                     } else {
-                        "Salvar Geral"
+                        s.set_save_btn
                     },
                     true,
                     self.busy,
@@ -1226,33 +1317,34 @@ impl SettingsModal {
                     .gap(px(4.0))
                     .font_family(FONT_MONO)
                     .text_size(px(font_size::XS))
-                    .child(div().text_color(t.text_muted).child(format!("downloads_dir: {downloads_dir}")))
-                    .child(div().text_color(t.text_muted).child(format!("library_dir:   {library_dir}"))),
+                    .child(div().text_color(t.text_muted).child(format!("{}: {downloads_dir}", s.set_gen_downloads)))
+                    .child(div().text_color(t.text_muted).child(format!("{}: {library_dir}", s.set_gen_library))),
             )
-            .child(section_heading("CATEGORIAS SEMÂNTICAS ATIVAS", &t))
+            .child(section_heading(s.set_gen_categories, &t))
             .child(cat_list)
             .into_any_element()
     }
 
     fn render_gpu_gate_tab(&self, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme;
+        let s = i18n::strings(self.locale_draft);
         div()
             .flex()
             .flex_col()
             .gap(px(12.0))
-            .child(section_heading("GPU & VRAM GATE (LOCAL)", &t))
+            .child(section_heading(s.set_tab_gpu, &t))
             .child(field_box(
-                "ai_gpu.required_free_vram_mib (0 = usar limiar do perfil local)",
+                s.set_gpu_required_vram,
                 self.req_vram_override_input.clone(),
                 &t,
             ))
             .child(field_box(
-                "ai_gpu.max_gpu_util_avg_pct (teto médio de utilização %)",
+                s.set_gpu_max_util,
                 self.max_util_input.clone(),
                 &t,
             ))
             .child(field_box(
-                "ai_gpu.emergency_floor_vram_mib (piso emergencial de preempção MiB)",
+                s.set_gpu_emergency_floor,
                 self.emergency_floor_input.clone(),
                 &t,
             ))
@@ -1265,9 +1357,9 @@ impl SettingsModal {
                     .child(settings_btn(
                         SharedString::from("set-save-gpu-gate"),
                         if self.busy {
-                            "Salvando..."
+                            s.set_saving
                         } else {
-                            "Salvar VRAM Gate"
+                            s.set_save_btn
                         },
                         true,
                         self.busy,
@@ -1276,7 +1368,7 @@ impl SettingsModal {
                     ))
                     .child(settings_btn(
                         SharedString::from("set-gpu-drain"),
-                        "Drain fila",
+                        s.set_gpu_drain,
                         false,
                         false,
                         &t,
@@ -1286,7 +1378,7 @@ impl SettingsModal {
                     ))
                     .child(settings_btn(
                         SharedString::from("set-gpu-evict"),
-                        "Evict VRAM",
+                        s.set_gpu_evict,
                         false,
                         false,
                         &t,
@@ -1308,6 +1400,7 @@ impl Render for SettingsModal {
     #[allow(clippy::too_many_lines)]
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
+        let s = i18n::strings(self.locale_draft);
         let body = match self.active_tab {
             SettingsTab::Profiles => self.render_profiles_tab(cx),
             SettingsTab::Triage => self.render_triage_tab(cx),
@@ -1327,8 +1420,9 @@ impl Render for SettingsModal {
             .flex_col()
             .gap(px(4.0));
 
-        for &(tab, label) in SettingsTab::ALL {
+        for &tab in SettingsTab::ALL {
             let active = self.active_tab == tab;
+            let label = tab.label(self.locale_draft);
             tab_nav = tab_nav.child(
                 div()
                     .id(SharedString::from(format!("settings-tab-{tab:?}")))
@@ -1407,7 +1501,7 @@ impl Render for SettingsModal {
                                             .text_size(px(10.0))
                                             .font_weight(gpui::FontWeight::SEMIBOLD)
                                             .text_color(t.brass)
-                                            .child("CONFIGURAÇÕES"),
+                                            .child(s.set_title),
                                     )
                                     .child(
                                         div()
@@ -1415,7 +1509,7 @@ impl Render for SettingsModal {
                                             .text_size(px(font_size::XS))
                                             .text_color(t.text_muted)
                                             .child(if self.loading {
-                                                "carregando /v1/config..."
+                                                s.set_loading
                                             } else {
                                                 "casierd · hot-swap via UDS"
                                             }),
@@ -1423,7 +1517,7 @@ impl Render for SettingsModal {
                             )
                             .child(settings_btn(
                                 SharedString::from("settings-close-btn"),
-                                "Fechar (Esc)",
+                                s.set_close,
                                 false,
                                 false,
                                 &t,

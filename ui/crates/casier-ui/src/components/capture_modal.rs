@@ -502,7 +502,7 @@ impl Render for CaptureModal {
                                     .text_size(px(font_size::XS))
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(t.brass)
-                                    .child("CAPTURAR NO CHAT-INBOX · CTRL+N"),
+                                    .child("CAPTURE TO CHAT-INBOX · CTRL+N"),
                             )
                             .child(
                                 div()
@@ -586,7 +586,7 @@ impl Render for CaptureModal {
                                             cx.emit(CaptureModalEvent::Cancelled);
                                         }
                                     }))
-                                    .child("Cancelar"),
+                                    .child("Cancel"),
                             )
                             .child(
                                 div()
@@ -806,7 +806,7 @@ impl Render for InboxInlineComposer {
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.submit(cx);
                             }))
-                            .child(if in_flight { "Enviando..." } else { "Enviar" }),
+                            .child(if in_flight { "Sending..." } else { "Send" }),
                     ),
             )
     }
