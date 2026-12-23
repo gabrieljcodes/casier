@@ -1859,6 +1859,13 @@ async fn m6_meta_views_sidecars_and_keepalive_client_work_over_uds() {
             ),
         )
         .expect("insert mp4");
+        casier_core::db::repos::tags::attach(
+            conn,
+            mp4_id,
+            "nsfw",
+            casier_protocol::TagSource::Vlm,
+        )
+        .expect("attach reserved tag nsfw");
         file_repo::upsert(
             conn,
             &FileEntry {
@@ -2018,6 +2025,13 @@ async fn m6_meta_views_sidecars_and_keepalive_client_work_over_uds() {
         .find(|c| c.slug == "videos-clips")
         .expect("videos-clips category");
     assert_eq!(videos_cat.count, 1);
+    assert!(
+        meta.reserved_tags
+            .iter()
+            .any(|t| t.slug == "nsfw" && t.count == 1),
+        "expected /v1/meta reserved_tags to include nsfw=1, got {:?}",
+        meta.reserved_tags
+    );
 
     // 2. View filters + exclude_sidecars + sidecar_exts badge.
     let recent = client

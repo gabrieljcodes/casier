@@ -427,7 +427,7 @@ async fn get_meta(State(state): State<AppState>) -> Result<Json<MetaResponse>, H
             };
             let count_i64: Option<i64> = conn
                 .query_row(
-                    "SELECT usage_count FROM tags WHERE slug = ?1 AND is_canonical = 1",
+                    "SELECT usage_count FROM tags WHERE slug = ?1",
                     [&slug],
                     |row| row.get(0),
                 )
