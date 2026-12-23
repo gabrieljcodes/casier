@@ -675,6 +675,19 @@ pub struct AiGpuConfig {
     pub llama_server_bin: PathBuf,
     /// Loopback bind address for the managed `llama-server` subprocess.
     pub bind_addr: String,
+    /// Optional external OpenAI-compatible VLM base URL (e.g. `https://llama.example.com`).
+    /// When set, `casierd` sends `/v1/chat/completions` remotely instead of spawning local `llama-server`.
+    #[serde(default)]
+    pub remote_base_url: Option<String>,
+    /// Optional model identifier included in remote `/v1/chat/completions` requests.
+    #[serde(default)]
+    pub remote_model: Option<String>,
+    /// Optional environment variable name storing the Bearer API key for `remote_base_url`.
+    #[serde(default)]
+    pub remote_api_key_env: Option<String>,
+    /// Optional file path (e.g. `~/.config/casier/remote_api_key`, mode `0600`) containing the Bearer API key.
+    #[serde(default)]
+    pub remote_api_key_file: Option<PathBuf>,
     /// Optional global override replacing the active profile's free VRAM floor (MiB).
     pub required_free_vram_mib: Option<u32>,
     /// Emergency free VRAM floor (MiB) triggering immediate preemption.
@@ -714,6 +727,10 @@ impl Default for AiGpuConfig {
             active_profile: "fast".to_owned(),
             llama_server_bin: PathBuf::from("~/.local/bin/llama-server"),
             bind_addr: "127.0.0.1:18432".to_owned(),
+            remote_base_url: None,
+            remote_model: None,
+            remote_api_key_env: None,
+            remote_api_key_file: None,
             required_free_vram_mib: None,
             emergency_floor_vram_mib: 550,
             max_gpu_util_avg_pct: 48,
@@ -768,6 +785,18 @@ impl AiGpuConfig {
     fn validate(&self) -> Result<(), ProtocolError> {
         require_non_empty_path("ai_gpu.llama_server_bin", &self.llama_server_bin)?;
         require_non_empty("ai_gpu.bind_addr", &self.bind_addr)?;
+        if let Some(ref remote) = self.remote_base_url {
+            let trimmed = remote.trim();
+            if trimmed.is_empty()
+                || !(trimmed.starts_with("https://") || trimmed.starts_with("http://"))
+                || trimmed.chars().any(char::is_whitespace)
+            {
+                return Err(ProtocolError::validation(
+                    "ai_gpu.remote_base_url",
+                    "must be a valid http:// or https:// URL without whitespace",
+                ));
+            }
+        }
         if self.emergency_floor_vram_mib == 0 {
             return Err(ProtocolError::validation(
                 "ai_gpu.emergency_floor_vram_mib",

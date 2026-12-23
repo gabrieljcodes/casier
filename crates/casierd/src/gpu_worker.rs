@@ -102,6 +102,13 @@ async fn run_gpu_tick(
         return;
     }
 
+    if state.vlm_backend_override.is_none()
+        && let Some(remote_res) = build_remote_vlm_backend(&state.config)
+    {
+        run_remote_gpu_tick(state, loop_state, remote_res, shutdown).await;
+        return;
+    }
+
     let snap = match probe_gpu_async(state).await {
         Ok(Some(snap)) => snap,
         Ok(None) => {
@@ -180,6 +187,183 @@ async fn run_gpu_tick(
         shutdown,
     )
     .await;
+    if has_queued_gpu_vlm_job(state).await {
+        state.gpu_drain_notify.notify_one();
+    }
+}
+
+fn build_remote_vlm_backend(
+    config: &CasierConfig,
+) -> Option<casier_core::CoreResult<(std::sync::Arc<dyn VlmBackend>, String)>> {
+    let raw_url = config
+        .ai_gpu
+        .remote_base_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+
+    let mut api_key = config
+        .ai_gpu
+        .remote_api_key_env
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|var| std::env::var(var).ok())
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+
+    if api_key.is_none()
+        && let Some(ref key_path) = config.ai_gpu.remote_api_key_file
+    {
+        match expand_path(key_path)
+            .map_err(CoreError::from)
+            .and_then(|p| std::fs::read_to_string(p).map_err(CoreError::Io))
+        {
+            Ok(contents) => {
+                let trimmed = contents.trim().to_owned();
+                if !trimmed.is_empty() {
+                    api_key = Some(trimmed);
+                }
+            }
+            Err(err) => {
+                return Some(Err(CoreError::Io(std::io::Error::other(format!(
+                    "failed reading ai_gpu.remote_api_key_file: {err}"
+                )))));
+            }
+        }
+    }
+
+    let client = match OpenAiVlmClient::new_remote(
+        raw_url,
+        config.ai_gpu.remote_model.clone(),
+        api_key,
+    ) {
+        Ok(c) => c,
+        Err(err) => return Some(Err(err)),
+    };
+    let label = client.display_label();
+    Some(Ok((std::sync::Arc::new(client), label)))
+}
+
+#[allow(clippy::too_many_lines)]
+async fn run_remote_gpu_tick(
+    state: &AppState,
+    loop_state: &mut GpuLoopState,
+    remote_res: casier_core::CoreResult<(std::sync::Arc<dyn VlmBackend>, String)>,
+    shutdown: &mut watch::Receiver<bool>,
+) {
+    let (backend, remote_label) = match remote_res {
+        Ok(pair) => pair,
+        Err(err) => {
+            tracing::warn!(error = %err, "remote VLM backend configuration failed");
+            publish_unavailable(state, loop_state);
+            return;
+        }
+    };
+
+    let snap = probe_gpu_async(state).await.ok().flatten();
+    if !has_queued_gpu_vlm_job(state).await {
+        let (telemetry, changed) = state.update_gpu_telemetry(|tel| {
+            if let Some(ref s) = snap {
+                apply_snapshot(tel, s, None);
+            }
+            tel.state = GpuState::Idle;
+            tel.blocked_by_process = None;
+            tel.child_pid = None;
+            tel.loaded_model = Some(remote_label.clone());
+        });
+        maybe_publish_telemetry(state, loop_state, telemetry, changed);
+        return;
+    }
+
+    let Some(job) = claim_next_gpu_vlm_job(state).await else {
+        return;
+    };
+    let (telemetry, changed) = state.update_gpu_telemetry(|tel| {
+        if let Some(ref s) = snap {
+            apply_snapshot(tel, s, None);
+        }
+        tel.state = GpuState::ModelLoaded;
+        tel.blocked_by_process = None;
+        tel.child_pid = None;
+        tel.loaded_model = Some(remote_label);
+    });
+    maybe_publish_telemetry(state, loop_state, telemetry, changed);
+    state.publish_event(SseEvent::JobUpdated {
+        job_id: job.id,
+        item_id: job.item_id,
+        kind: job.kind,
+        status: JobStatus::Running,
+    });
+
+    let prepared = match prepare_vlm_request(state, job.item_id).await {
+        Ok(Some(req)) => req,
+        Ok(None) => {
+            complete_gpu_job(state, &job, None).await;
+            if has_queued_gpu_vlm_job(state).await {
+                state.gpu_drain_notify.notify_one();
+            }
+            return;
+        }
+        Err(err) => {
+            fail_gpu_job(state, &job, &err.to_string()).await;
+            return;
+        }
+    };
+
+    let req_for_task = prepared.request;
+    let classify_handle = tokio::task::spawn_blocking(move || backend.classify(&req_for_task));
+    tokio::pin!(classify_handle);
+
+    let classify_res = loop {
+        tokio::select! {
+            res = &mut classify_handle => break Some(res),
+            _ = shutdown.changed() => {
+                if *shutdown.borrow() {
+                    requeue_preempted_gpu_job(state, &job, "daemon shutting down", GpuState::Idle).await;
+                    return;
+                }
+            }
+            () = state.gpu_drain_notify.notified() => {
+                if state.gpu_evict_requested.swap(false, Ordering::AcqRel) {
+                    requeue_preempted_gpu_job(state, &job, "manual eviction requested", GpuState::Idle).await;
+                    return;
+                }
+            }
+        }
+    };
+
+    let raw_json = match classify_res {
+        Some(Ok(Ok(json))) => json,
+        Some(Ok(Err(err))) => {
+            fail_gpu_job(state, &job, &err.to_string()).await;
+            return;
+        }
+        Some(Err(join_err)) => {
+            fail_gpu_job(
+                state,
+                &job,
+                &format!("remote VLM classify task panicked: {join_err}"),
+            )
+            .await;
+            return;
+        }
+        None => return,
+    };
+
+    finish_claimed_gpu_job(
+        state,
+        loop_state,
+        &job,
+        &prepared.file,
+        &prepared.allowed_categories,
+        &raw_json,
+    )
+    .await;
+
+    if has_queued_gpu_vlm_job(state).await {
+        state.gpu_drain_notify.notify_one();
+    }
 }
 
 async fn handle_idle_tick(

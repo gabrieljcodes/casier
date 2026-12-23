@@ -35,14 +35,17 @@ pub trait VlmBackend: Send + Sync {
     fn classify(&self, req: &VlmRequest) -> CoreResult<String>;
 }
 
-/// HTTP client speaking `OpenAI` `/v1/chat/completions` strictly over loopback.
+/// HTTP client speaking `OpenAI` `/v1/chat/completions` over loopback or an explicitly
+/// configured remote HTTPS/HTTP endpoint.
 #[derive(Debug, Clone)]
 pub struct OpenAiVlmClient {
     base_url: String,
+    model: Option<String>,
+    api_key: Option<String>,
 }
 
 impl OpenAiVlmClient {
-    /// Constructs a client after verifying `base_url` points strictly to loopback HTTP.
+    /// Constructs a local client after verifying `base_url` points strictly to loopback HTTP.
     pub fn new(base_url: &str) -> CoreResult<Self> {
         let trimmed = base_url.trim().trim_end_matches('/');
         let rest = trimmed.strip_prefix("http://").ok_or_else(|| {
@@ -59,18 +62,84 @@ impl OpenAiVlmClient {
         }
         Ok(Self {
             base_url: format!("http://{authority}"),
+            model: None,
+            api_key: None,
         })
     }
 
-    /// Returns the validated loopback base URL.
+    /// Constructs a client targeting an explicitly configured remote OpenAI-compatible server
+    /// (e.g. `https://llama.gabrieljcodes.online`) with optional model override and Bearer API key.
+    pub fn new_remote(
+        base_url: &str,
+        model: Option<String>,
+        api_key: Option<String>,
+    ) -> CoreResult<Self> {
+        let trimmed = base_url.trim().trim_end_matches('/');
+        let parsed = url::Url::parse(trimmed).map_err(|err| {
+            CoreError::InvalidInput(format!("invalid remote VLM URL '{base_url}': {err}"))
+        })?;
+        if !matches!(parsed.scheme(), "https" | "http") {
+            return Err(CoreError::SecurityViolation(format!(
+                "remote VLM URL must use https:// or http://, got '{base_url}'"
+            )));
+        }
+        if parsed.host_str().is_none_or(str::is_empty) {
+            return Err(CoreError::InvalidInput(format!(
+                "remote VLM URL missing host: '{base_url}'"
+            )));
+        }
+        if parsed.query().is_some() || parsed.fragment().is_some() {
+            return Err(CoreError::InvalidInput(format!(
+                "remote VLM URL must not include query or fragment: '{base_url}'"
+            )));
+        }
+        let normalized = trimmed
+            .strip_suffix("/v1/chat/completions")
+            .or_else(|| trimmed.strip_suffix("/v1"))
+            .unwrap_or(trimmed)
+            .trim_end_matches('/')
+            .to_owned();
+        let model = model.and_then(|m| {
+            let t = m.trim().to_owned();
+            (!t.is_empty()).then_some(t)
+        });
+        let api_key = api_key.and_then(|k| {
+            let t = k.trim().to_owned();
+            (!t.is_empty()).then_some(t)
+        });
+        Ok(Self {
+            base_url: normalized,
+            model,
+            api_key,
+        })
+    }
+
+    /// Returns the validated base URL.
     #[must_use]
     pub fn base_url(&self) -> &str {
         &self.base_url
     }
 
+    /// Returns a concise non-secret label for telemetry (e.g. `remote:llama.example.com`).
+    #[must_use]
+    pub fn display_label(&self) -> String {
+        let host = url::Url::parse(&self.base_url)
+            .ok()
+            .and_then(|u| u.host_str().map(str::to_owned))
+            .unwrap_or_else(|| self.base_url.clone());
+        match &self.model {
+            Some(m) => format!("remote:{m}@{host}"),
+            None => format!("remote:{host}"),
+        }
+    }
+
     /// Builds the OpenAI-compatible request JSON body for `/v1/chat/completions`.
     #[must_use]
     pub fn build_request_body(req: &VlmRequest) -> Value {
+        Self::build_request_body_with_model(req, None)
+    }
+
+    fn build_request_body_with_model(req: &VlmRequest, model: Option<&str>) -> Value {
         let mut body = json!({
             "messages": req.messages,
             "temperature": 0.0,
@@ -84,6 +153,9 @@ impl OpenAiVlmClient {
                 }
             }
         });
+        if let Some(m) = model {
+            body["model"] = json!(m);
+        }
         if req.reasoning_off {
             body["chat_template_kwargs"] = json!({ "enable_thinking": false });
         }
@@ -94,22 +166,25 @@ impl OpenAiVlmClient {
 impl VlmBackend for OpenAiVlmClient {
     fn classify(&self, req: &VlmRequest) -> CoreResult<String> {
         let endpoint = format!("{}/v1/chat/completions", self.base_url);
-        let payload = serde_json::to_vec(&Self::build_request_body(req))?;
+        let payload =
+            serde_json::to_vec(&Self::build_request_body_with_model(req, self.model.as_deref()))?;
         let agent: ureq::Agent = ureq::Agent::config_builder()
             .http_status_as_error(false)
             .timeout_global(Some(req.timeout))
             .build()
             .into();
 
-        let mut response = agent
+        let mut request = agent
             .post(&endpoint)
-            .header("content-type", "application/json")
-            .send(&payload[..])
-            .map_err(|err| {
-                CoreError::Io(std::io::Error::other(format!(
-                    "VLM request to {endpoint} failed: {err}"
-                )))
-            })?;
+            .header("content-type", "application/json");
+        if let Some(ref key) = self.api_key {
+            request = request.header("authorization", &format!("Bearer {key}"));
+        }
+        let mut response = request.send(&payload[..]).map_err(|err| {
+            CoreError::Io(std::io::Error::other(format!(
+                "VLM request to {endpoint} failed: {err}"
+            )))
+        })?;
 
         let status = response.status().as_u16();
         let body_text = response.body_mut().read_to_string().map_err(|err| {
@@ -271,5 +346,48 @@ impl VlmBackend for MockVlmBackend {
         Err(CoreError::NotFound(
             "MockVlmBackend has no remaining scripted responses".to_owned(),
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remote_client_normalizes_https_url_and_populates_model_without_relaxing_local_new() {
+        assert!(OpenAiVlmClient::new("https://llama.example.com").is_err());
+
+        let c1 = OpenAiVlmClient::new_remote(
+            "https://llama.gabrieljcodes.online/v1/",
+            Some("qwen3-vl".to_owned()),
+            Some("secret-token".to_owned()),
+        )
+        .expect("valid remote https url");
+        assert_eq!(c1.base_url(), "https://llama.gabrieljcodes.online");
+        assert_eq!(c1.display_label(), "remote:qwen3-vl@llama.gabrieljcodes.online");
+
+        let c2 = OpenAiVlmClient::new_remote(
+            "https://llama.gabrieljcodes.online/v1/chat/completions",
+            None,
+            None,
+        )
+        .expect("strip chat completions suffix");
+        assert_eq!(c2.base_url(), "https://llama.gabrieljcodes.online");
+        assert_eq!(c2.display_label(), "remote:llama.gabrieljcodes.online");
+
+        assert!(OpenAiVlmClient::new_remote("ftp://llama.example.com", None, None).is_err());
+        assert!(
+            OpenAiVlmClient::new_remote("https://llama.example.com?foo=bar", None, None).is_err()
+        );
+
+        let req = VlmRequest {
+            messages: vec![json!({"role": "user", "content": "hi"})],
+            json_schema: json!({"type": "object"}),
+            max_tokens: 256,
+            timeout: Duration::from_secs(10),
+            reasoning_off: true,
+        };
+        let body = OpenAiVlmClient::build_request_body_with_model(&req, Some("qwen3-vl"));
+        assert_eq!(body["model"], "qwen3-vl");
     }
 }
