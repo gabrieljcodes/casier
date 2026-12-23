@@ -790,7 +790,6 @@ fn ignored_subdirs_are_excluded_from_reconcile_full_scan() {
     std::fs::write(&ghost_path, fix.mirror_payload).expect("write ghost");
     let (ghost_id, _) =
         seed_archived_file(&mut db, &ghost_path, None, "Ghost", "Ghost summary", &[]);
-    std::fs::remove_file(&ghost_path).expect("remove ghost");
 
     // Seed a vanished record directly inside notes_mirror_dir and confirm full_scan ignores it.
     let stale_mirror_file = fix.notes_dir.join("stale.md");
@@ -803,15 +802,19 @@ fn ignored_subdirs_are_excluded_from_reconcile_full_scan() {
         "Should be ignored",
         &[],
     );
-    std::fs::remove_file(&stale_mirror_file).expect("remove stale mirror");
 
     // Seed a normal library move alongside the ignored subdirs to ensure real work still runs.
+    // Keep ghost_path and stale_mirror_file alive until moved_old is created so tmpfs cannot
+    // reuse their inode numbers for moved_old.
     let moved_old = fix.dirs.library.join("normal-old.pdf");
     let moved_new = fix.dirs.library.join("Docs").join("normal-new.pdf");
     std::fs::create_dir_all(moved_new.parent().expect("parent")).expect("create Docs");
     std::fs::write(&moved_old, b"%PDF-1.7 normal file").expect("write normal");
     let (moved_id, _) =
         seed_archived_file(&mut db, &moved_old, None, "Normal", "Normal summary", &[]);
+
+    std::fs::remove_file(&ghost_path).expect("remove ghost");
+    std::fs::remove_file(&stale_mirror_file).expect("remove stale mirror");
     std::fs::rename(&moved_old, &moved_new).expect("move normal file");
 
     let outcomes = fix
