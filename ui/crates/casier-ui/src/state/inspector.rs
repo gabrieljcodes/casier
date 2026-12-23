@@ -27,6 +27,8 @@ pub enum InspectorAction {
     Reveal,
     /// Detached `xdg-open` in default desktop app
     OpenExternal,
+    /// `POST /v1/items/{id}/transcribe`
+    Transcribe,
 }
 
 /// GPUI entity storing the selected item's [`ItemDetail`] and action lock state.
@@ -203,6 +205,8 @@ mod tests {
                 ai_confidence: None,
                 pinned: false,
                 mirror_md_path: None,
+                transcript_source: None,
+                transcript_lang: None,
                 metadata_json: serde_json::json!({}),
                 created_at: 1_700_000_000,
                 updated_at: 1_700_000_000,
@@ -214,6 +218,8 @@ mod tests {
             relations: Vec::new(),
             ledger_ops: Vec::new(),
             sidecars: Vec::new(),
+            transcript_source: None,
+            transcript_lang: None,
         }
     }
 

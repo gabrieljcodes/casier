@@ -107,6 +107,11 @@ pub struct SettingsModal {
     req_vram_override_input: Entity<TextInput>,
     max_util_input: Entity<TextInput>,
     emergency_floor_input: Entity<TextInput>,
+    // Audio transcription ([ai_audio]) controls
+    audio_enabled_draft: bool,
+    audio_use_gpu_draft: bool,
+    audio_profile_draft: String,
+    audio_max_secs_input: Entity<TextInput>,
     _subs: Vec<Subscription>,
 }
 
@@ -114,6 +119,7 @@ impl EventEmitter<SettingsModalEvent> for SettingsModal {}
 
 impl SettingsModal {
     /// Creates a new [`SettingsModal`] with isolated `TextInput` fields (`CasierTextInput`).
+    #[allow(clippy::too_many_lines)]
     pub fn new(bridge: Option<Arc<DaemonBridge>>, cx: &mut Context<Self>) -> Self {
         let prof_id_input = cx.new(|cx| TextInput::new("slug-do-perfil (ex: nemochonk-95b)", cx));
         let prof_label_input = cx.new(|cx| TextInput::new("Nome legível (ex: Nemochonk 95B)", cx));
@@ -153,6 +159,8 @@ impl SettingsModal {
         let max_util_input = cx.new(|cx| TextInput::new("Utilização GPU máx. % (ex: 48)", cx));
         let emergency_floor_input =
             cx.new(|cx| TextInput::new("Piso emergencial VRAM MiB (ex: 550)", cx));
+        let audio_max_secs_input =
+            cx.new(|cx| TextInput::new("Max auto transcription seconds (e.g. 900)", cx));
 
         let mut subs = Vec::new();
         for inp in [
@@ -172,6 +180,7 @@ impl SettingsModal {
             &req_vram_override_input,
             &max_util_input,
             &emergency_floor_input,
+            &audio_max_secs_input,
         ] {
             subs.push(cx.subscribe(inp, |_this, _inp, ev: &TextInputEvent, cx| {
                 if matches!(ev, TextInputEvent::Escaped) {
@@ -211,6 +220,10 @@ impl SettingsModal {
             req_vram_override_input,
             max_util_input,
             emergency_floor_input,
+            audio_enabled_draft: true,
+            audio_use_gpu_draft: true,
+            audio_profile_draft: "whisper-turbo".to_owned(),
+            audio_max_secs_input,
             _subs: subs,
         }
     }
@@ -283,6 +296,12 @@ impl SettingsModal {
         });
         self.emergency_floor_input.update(cx, |i, cx| {
             i.set_text_value(&cfg.emergency_floor_vram_mib.to_string(), cx);
+        });
+        self.audio_enabled_draft = cfg.audio_enabled;
+        self.audio_use_gpu_draft = cfg.audio_use_gpu;
+        self.audio_profile_draft.clone_from(&cfg.audio_model_profile);
+        self.audio_max_secs_input.update(cx, |i, cx| {
+            i.set_text_value(&cfg.audio_max_transcribe_secs.to_string(), cx);
         });
         self.config = Some(cfg);
         cx.notify();
@@ -721,6 +740,34 @@ impl SettingsModal {
                 ..PatchConfigRequest::default()
             },
             "Limiares do GPU & VRAM Gate atualizados.",
+            cx,
+        );
+    }
+
+    fn save_audio_settings(&mut self, cx: &mut Context<Self>) {
+        let Ok(max_secs) = self
+            .audio_max_secs_input
+            .read(cx)
+            .text()
+            .trim()
+            .parse::<u64>()
+        else {
+            self.feedback = Some(Err(
+                "`max_transcribe_secs` must be a positive integer.".to_owned(),
+            ));
+            cx.notify();
+            return;
+        };
+        let saved_msg = i18n::strings(self.locale_draft).set_audio_saved;
+        self.submit_patch(
+            PatchConfigRequest {
+                audio_enabled: Some(self.audio_enabled_draft),
+                audio_use_gpu: Some(self.audio_use_gpu_draft),
+                audio_model_profile: Some(self.audio_profile_draft.clone()),
+                audio_max_transcribe_secs: Some(max_secs),
+                ..PatchConfigRequest::default()
+            },
+            saved_msg,
             cx,
         );
     }
@@ -1325,6 +1372,7 @@ impl SettingsModal {
             .into_any_element()
     }
 
+    #[allow(clippy::too_many_lines)]
     fn render_gpu_gate_tab(&self, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme;
         let s = i18n::strings(self.locale_draft);
@@ -1386,6 +1434,179 @@ impl SettingsModal {
                             cx.emit(SettingsModalEvent::GpuAction(GpuControlAction::Evict));
                         }),
                     )),
+            )
+            .child(
+                div()
+                    .pt(px(8.0))
+                    .border_t_1()
+                    .border_color(t.border_hairline)
+                    .child(section_heading(s.set_audio_heading, &t)),
+            )
+            .child(
+                div()
+                    .p(px(10.0))
+                    .bg(t.card)
+                    .border_1()
+                    .border_color(t.border_hairline)
+                    .rounded(Theme::radius_panel())
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_size(px(font_size::SM))
+                                    .text_color(t.text_primary)
+                                    .child(s.set_audio_enabled),
+                            )
+                            .child(
+                                div()
+                                    .font_family(FONT_MONO)
+                                    .text_size(px(font_size::XS))
+                                    .text_color(t.text_muted)
+                                    .child(if self.audio_enabled_draft {
+                                        s.set_audio_enabled_on
+                                    } else {
+                                        s.set_audio_enabled_off
+                                    }),
+                            ),
+                    )
+                    .child(settings_btn(
+                        SharedString::from("set-audio-toggle-enabled"),
+                        if self.audio_enabled_draft {
+                            "ON"
+                        } else {
+                            "OFF"
+                        },
+                        self.audio_enabled_draft,
+                        false,
+                        &t,
+                        cx.listener(|this, _, _, cx| {
+                            this.audio_enabled_draft = !this.audio_enabled_draft;
+                            cx.notify();
+                        }),
+                    )),
+            )
+            .child(
+                div()
+                    .p(px(10.0))
+                    .bg(t.card)
+                    .border_1()
+                    .border_color(t.border_hairline)
+                    .rounded(Theme::radius_panel())
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_size(px(font_size::SM))
+                                    .text_color(t.text_primary)
+                                    .child(s.set_audio_use_gpu),
+                            )
+                            .child(
+                                div()
+                                    .font_family(FONT_MONO)
+                                    .text_size(px(font_size::XS))
+                                    .text_color(t.text_muted)
+                                    .child(if self.audio_use_gpu_draft {
+                                        s.set_audio_gpu_on
+                                    } else {
+                                        s.set_audio_gpu_off
+                                    }),
+                            ),
+                    )
+                    .child(settings_btn(
+                        SharedString::from("set-audio-toggle-gpu"),
+                        if self.audio_use_gpu_draft {
+                            "GPU"
+                        } else {
+                            "CPU"
+                        },
+                        self.audio_use_gpu_draft,
+                        false,
+                        &t,
+                        cx.listener(|this, _, _, cx| {
+                            this.audio_use_gpu_draft = !this.audio_use_gpu_draft;
+                            cx.notify();
+                        }),
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .font_family(FONT_MONO)
+                            .text_size(px(font_size::XS))
+                            .text_color(t.text_muted)
+                            .child(s.set_audio_profile),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap(px(6.0))
+                            .child(settings_btn(
+                                SharedString::from("set-audio-prof-turbo"),
+                                "whisper-turbo",
+                                self.audio_profile_draft != "whisper-large",
+                                false,
+                                &t,
+                                cx.listener(|this, _, _, cx| {
+                                    "whisper-turbo".clone_into(&mut this.audio_profile_draft);
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(settings_btn(
+                                SharedString::from("set-audio-prof-large"),
+                                "whisper-large",
+                                self.audio_profile_draft == "whisper-large",
+                                false,
+                                &t,
+                                cx.listener(|this, _, _, cx| {
+                                    "whisper-large".clone_into(&mut this.audio_profile_draft);
+                                    cx.notify();
+                                }),
+                            )),
+                    ),
+            )
+            .child(field_box(
+                s.set_audio_max_secs,
+                self.audio_max_secs_input.clone(),
+                &t,
+            ))
+            .child(
+                div().flex().flex_row().child(settings_btn(
+                    SharedString::from("set-save-audio"),
+                    if self.busy {
+                        s.set_saving
+                    } else {
+                        s.set_audio_save
+                    },
+                    true,
+                    self.busy,
+                    &t,
+                    cx.listener(|this, _, _, cx| this.save_audio_settings(cx)),
+                )),
             )
             .into_any_element()
     }

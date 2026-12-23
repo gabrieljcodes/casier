@@ -20,8 +20,8 @@ use casier_protocol::{
     ConfigResponse, GpuActionResponse, GpuTelemetry, InboxRequest, InboxResponse, IngestRequest,
     IngestResponse, ItemDetail, ListItemsQuery, ListItemsResponse, MetaResponse, MoveRequest,
     MoveResponse, PatchConfigRequest, PinResponse, SearchQuery, SearchResponse, SimilarFileRequest,
-    SimilarQuery, SseEvent, StatusResponse, TestProfileRequest, TestProfileResponse, UndoRequest,
-    UndoResponse, UpsertProfileRequest,
+    SimilarQuery, SseEvent, StatusResponse, TestProfileRequest, TestProfileResponse,
+    TranscribeResponse, UndoRequest, UndoResponse, UpsertProfileRequest,
 };
 use gpui::RenderImage;
 use tokio::sync::{Notify, Semaphore, watch};
@@ -694,6 +694,28 @@ impl DaemonBridge {
         let opener = self.opener.clone();
         rt.spawn(async move {
             let res = opener.open(&target).await;
+            let _ = tx.send(res).await;
+        });
+        rx
+    }
+
+    /// Sends `POST /v1/items/{id}/transcribe` to enqueue on-demand `audio_transcribe`.
+    #[must_use]
+    pub fn transcribe_item(
+        &self,
+        item_id: Uuid,
+    ) -> async_channel::Receiver<Result<TranscribeResponse, String>> {
+        let (tx, rx) = async_channel::bounded(1);
+        let Some(ref rt) = self.runtime else {
+            let _ = tx.try_send(Err("daemon bridge stopped".to_owned()));
+            return rx;
+        };
+        let client = self.client.clone();
+        rt.spawn(async move {
+            let res = client
+                .transcribe_item(item_id)
+                .await
+                .map_err(|err| err.to_string());
             let _ = tx.send(res).await;
         });
         rx

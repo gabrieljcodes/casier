@@ -28,6 +28,7 @@ use crate::desktop::{
     DropPlan, OpenOutcome, RevealOutcome, classify_grid_drop, classify_search_drop,
     select_clipboard_value, select_reveal_path,
 };
+use crate::i18n;
 use crate::single_instance::InstanceCommand;
 use crate::state::{
     CatalogEntity, CatalogQueryKind, InspectorAction, InspectorEntity, NavDestination, NavEntity,
@@ -582,6 +583,9 @@ impl CasierShell {
                 InspectorViewEvent::OpenExternal(target) => {
                     this.trigger_open_external(target.clone(), cx);
                 }
+                InspectorViewEvent::TranscribeItem(id) => {
+                    this.trigger_transcribe(*id, cx);
+                }
                 InspectorViewEvent::RevealPath(path) => {
                     this.trigger_reveal_path(path.clone(), cx);
                 }
@@ -621,6 +625,9 @@ impl CasierShell {
                 }
                 QuickLookEvent::OpenExternal(target) => {
                     this.trigger_open_external(target.clone(), cx);
+                }
+                QuickLookEvent::TranscribeItem(id) => {
+                    this.trigger_transcribe(*id, cx);
                 }
                 QuickLookEvent::RevealPath(path) => {
                     this.trigger_reveal_path(path.clone(), cx);
@@ -1097,6 +1104,54 @@ impl CasierShell {
                     }
                     Err(err) => {
                         shell.show_toast(false, format!("Erro ao abrir: {err}"), cx);
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn trigger_transcribe(&mut self, item_id: Uuid, cx: &mut Context<Self>) {
+        if self.inspector_state.read(cx).action_in_flight.is_some() {
+            return;
+        }
+        let locale = self.nav.read(cx).locale;
+        let strings = i18n::strings(locale);
+        let Some(bridge) = self.bridge.clone() else {
+            self.show_toast(false, strings.topbar_offline, cx);
+            return;
+        };
+
+        self.inspector_state.update(cx, |insp, cx| {
+            insp.action_in_flight = Some(InspectorAction::Transcribe);
+            cx.notify();
+        });
+
+        let rx = bridge.transcribe_item(item_id);
+        cx.spawn(async move |this, cx| {
+            let outcome = rx
+                .recv()
+                .await
+                .unwrap_or_else(|_| Err("daemon channel closed".to_owned()));
+            let _ = this.update(cx, |shell, cx| {
+                shell.inspector_state.update(cx, |insp, cx| {
+                    insp.action_in_flight = None;
+                    cx.notify();
+                });
+                let strings = i18n::strings(shell.nav.read(cx).locale);
+                match outcome {
+                    Ok(resp) if resp.enqueued => {
+                        shell.show_toast(true, strings.toast_transcribe_queued, cx);
+                    }
+                    Ok(_) => {
+                        shell.show_toast(true, strings.toast_transcribe_already, cx);
+                    }
+                    Err(err) => {
+                        shell.show_toast(
+                            false,
+                            format!("{}: {err}", strings.toast_transcribe_error),
+                            cx,
+                        );
                     }
                 }
             });
@@ -2103,6 +2158,8 @@ mod tests {
                     ai_confidence: Some(0.95),
                     pinned: true,
                     mirror_md_path: None,
+                    transcript_source: None,
+                    transcript_lang: None,
                     metadata_json: serde_json::json!({}),
                     created_at: 1_700_000_000,
                     updated_at: 1_700_000_000,
@@ -2146,6 +2203,8 @@ mod tests {
                     ai_confidence: None,
                     pinned: false,
                     mirror_md_path: None,
+                    transcript_source: None,
+                    transcript_lang: None,
                     metadata_json: serde_json::json!({}),
                     created_at: 1_700_000_001,
                     updated_at: 1_700_000_001,
@@ -2220,6 +2279,8 @@ mod tests {
                 relations: Vec::new(),
                 ledger_ops: Vec::new(),
                 sidecars: Vec::new(),
+                transcript_source: None,
+                transcript_lang: None,
             });
             cx.notify();
         });
@@ -2711,6 +2772,8 @@ mod tests {
             relations: Vec::new(),
             ledger_ops: Vec::new(),
             sidecars: Vec::new(),
+            transcript_source: None,
+            transcript_lang: None,
         };
         let detail1 = ItemDetail {
             item: entries[1].item.clone(),
@@ -2721,6 +2784,8 @@ mod tests {
             relations: Vec::new(),
             ledger_ops: Vec::new(),
             sidecars: Vec::new(),
+            transcript_source: None,
+            transcript_lang: None,
         };
 
         catalog.update(&mut cx, |cat, cx| {
@@ -2966,6 +3031,11 @@ mod tests {
             required_free_vram_mib: None,
             max_gpu_util_avg_pct: 48,
             emergency_floor_vram_mib: 550,
+            audio_enabled: true,
+            audio_use_gpu: true,
+            audio_model_profile: "whisper-turbo".to_owned(),
+            audio_max_transcribe_secs: 900,
+            audio_language: "auto".to_owned(),
         };
         settings.update(&mut cx, |m, cx| {
             m.apply_config(sample_cfg.clone(), cx);

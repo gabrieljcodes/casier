@@ -17,7 +17,7 @@ use gpui::{
 use uuid::Uuid;
 
 use crate::bridge::DaemonBridge;
-use crate::components::format_bytes;
+use crate::components::{format_bytes, is_audio_or_video, split_body_and_transcript};
 use crate::desktop::{select_open_target, select_reveal_path};
 use crate::i18n;
 use crate::state::{CatalogEntity, InspectorAction, InspectorEntity, NavEntity};
@@ -37,6 +37,8 @@ pub enum InspectorViewEvent {
     FindSimilar { item_id: Uuid, title: String },
     /// Launch local file or URL in the default desktop app (`xdg-open`).
     OpenExternal(String),
+    /// Enqueue on-demand Whisper transcription for `item_id`.
+    TranscribeItem(Uuid),
     /// Reveal a local filesystem path in Thunar (`o` / `FileManager1.ShowItems`).
     RevealPath(PathBuf),
     /// Open Quick Look / Lightbox on `item_id`.
@@ -58,6 +60,7 @@ pub struct InspectorView {
     bridge: Option<Arc<DaemonBridge>>,
     theme: Theme,
     ocr_expanded: bool,
+    transcript_expanded: bool,
     _subs: Vec<Subscription>,
     render_counter: Option<Arc<AtomicUsize>>,
 }
@@ -89,6 +92,7 @@ impl InspectorView {
             bridge,
             theme: Theme::archival_dark(),
             ocr_expanded: false,
+            transcript_expanded: false,
             _subs: subs,
             render_counter: None,
         }
@@ -166,6 +170,9 @@ impl InspectorView {
         let has_undoable_ledger = detail.ledger_ops.iter().any(|op| op.undone_at.is_none());
         let open_target = select_open_target(detail);
         let reveal_path = select_reveal_path(detail);
+        let can_transcribe = is_audio_or_video(detail) && detail.item.transcript_source.is_none();
+        let locale = self.nav.read(cx).locale;
+        let strings = i18n::strings(locale);
 
         let open_label = if in_flight == Some(InspectorAction::OpenExternal) {
             i18n::strings(self.nav.read(cx).locale).insp_act_opening
@@ -256,6 +263,25 @@ impl InspectorView {
                     }
                 }),
             ))
+            .when(can_transcribe, |el| {
+                let transcribe_label = if in_flight == Some(InspectorAction::Transcribe) {
+                    strings.insp_act_transcribing
+                } else {
+                    strings.insp_act_transcribe
+                };
+                el.child(action_chip(
+                    "insp-act-transcribe",
+                    transcribe_label,
+                    false,
+                    busy,
+                    &t,
+                    cx.listener(move |_, _, _, cx| {
+                        if !busy {
+                            cx.emit(InspectorViewEvent::TranscribeItem(item_id));
+                        }
+                    }),
+                ))
+            })
             .when_some(reveal_path, |el, path| {
                 let reveal_label = if in_flight == Some(InspectorAction::Reveal) {
                     i18n::strings(self.nav.read(cx).locale).insp_act_opening
@@ -561,10 +587,119 @@ impl InspectorView {
         }
         content = content.child(tags_box);
 
-        // 3) OCR / Texto expansível
-        if !detail.item.body_text.trim().is_empty() {
+        // 3) Transcript & OCR / Texto expansível
+        let (ocr_prefix, maybe_transcript) = split_body_and_transcript(&detail.item.body_text);
+        if maybe_transcript.is_some() || detail.item.transcript_source.is_some() {
+            let expanded = self.transcript_expanded;
+            let tr_strings = i18n::strings(self.nav.read(cx).locale);
+            let source_badge = detail
+                .item
+                .transcript_source
+                .map(|src| match detail.item.transcript_lang.as_deref() {
+                    Some(lang) if !lang.trim().is_empty() => {
+                        format!("{} · {}", src.as_str(), lang.trim())
+                    }
+                    _ => src.as_str().to_owned(),
+                });
+            let tr_text = maybe_transcript.unwrap_or(tr_strings.insp_transcript_empty);
+            let preview_text: String = if expanded {
+                tr_text.chars().take(6000).collect()
+            } else {
+                let mut s: String = tr_text.chars().take(200).collect();
+                if tr_text.chars().count() > 200 {
+                    s.push('…');
+                }
+                s
+            };
+            content = content.child(
+                div()
+                    .p(px(10.0))
+                    .bg(t.card)
+                    .border_1()
+                    .border_color(t.border_hairline)
+                    .rounded(Theme::radius_panel())
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .font_family(FONT_MONO)
+                                            .text_size(px(10.0))
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(t.text_muted)
+                                            .child(tr_strings.insp_sec_transcript),
+                                    )
+                                    .when_some(source_badge, |el, badge| {
+                                        el.child(
+                                            div()
+                                                .px(px(5.0))
+                                                .py(px(1.0))
+                                                .bg(t.rail)
+                                                .border_1()
+                                                .border_color(t.border_hairline)
+                                                .rounded(Theme::radius_control())
+                                                .font_family(FONT_MONO)
+                                                .text_size(px(9.0))
+                                                .text_color(t.status_ok)
+                                                .child(badge),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .id("insp-transcript-toggle")
+                                    .px(px(6.0))
+                                    .py(px(1.0))
+                                    .bg(t.rail)
+                                    .border_1()
+                                    .border_color(t.border_hairline)
+                                    .rounded(Theme::radius_control())
+                                    .font_family(FONT_MONO)
+                                    .text_size(px(9.5))
+                                    .text_color(t.text_secondary)
+                                    .hover(|s| s.bg(t.hover))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.transcript_expanded = !this.transcript_expanded;
+                                        cx.notify();
+                                    }))
+                                    .child(if expanded {
+                                        tr_strings.insp_show_less
+                                    } else {
+                                        tr_strings.insp_show_more
+                                    }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .font_family(FONT_SANS)
+                            .text_size(px(font_size::XS))
+                            .text_color(if maybe_transcript.is_some() {
+                                t.text_secondary
+                            } else {
+                                t.text_muted
+                            })
+                            .child(preview_text),
+                    ),
+            );
+        }
+
+        if !ocr_prefix.is_empty() {
             let expanded = self.ocr_expanded;
-            let body_trimmed = detail.item.body_text.trim();
+            let body_trimmed = ocr_prefix;
+            let ocr_strings = i18n::strings(self.nav.read(cx).locale);
             let preview_text: String = if expanded {
                 body_trimmed.chars().take(4000).collect()
             } else {
@@ -596,7 +731,7 @@ impl InspectorView {
                                     .text_size(px(10.0))
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(t.text_muted)
-                                    .child(i18n::strings(self.nav.read(cx).locale).insp_sec_ocr),
+                                    .child(ocr_strings.insp_sec_ocr),
                             )
                             .child(
                                 div()
@@ -615,7 +750,11 @@ impl InspectorView {
                                         this.ocr_expanded = !this.ocr_expanded;
                                         cx.notify();
                                     }))
-                                    .child(if expanded { "Recolher" } else { "Expandir" }),
+                                    .child(if expanded {
+                                        ocr_strings.insp_show_less
+                                    } else {
+                                        ocr_strings.insp_show_more
+                                    }),
                             ),
                     )
                     .child(

@@ -690,6 +690,8 @@ mod tests {
                 ai_confidence: Some(0.92),
                 pinned: false,
                 mirror_md_path: None,
+                transcript_source: None,
+                transcript_lang: None,
                 metadata_json: serde_json::json!({}),
                 created_at: 1_700_000_000,
                 updated_at: 1_700_000_000,

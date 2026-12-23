@@ -13,7 +13,7 @@ use gpui::{
 use uuid::Uuid;
 
 use crate::bridge::{CancellableOp, DaemonBridge, ThumbFetchError};
-use crate::components::format_bytes;
+use crate::components::{format_bytes, is_audio_or_video, split_body_and_transcript};
 use crate::desktop::{select_open_target, select_reveal_path};
 use crate::i18n;
 use crate::state::NavEntity;
@@ -34,6 +34,8 @@ pub enum QuickLookEvent {
     NavigateNext,
     /// Launch local file or URL in the default desktop app (`xdg-open` / `Enter`).
     OpenExternal(String),
+    /// Enqueue on-demand Whisper transcription for this item.
+    TranscribeItem(Uuid),
     /// Reveal local file in Thunar (`FileManager1.ShowItems`).
     RevealPath(PathBuf),
     /// Open `MovePicker` (`routing_feedback`) for this item.
@@ -716,7 +718,9 @@ impl QuickLookModal {
             );
         let open_target = select_open_target(detail);
         let reveal_path = select_reveal_path(detail);
+        let can_transcribe = is_audio_or_video(detail) && detail.item.transcript_source.is_none();
         let has_undo = detail.ledger_ops.iter().any(|op| op.undone_at.is_none());
+        let strings = i18n::strings(self.nav.read(cx).locale);
 
         let mut pane = div()
             .id("ql-meta-scroll")
@@ -806,6 +810,17 @@ impl QuickLookModal {
                     });
                 }),
             ));
+        if can_transcribe {
+            actions = actions.child(ql_button(
+                "ql-act-transcribe",
+                strings.insp_act_transcribe,
+                false,
+                &t,
+                cx.listener(move |_, _, _, cx| {
+                    cx.emit(QuickLookEvent::TranscribeItem(item_id));
+                }),
+            ));
+        }
         if has_undo {
             actions = actions.child(ql_button(
                 "ql-act-undo",
@@ -893,6 +908,46 @@ impl QuickLookModal {
             tags_card = tags_card.child(wrap);
         }
         pane = pane.child(tags_card);
+
+        // Transcript (for videos/audio with subtitles or Whisper output)
+        let (_, maybe_transcript) = split_body_and_transcript(&detail.item.body_text);
+        if maybe_transcript.is_some() || detail.item.transcript_source.is_some() {
+            let source_badge = detail
+                .item
+                .transcript_source
+                .map(|src| match detail.item.transcript_lang.as_deref() {
+                    Some(lang) if !lang.trim().is_empty() => {
+                        format!("{} · {}", src.as_str(), lang.trim())
+                    }
+                    _ => src.as_str().to_owned(),
+                });
+            let tr_text = maybe_transcript.map_or_else(
+                || strings.insp_transcript_empty.to_owned(),
+                |s| s.chars().take(6000).collect::<String>(),
+            );
+            let mut tr_card = ql_card(strings.insp_sec_transcript, &t);
+            if let Some(badge) = source_badge {
+                tr_card = tr_card.child(
+                    div()
+                        .font_family(FONT_MONO)
+                        .text_size(px(9.5))
+                        .text_color(t.status_ok)
+                        .child(badge),
+                );
+            }
+            tr_card = tr_card.child(
+                div()
+                    .font_family(FONT_SANS)
+                    .text_size(px(font_size::XS))
+                    .text_color(if maybe_transcript.is_some() {
+                        t.text_secondary
+                    } else {
+                        t.text_muted
+                    })
+                    .child(tr_text),
+            );
+            pane = pane.child(tr_card);
+        }
 
         // Origin & technical details
         let mut orig = ql_card(i18n::strings(self.nav.read(cx).locale).insp_sec_provenance, &t);
