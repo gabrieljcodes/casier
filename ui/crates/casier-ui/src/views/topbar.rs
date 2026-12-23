@@ -233,7 +233,7 @@ impl Render for TopbarView {
                             .child("Ctrl+K"),
                     ),
             )
-            // Right: isolated GPU pill + primary Capturar CTA
+            // Right: isolated GPU pill + discreet Config button + primary Capturar CTA
             .child(
                 div()
                     .flex()
@@ -241,6 +241,41 @@ impl Render for TopbarView {
                     .items_center()
                     .gap(px(8.0))
                     .child(self.gpu_pill.clone())
+                    .child(
+                        div()
+                            .id("topbar-settings-btn")
+                            .h(px(28.0))
+                            .px(px(9.0))
+                            .flex()
+                            .items_center()
+                            .bg(if self.nav.read(cx).settings_open {
+                                t.brass_subtle
+                            } else {
+                                t.card
+                            })
+                            .border_1()
+                            .border_color(if self.nav.read(cx).settings_open {
+                                t.brass
+                            } else {
+                                t.border_hairline
+                            })
+                            .rounded(Theme::radius_control())
+                            .font_family(FONT_MONO)
+                            .text_size(px(font_size::XS))
+                            .text_color(if self.nav.read(cx).settings_open {
+                                t.brass
+                            } else {
+                                t.text_secondary
+                            })
+                            .hover(|s| s.bg(t.hover).text_color(t.text_primary))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.nav.update(cx, |nav, cx| {
+                                    nav.settings_open = !nav.settings_open;
+                                    cx.notify();
+                                });
+                            }))
+                            .child("Config"),
+                    )
                     .child(
                         div()
                             .id("topbar-capture-btn")

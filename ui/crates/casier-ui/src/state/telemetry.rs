@@ -5,7 +5,9 @@
 
 use std::path::PathBuf;
 
-use casier_protocol::{CpuRuntimeStatus, GpuState, GpuTelemetry, StatusResponse};
+use casier_protocol::{
+    ConfigResponse, CpuRuntimeStatus, GpuState, GpuTelemetry, ProfileSummaryDto, StatusResponse,
+};
 
 /// Live UDS / SSE connectivity state to `casierd`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -76,6 +78,10 @@ pub struct TelemetryEntity {
     pub watcher_active: bool,
     pub gpu_action_in_flight: Option<GpuControlAction>,
     pub gpu_action_feedback: Option<Result<String, String>>,
+    /// Registered VLM profiles hydrated from `GET /v1/config` (API keys redacted).
+    pub profiles: Vec<ProfileSummaryDto>,
+    /// Profile slug currently being hot-swapped via `PATCH /v1/config`, if any.
+    pub profile_switch_in_flight: Option<String>,
     /// Monotonic counter incremented on each applied `GpuStateChanged` update (useful for tests).
     pub gpu_updates_received: u64,
 }
@@ -97,7 +103,26 @@ impl TelemetryEntity {
             watcher_active: false,
             gpu_action_in_flight: None,
             gpu_action_feedback: None,
+            profiles: Vec::new(),
+            profile_switch_in_flight: None,
             gpu_updates_received: 0,
+        }
+    }
+
+    /// Applies redacted `GET /v1/config` profile list and `dry_run` status.
+    pub fn apply_config(&mut self, cfg: &ConfigResponse) {
+        self.dry_run = cfg.dry_run;
+        self.profiles.clone_from(&cfg.profiles);
+        if let Some(ref mut gpu) = self.gpu {
+            gpu.active_profile.clone_from(&cfg.active_profile);
+        }
+    }
+
+    /// Applies a live `SseEvent::ConfigUpdated` notification.
+    pub fn apply_config_updated(&mut self, active_profile: String, dry_run: bool) {
+        self.dry_run = dry_run;
+        if let Some(ref mut gpu) = self.gpu {
+            gpu.active_profile = active_profile;
         }
     }
 

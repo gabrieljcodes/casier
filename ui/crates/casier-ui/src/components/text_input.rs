@@ -103,6 +103,7 @@ pub fn clamp_char_boundary(text: &str, offset: usize) -> usize {
 }
 
 /// Single-line text input entity supporting UTF-8/UTF-16 IME composition and PT-BR dead keys.
+#[allow(clippy::struct_excessive_bools)]
 pub struct TextInput {
     focus_handle: FocusHandle,
     content: SharedString,
@@ -114,6 +115,7 @@ pub struct TextInput {
     last_bounds: Option<Bounds<Pixels>>,
     is_selecting: bool,
     single_line: bool,
+    masked: bool,
     theme: Theme,
 }
 
@@ -139,8 +141,32 @@ impl TextInput {
             last_bounds: None,
             is_selecting: false,
             single_line: true,
+            masked: false,
             theme: Theme::archival_dark(),
         }
+    }
+
+    /// Masks displayed characters with `*` (for write-only API key inputs).
+    #[must_use]
+    pub const fn with_masked(mut self, masked: bool) -> Self {
+        self.masked = masked;
+        self
+    }
+
+    /// Programmatically replaces text without requiring a `&Window` reference (used when
+    /// hydrating async form values from `GET /v1/config`).
+    pub fn set_text_value(&mut self, value: &str, cx: &mut Context<Self>) {
+        let clean = if self.single_line {
+            sanitize_single_line(value)
+        } else {
+            value.to_owned()
+        };
+        let end = clean.len();
+        self.content = clean.into();
+        self.selected_range = end..end;
+        self.selection_reversed = false;
+        self.marked_range = None;
+        cx.notify();
     }
 
     /// Returns the current text content.
@@ -659,6 +685,7 @@ impl gpui::Element for TextElement {
         (window.request_layout(style, [], cx), ())
     }
 
+    #[allow(clippy::too_many_lines)]
     fn prepaint(
         &mut self,
         _id: Option<&GlobalElementId>,
@@ -671,14 +698,35 @@ impl gpui::Element for TextElement {
         let input = self.input.read(cx);
         let theme = input.theme;
         let content = input.content.clone();
-        let selected_range = input.selected_range.clone();
-        let cursor = input.cursor_offset();
-        let marked = input.marked_range.clone();
+        let is_secret = input.masked;
+        let selected_range = if is_secret {
+            let s = clamp_char_boundary(&content, input.selected_range.start);
+            let e = clamp_char_boundary(&content, input.selected_range.end).max(s);
+            content[..s].chars().count()..content[..e].chars().count()
+        } else {
+            input.selected_range.clone()
+        };
+        let cursor = if is_secret {
+            let c = clamp_char_boundary(&content, input.cursor_offset());
+            content[..c].chars().count()
+        } else {
+            input.cursor_offset()
+        };
+        let marked = if is_secret {
+            None
+        } else {
+            input.marked_range.clone()
+        };
         let style = window.text_style();
 
         let is_empty = content.is_empty();
         let (display_text, text_color) = if is_empty {
             (input.placeholder.clone(), theme.text_muted)
+        } else if is_secret {
+            (
+                SharedString::from("*".repeat(content.chars().count())),
+                style.color,
+            )
         } else {
             (content, style.color)
         };

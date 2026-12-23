@@ -6,14 +6,22 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use casier_protocol::GpuState;
+use casier_protocol::{GpuState, PatchConfigRequest, VlmProfileKind};
 use gpui::{
-    Anchor, Context, Entity, Subscription, Window, anchored, deferred, div, prelude::*, px,
+    Anchor, Context, Entity, EventEmitter, SharedString, Subscription, Window, anchored, deferred,
+    div, prelude::*, px,
 };
 
 use crate::bridge::DaemonBridge;
 use crate::state::{GpuControlAction, TelemetryEntity};
 use crate::theme::{FONT_MONO, FONT_SANS, Theme, font_size, tabular_nums};
+
+/// Events emitted by [`GpuPillView`] up to [`crate::views::CasierShell`].
+#[derive(Debug, Clone)]
+pub enum GpuPillEvent {
+    /// User clicked `"Configurações (Ctrl+,)"` inside `GpuPopover`.
+    OpenSettings,
+}
 
 /// Topbar NVML status pill + floating `GpuPopover` anchored below it.
 pub struct GpuPillView {
@@ -25,6 +33,8 @@ pub struct GpuPillView {
     /// Optional render counter used by headless isolation tests.
     render_counter: Option<Arc<AtomicUsize>>,
 }
+
+impl EventEmitter<GpuPillEvent> for GpuPillView {}
 
 impl GpuPillView {
     /// Creates a new [`GpuPillView`] observing `telemetry`.
@@ -124,6 +134,52 @@ impl GpuPillView {
             };
             telemetry.update(cx, |tel, cx| {
                 tel.finish_gpu_action(outcome);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Hot-swaps the active VLM profile directly from `GpuPopover` (`PATCH /v1/config`).
+    pub fn trigger_profile_switch(&mut self, profile_id: String, cx: &mut Context<Self>) {
+        if self.telemetry.read(cx).profile_switch_in_flight.is_some() {
+            return;
+        }
+        let Some(ref bridge) = self.bridge else {
+            self.telemetry.update(cx, |tel, cx| {
+                tel.gpu_action_feedback = Some(Err("casierd offline — troca indisponível".to_owned()));
+                cx.notify();
+            });
+            return;
+        };
+        let label_id = profile_id.clone();
+        self.telemetry.update(cx, |tel, cx| {
+            tel.profile_switch_in_flight = Some(profile_id.clone());
+            tel.gpu_action_feedback = None;
+            cx.notify();
+        });
+        let rx = bridge.patch_config(PatchConfigRequest {
+            active_profile: Some(profile_id),
+            ..PatchConfigRequest::default()
+        });
+        let telemetry = self.telemetry.clone();
+        cx.spawn(async move |_this, cx| {
+            let outcome = rx.recv().await;
+            telemetry.update(cx, |tel, cx| {
+                tel.profile_switch_in_flight = None;
+                match outcome {
+                    Ok(Ok(cfg)) => {
+                        tel.apply_config(&cfg);
+                        tel.gpu_action_feedback = Some(Ok(format!("Perfil ativo: {label_id}")));
+                    }
+                    Ok(Err(err)) => {
+                        tel.gpu_action_feedback = Some(Err(err));
+                    }
+                    Err(_) => {
+                        tel.gpu_action_feedback =
+                            Some(Err("conexão interrompida ao trocar perfil".to_owned()));
+                    }
+                }
                 cx.notify();
             });
         })
@@ -283,6 +339,113 @@ impl GpuPillView {
                     .font_features(tabular_nums())
                     .child(cpu_label),
             )
+            // Quick VLM profile switcher (hot-swap local <-> remote in 1 click)
+            .when(!tel.profiles.is_empty(), |el| {
+                let switching = tel.profile_switch_in_flight.is_some();
+                let mut list = div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .pt(px(4.0))
+                    .border_t_1()
+                    .border_color(t.border_hairline)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .font_family(FONT_MONO)
+                                    .text_size(px(10.0))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(t.text_muted)
+                                    .child("PERFIL VLM (HOT-SWAP)"),
+                            )
+                            .child(
+                                div()
+                                    .id("gpu-popover-open-settings")
+                                    .font_family(FONT_MONO)
+                                    .text_size(px(10.0))
+                                    .text_color(t.brass)
+                                    .hover(|s| s.text_color(t.brass_hover))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.dismiss_popover(cx);
+                                        cx.emit(GpuPillEvent::OpenSettings);
+                                    }))
+                                    .child("Configurar (Ctrl+,)"),
+                            ),
+                    );
+                for prof in &tel.profiles {
+                    let is_active = prof.id == profile;
+                    let is_switching_this =
+                        tel.profile_switch_in_flight.as_deref() == Some(prof.id.as_str());
+                    let kind_label = match prof.kind {
+                        VlmProfileKind::Local => "LOCAL",
+                        VlmProfileKind::Remote => "REMOTO",
+                    };
+                    let click_id = prof.id.clone();
+                    list = list.child(
+                        div()
+                            .id(SharedString::from(format!("gpu-pop-prof-{}", prof.id)))
+                            .px(px(8.0))
+                            .py(px(5.0))
+                            .bg(if is_active { t.brass_subtle } else { t.card })
+                            .border_1()
+                            .border_color(if is_active {
+                                t.brass
+                            } else {
+                                t.border_hairline
+                            })
+                            .rounded(Theme::radius_control())
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.0))
+                            .when(!is_active && !switching && !offline, |row| {
+                                row.hover(|s| s.bg(t.hover).border_color(t.border_strong))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.trigger_profile_switch(click_id.clone(), cx);
+                                    }))
+                            })
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .font_family(FONT_SANS)
+                                    .text_size(px(font_size::XS))
+                                    .text_color(if is_active {
+                                        t.brass
+                                    } else {
+                                        t.text_primary
+                                    })
+                                    .child(prof.label.clone()),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .font_family(FONT_MONO)
+                                    .text_size(px(9.5))
+                                    .text_color(if is_active {
+                                        t.brass
+                                    } else {
+                                        t.text_muted
+                                    })
+                                    .child(if is_switching_this {
+                                        "trocando..."
+                                    } else if is_active {
+                                        "ATIVO"
+                                    } else {
+                                        kind_label
+                                    }),
+                            ),
+                    );
+                }
+                el.child(list)
+            })
             // Action buttons (Drain / Evict)
             .child(
                 div()

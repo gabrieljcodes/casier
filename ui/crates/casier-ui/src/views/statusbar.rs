@@ -139,7 +139,7 @@ impl Render for StatusBarView {
                     } else {
                         format!("visão: {}", nav.active_count())
                     })
-                    .child("Space Quick Look · Ctrl+K / Busca · Ctrl+N Capturar · I Inspetor · Esc Fechar"),
+                    .child("Space Quick Look · Ctrl+K Busca · Ctrl+N Capturar · Ctrl+, Config · I Inspetor · Esc Fechar"),
             )
     }
 }

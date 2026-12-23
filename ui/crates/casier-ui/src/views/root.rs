@@ -20,9 +20,9 @@ use uuid::Uuid;
 
 use crate::bridge::{BridgeEvent, BridgeReceivers, DaemonBridge};
 use crate::components::{
-    CaptureModal, CaptureModalEvent, GpuPillView, MovePicker, MovePickerEvent, MovePickerTarget,
-    QuickLookEvent, QuickLookModal, TextInput, TextInputEvent, infer_extension,
-    register_text_input_keybindings,
+    CaptureModal, CaptureModalEvent, GpuPillEvent, GpuPillView, MovePicker, MovePickerEvent,
+    MovePickerTarget, QuickLookEvent, QuickLookModal, SettingsModal, SettingsModalEvent, TextInput,
+    TextInputEvent, infer_extension, register_text_input_keybindings,
 };
 use crate::desktop::{
     DropPlan, OpenOutcome, RevealOutcome, classify_grid_drop, classify_search_drop,
@@ -51,6 +51,7 @@ actions!(
     [
         FocusSearch,
         ToggleCapture,
+        ToggleSettings,
         ToggleInspector,
         ToggleQuickLook,
         QuickLookOpenExternal,
@@ -78,6 +79,7 @@ pub fn register_shell_keybindings(cx: &mut App) {
         KeyBinding::new("ctrl-k", FocusSearch, Some(SHELL_KEY_CONTEXT)),
         KeyBinding::new("/", FocusSearch, Some(SHELL_NON_INPUT_CONTEXT)),
         KeyBinding::new("ctrl-n", ToggleCapture, Some(SHELL_KEY_CONTEXT)),
+        KeyBinding::new("ctrl-,", ToggleSettings, Some(SHELL_KEY_CONTEXT)),
         KeyBinding::new("i", ToggleInspector, Some(SHELL_NON_INPUT_CONTEXT)),
         KeyBinding::new("space", ToggleQuickLook, Some(SHELL_NON_INPUT_CONTEXT)),
         KeyBinding::new("enter", QuickLookOpenExternal, Some(SHELL_NON_INPUT_CONTEXT)),
@@ -122,6 +124,7 @@ pub struct CasierShell {
     grid: Entity<GridView>,
     inspector_view: Entity<InspectorView>,
     quick_look: Entity<QuickLookModal>,
+    settings_modal: Entity<SettingsModal>,
     move_picker: Entity<MovePicker>,
     capture_modal: Entity<CaptureModal>,
     statusbar: Entity<StatusBarView>,
@@ -130,6 +133,7 @@ pub struct CasierShell {
     toast_timer_task: Option<Task<()>>,
     inactive_evict_task: Option<Task<()>>,
     pending_capture_clear: bool,
+    pending_refocus_shell: bool,
     subs: Vec<Subscription>,
     render_counter: Option<Arc<AtomicUsize>>,
 }
@@ -153,6 +157,7 @@ struct NavQueryKey {
 struct ShellChromeKey {
     inspector_open: bool,
     quick_look_item_id: Option<Uuid>,
+    settings_open: bool,
     capture_drawer_open: bool,
     move_picker_item_id: Option<Uuid>,
     toast: Option<ToastMessage>,
@@ -352,6 +357,7 @@ impl CasierShell {
             iv
         });
         let quick_look = cx.new(|_| QuickLookModal::new(nav.clone(), bridge.clone()));
+        let settings_modal = cx.new(|cx| SettingsModal::new(bridge.clone(), cx));
         let move_picker = cx.new(|cx| MovePicker::new(nav.clone(), bridge.clone(), cx));
         let capture_modal = cx.new(|cx| CaptureModal::new(bridge.clone(), cx));
         let statusbar = cx.new(|cx| {
@@ -386,6 +392,7 @@ impl CasierShell {
         let mut last_chrome = ShellChromeKey {
             inspector_open: false,
             quick_look_item_id: None,
+            settings_open: false,
             capture_drawer_open: false,
             move_picker_item_id: None,
             toast: None,
@@ -407,6 +414,7 @@ impl CasierShell {
                     ShellChromeKey {
                         inspector_open: st.inspector_open,
                         quick_look_item_id: st.quick_look_item_id,
+                        settings_open: st.settings_open,
                         capture_drawer_open: st.capture_drawer_open,
                         move_picker_item_id: st.move_picker_item_id,
                         toast: st.toast.clone(),
@@ -434,6 +442,7 @@ impl CasierShell {
             if next_chrome != last_chrome {
                 let inspector_toggled = next_chrome.inspector_open != last_chrome.inspector_open;
                 let now_open = next_chrome.inspector_open;
+                let settings_just_opened = next_chrome.settings_open && !last_chrome.settings_open;
                 last_chrome = next_chrome;
                 if inspector_toggled {
                     if now_open {
@@ -444,6 +453,10 @@ impl CasierShell {
                             insp.load_if_open(None, false, false, None, cx);
                         });
                     }
+                }
+                if settings_just_opened {
+                    this.settings_modal
+                        .update(cx, SettingsModal::refresh_from_daemon);
                 }
                 cx.notify();
             }
@@ -661,6 +674,48 @@ impl CasierShell {
             },
         ));
 
+        // Wire GpuPillView `"Configurar (Ctrl+,)"` button.
+        subs.push(cx.subscribe(
+            &gpu_pill,
+            |this, _pill, event: &GpuPillEvent, cx| match event {
+                GpuPillEvent::OpenSettings => {
+                    this.nav.update(cx, |nav, cx| {
+                        nav.settings_open = true;
+                        cx.notify();
+                    });
+                }
+            },
+        ));
+
+        // Wire SettingsModal events (hot-swap config sync, Esc, Drain/Evict).
+        subs.push(cx.subscribe(
+            &settings_modal,
+            |this, _modal, event: &SettingsModalEvent, cx| match event {
+                SettingsModalEvent::Close => {
+                    this.nav.update(cx, |nav, cx| {
+                        nav.settings_open = false;
+                        cx.notify();
+                    });
+                }
+                SettingsModalEvent::EscapePressed => {
+                    this.dismiss_top_overlay(None, cx);
+                }
+                SettingsModalEvent::ConfigSaved(cfg) => {
+                    this.telemetry.update(cx, |tel, cx| {
+                        tel.apply_config(cfg);
+                        cx.notify();
+                    });
+                    if let Some(ref bridge) = this.bridge {
+                        bridge.trigger_rehydrate();
+                    }
+                }
+                SettingsModalEvent::GpuAction(action) => {
+                    this.gpu_pill
+                        .update(cx, |pill, cx| pill.trigger_gpu_action(*action, cx));
+                }
+            },
+        ));
+
         // Wire CaptureModal events.
         subs.push(cx.subscribe(
             &capture_modal,
@@ -703,6 +758,7 @@ impl CasierShell {
             grid,
             inspector_view,
             quick_look,
+            settings_modal,
             move_picker,
             capture_modal,
             statusbar,
@@ -711,6 +767,7 @@ impl CasierShell {
             toast_timer_task: None,
             inactive_evict_task: None,
             pending_capture_clear: false,
+            pending_refocus_shell: false,
             subs,
             render_counter: counters.map(|c| c.root_renders),
         }
@@ -1089,11 +1146,12 @@ impl CasierShell {
 
     /// Deterministic `Esc` precedence chain:
     /// 1. Close `GpuPopover` (preserving `TextInput` focus)
-    /// 2. Close `MovePicker`
-    /// 3. Close `CaptureModal`
-    /// 4. Close `QuickLookModal` (explicit `drop_image`)
-    /// 5. Exit `Similares` mode
-    /// 6. Collapse `InspectorView`
+    /// 2. Close `SettingsModal`
+    /// 3. Close `MovePicker`
+    /// 4. Close `CaptureModal`
+    /// 5. Close `QuickLookModal` (explicit `drop_image`)
+    /// 6. Exit `Similares` mode
+    /// 7. Collapse `InspectorView`
     pub fn dismiss_top_overlay(
         &mut self,
         window: Option<&mut Window>,
@@ -1103,7 +1161,25 @@ impl CasierShell {
         if self.gpu_pill.update(cx, GpuPillView::dismiss_popover) {
             return true;
         }
-        // Priority 2: MovePicker
+        // Priority 2: SettingsModal
+        let closed_settings = self.nav.update(cx, |nav, cx| {
+            if nav.settings_open {
+                nav.settings_open = false;
+                cx.notify();
+                true
+            } else {
+                false
+            }
+        });
+        if closed_settings {
+            if let Some(win) = window {
+                win.focus(&self.focus_handle, cx);
+            } else {
+                self.pending_refocus_shell = true;
+            }
+            return true;
+        }
+        // Priority 3: MovePicker
         if self.nav.read(cx).move_picker_item_id.is_some() {
             self.close_move_picker(cx);
             return true;
@@ -1195,9 +1271,16 @@ impl CasierShell {
                             cx.notify();
                         });
                     }
-                    BridgeEvent::Hydrated { status, meta } => {
+                    BridgeEvent::Hydrated {
+                        status,
+                        meta,
+                        config,
+                    } => {
                         telemetry_ev.update(cx, |tel, cx| {
                             tel.apply_status(*status);
+                            if let Some(ref cfg) = config {
+                                tel.apply_config(cfg);
+                            }
                             cx.notify();
                         });
                         nav_ev.update(cx, |nav, cx| {
@@ -1205,6 +1288,11 @@ impl CasierShell {
                             cx.notify();
                         });
                         let _ = this.update(cx, |shell, cx| {
+                            if let Some(cfg) = config {
+                                shell
+                                    .settings_modal
+                                    .update(cx, |m, cx| m.apply_config(*cfg, cx));
+                            }
                             shell.thumbs.update(cx, |cache, cx| {
                                 let _ = cache.invalidate_all_missing(cx);
                             });
@@ -1212,6 +1300,27 @@ impl CasierShell {
                         });
                     }
                     BridgeEvent::CatalogSignal(sse) => {
+                        if let SseEvent::ConfigUpdated {
+                            active_profile,
+                            dry_run,
+                        } = sse
+                        {
+                            telemetry_ev.update(cx, |tel, cx| {
+                                tel.apply_config_updated(active_profile, dry_run);
+                                cx.notify();
+                            });
+                            let _ = this.update(cx, |shell, cx| {
+                                if let Some(ref bridge) = shell.bridge {
+                                    bridge.trigger_rehydrate();
+                                }
+                                if shell.nav.read(cx).settings_open {
+                                    shell
+                                        .settings_modal
+                                        .update(cx, SettingsModal::refresh_from_daemon);
+                                }
+                            });
+                            continue;
+                        }
                         if let SseEvent::ItemUpdated { item_id, .. } = sse {
                             let _ = this.update(cx, |shell, cx| {
                                 shell.thumbs.update(cx, |cache, cx| {
@@ -1291,6 +1400,12 @@ impl CasierShell {
         self.quick_look.clone()
     }
 
+    /// Exposes the [`SettingsModal`] handle.
+    #[must_use]
+    pub fn settings_modal(&self) -> Entity<SettingsModal> {
+        self.settings_modal.clone()
+    }
+
     /// Exposes the [`CaptureModal`] handle.
     #[must_use]
     pub fn capture_modal(&self) -> Entity<CaptureModal> {
@@ -1329,6 +1444,7 @@ impl CasierShell {
             nav.capture_drawer_open = !nav.capture_drawer_open;
             if nav.capture_drawer_open {
                 nav.move_picker_item_id = None;
+                nav.settings_open = false;
             }
             cx.notify();
             nav.capture_drawer_open
@@ -1337,6 +1453,22 @@ impl CasierShell {
             self.capture_modal
                 .update(cx, |modal, cx| modal.focus_primary(window, cx));
         }
+    }
+
+    fn on_toggle_settings(
+        &mut self,
+        _: &ToggleSettings,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.nav.update(cx, |nav, cx| {
+            nav.settings_open = !nav.settings_open;
+            if nav.settings_open {
+                nav.capture_drawer_open = false;
+                nav.move_picker_item_id = None;
+            }
+            cx.notify();
+        });
     }
 
     fn on_toggle_inspector(
@@ -1672,13 +1804,25 @@ impl Render for CasierShell {
             self.capture_modal
                 .update(cx, |modal, cx| modal.clear_fields(window, cx));
         }
+        if self.pending_refocus_shell {
+            self.pending_refocus_shell = false;
+            window.focus(&self.focus_handle, cx);
+        }
 
         let t = self.theme;
-        let (inspector_open, quick_look_open, capture_open, move_picker_open, toast) = {
+        let (
+            inspector_open,
+            quick_look_open,
+            settings_open,
+            capture_open,
+            move_picker_open,
+            toast,
+        ) = {
             let nav = self.nav.read(cx);
             (
                 nav.inspector_open,
                 nav.quick_look_item_id.is_some(),
+                nav.settings_open,
                 nav.capture_drawer_open,
                 nav.move_picker_item_id.is_some(),
                 nav.toast.clone(),
@@ -1698,6 +1842,7 @@ impl Render for CasierShell {
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::on_focus_search))
             .on_action(cx.listener(Self::on_toggle_capture))
+            .on_action(cx.listener(Self::on_toggle_settings))
             .on_action(cx.listener(Self::on_toggle_inspector))
             .on_action(cx.listener(Self::on_toggle_quick_look))
             .on_action(cx.listener(Self::on_quick_look_open_external))
@@ -1794,6 +1939,8 @@ impl Render for CasierShell {
             .when(capture_open, |el| el.child(self.capture_modal.clone()))
             // MovePicker overlay (m)
             .when(move_picker_open, |el| el.child(self.move_picker.clone()))
+            // SettingsModal overlay (Ctrl+,)
+            .when(settings_open, |el| el.child(self.settings_modal.clone()))
     }
 }
 
@@ -2607,5 +2754,137 @@ mod tests {
         });
         cx.run_until_parked();
         assert_eq!(nav.read_with(&cx, |n, _| n.active_tag.clone()), None);
+    }
+
+    #[gpui::test]
+    #[allow(clippy::too_many_lines)]
+    async fn settings_modal_ctrl_comma_input_isolation_profile_edit_and_esc_precedence(
+        cx: &mut TestAppContext,
+    ) {
+        use casier_protocol::{ConfigResponse, ProfileSummaryDto, VlmProfileKind};
+
+        cx.update(register_shell_keybindings);
+        let counters = ShellCounters::default();
+
+        let window = cx
+            .update(|cx| {
+                cx.open_window(gpui::WindowOptions::default(), move |_window, cx| {
+                    cx.new(|cx| {
+                        CasierShell::new_for_test(
+                            PathBuf::from("/tmp/nonexistent-casier-test.sock"),
+                            None,
+                            counters,
+                            cx,
+                        )
+                    })
+                })
+            })
+            .await
+            .expect("open test shell window");
+
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        let shell = window.root(&mut cx).expect("root CasierShell");
+        let nav = shell.read_with(&cx, |s, _| s.nav());
+        let settings = shell.read_with(&cx, |s, _| s.settings_modal());
+        let gpu_pill = shell.read_with(&cx, |s, _| s.gpu_pill());
+
+        // Hydrate synthetic redacted ConfigResponse with local + remote profiles.
+        let sample_cfg = ConfigResponse {
+            dry_run: false,
+            cooling_period_secs: 600,
+            downloads_dir: "/home/user/Downloads".to_owned(),
+            library_dir: "/home/user/Biblioteca".to_owned(),
+            categories: Vec::new(),
+            active_profile: "nemochonk-95b".to_owned(),
+            profiles: vec![
+                ProfileSummaryDto {
+                    id: "local-4b".to_owned(),
+                    label: "Qwen3-VL 4B (Local)".to_owned(),
+                    kind: VlmProfileKind::Local,
+                    model: "Qwen3-VL-4B".to_owned(),
+                    base_url: None,
+                    api_key_env: None,
+                    api_key_file: None,
+                    has_api_key: false,
+                    model_path: None,
+                    mmproj_path: None,
+                    context_size: 4096,
+                    gpu_layers: 99,
+                    required_free_vram_mib: 4200,
+                    kv_cache_type: "q8_0".to_owned(),
+                    flash_attn: true,
+                    timeout_secs: 60,
+                },
+                ProfileSummaryDto {
+                    id: "nemochonk-95b".to_owned(),
+                    label: "Nemochonk 95B (Remoto)".to_owned(),
+                    kind: VlmProfileKind::Remote,
+                    model: "nemochonk-nano-95b".to_owned(),
+                    base_url: Some("https://llama.gabrieljcodes.online".to_owned()),
+                    api_key_env: None,
+                    api_key_file: Some("~/.config/casier/remote_api_key".to_owned()),
+                    has_api_key: true,
+                    model_path: None,
+                    mmproj_path: None,
+                    context_size: 4096,
+                    gpu_layers: 99,
+                    required_free_vram_mib: 4200,
+                    kv_cache_type: "q8_0".to_owned(),
+                    flash_attn: true,
+                    timeout_secs: 60,
+                },
+            ],
+            tagging_instructions: Some("English content-rating tags".to_owned()),
+            reserved_tags: vec!["nsfw".to_owned(), "nude".to_owned()],
+            idle_shutdown_secs: 60,
+            required_free_vram_mib: None,
+            max_gpu_util_avg_pct: 48,
+            emergency_floor_vram_mib: 550,
+        };
+        settings.update(&mut cx, |m, cx| {
+            m.apply_config(sample_cfg.clone(), cx);
+            m.start_edit_profile(&sample_cfg.profiles[1], cx);
+        });
+
+        // 1) Ctrl+, toggles SettingsModal open.
+        let shell_focus = shell.read_with(&cx, Focusable::focus_handle);
+        cx.update(|window, app| window.focus(&shell_focus, app));
+        cx.run_until_parked();
+        cx.simulate_keystrokes("ctrl-,");
+        cx.run_until_parked();
+        assert!(nav.read_with(&cx, |n, _| n.settings_open));
+
+        // 2) Typing single-key shortcuts (`i u m s`) inside SettingsModal's TextInput must NOT trigger shell shortcuts!
+        let primary = settings.read_with(&cx, |m, _| m.primary_input());
+        primary.update_in(&mut cx, |inp, window, cx| inp.focus(window, cx));
+        cx.run_until_parked();
+        cx.simulate_keystrokes("i u m s");
+        cx.run_until_parked();
+        assert!(!nav.read_with(&cx, |n, _| n.inspector_open));
+        assert!(nav.read_with(&cx, |n, _| n.move_picker_item_id.is_none()));
+        assert!(nav.read_with(&cx, |n, _| n.similar_source.is_none()));
+
+        // 3) Esc precedence: GpuPopover closes BEFORE SettingsModal, then SettingsModal closes BEFORE Inspector!
+        gpu_pill.update(&mut cx, GpuPillView::toggle_popover);
+        nav.update(&mut cx, |n, cx| {
+            n.inspector_open = true;
+            cx.notify();
+        });
+        cx.run_until_parked();
+
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert!(!gpu_pill.read_with(&cx, |p, _| p.is_popover_open()));
+        assert!(nav.read_with(&cx, |n, _| n.settings_open));
+        assert!(nav.read_with(&cx, |n, _| n.inspector_open));
+
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert!(!nav.read_with(&cx, |n, _| n.settings_open));
+        assert!(nav.read_with(&cx, |n, _| n.inspector_open));
+
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert!(!nav.read_with(&cx, |n, _| n.inspector_open));
     }
 }

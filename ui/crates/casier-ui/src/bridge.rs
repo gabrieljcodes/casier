@@ -17,10 +17,11 @@ use std::time::Duration;
 
 use casier_client::{CasierClient, ClientError};
 use casier_protocol::{
-    GpuActionResponse, GpuTelemetry, InboxRequest, InboxResponse, IngestRequest, IngestResponse,
-    ItemDetail, ListItemsQuery, ListItemsResponse, MetaResponse, MoveRequest, MoveResponse,
-    PinResponse, SearchQuery, SearchResponse, SimilarFileRequest, SimilarQuery, SseEvent,
-    StatusResponse, UndoRequest, UndoResponse,
+    ConfigResponse, GpuActionResponse, GpuTelemetry, InboxRequest, InboxResponse, IngestRequest,
+    IngestResponse, ItemDetail, ListItemsQuery, ListItemsResponse, MetaResponse, MoveRequest,
+    MoveResponse, PatchConfigRequest, PinResponse, SearchQuery, SearchResponse, SimilarFileRequest,
+    SimilarQuery, SseEvent, StatusResponse, TestProfileRequest, TestProfileResponse, UndoRequest,
+    UndoResponse, UpsertProfileRequest,
 };
 use gpui::RenderImage;
 use tokio::sync::{Notify, Semaphore, watch};
@@ -67,6 +68,7 @@ pub enum BridgeEvent {
     Hydrated {
         status: Box<StatusResponse>,
         meta: Box<MetaResponse>,
+        config: Option<Box<ConfigResponse>>,
     },
     /// Item/ledger/job mutation observed on SSE (consumable by M8 catalog/meta refresh).
     CatalogSignal(SseEvent),
@@ -728,6 +730,133 @@ impl DaemonBridge {
         rx
     }
 
+    /// Queries `GET /v1/config` (redacted runtime config + profiles).
+    #[must_use]
+    pub fn fetch_config(&self) -> async_channel::Receiver<Result<ConfigResponse, String>> {
+        let (tx, rx) = async_channel::bounded(1);
+        let Some(ref rt) = self.runtime else {
+            let _ = tx.try_send(Err("daemon bridge stopped".to_owned()));
+            return rx;
+        };
+        let client = self.client.clone();
+        rt.spawn(async move {
+            let res = client.get_config().await.map_err(|err| err.to_string());
+            let _ = tx.send(res).await;
+        });
+        rx
+    }
+
+    /// Sends `PATCH /v1/config` (hot-swap active profile or update general/triage/GPU settings).
+    #[must_use]
+    pub fn patch_config(
+        &self,
+        req: PatchConfigRequest,
+    ) -> async_channel::Receiver<Result<ConfigResponse, String>> {
+        let (tx, rx) = async_channel::bounded(1);
+        let Some(ref rt) = self.runtime else {
+            let _ = tx.try_send(Err("daemon bridge stopped".to_owned()));
+            return rx;
+        };
+        let client = self.client.clone();
+        rt.spawn(async move {
+            let res = client
+                .patch_config(&req)
+                .await
+                .map_err(|err| err.to_string());
+            let _ = tx.send(res).await;
+        });
+        rx
+    }
+
+    /// Sends `POST /v1/config/profiles` to register a new local or remote VLM profile.
+    #[must_use]
+    pub fn create_profile(
+        &self,
+        req: UpsertProfileRequest,
+    ) -> async_channel::Receiver<Result<ConfigResponse, String>> {
+        let (tx, rx) = async_channel::bounded(1);
+        let Some(ref rt) = self.runtime else {
+            let _ = tx.try_send(Err("daemon bridge stopped".to_owned()));
+            return rx;
+        };
+        let client = self.client.clone();
+        rt.spawn(async move {
+            let res = client
+                .create_profile(&req)
+                .await
+                .map_err(|err| err.to_string());
+            let _ = tx.send(res).await;
+        });
+        rx
+    }
+
+    /// Sends `PUT /v1/config/profiles/{id}` to update an existing VLM profile.
+    #[must_use]
+    pub fn update_profile(
+        &self,
+        id: String,
+        req: UpsertProfileRequest,
+    ) -> async_channel::Receiver<Result<ConfigResponse, String>> {
+        let (tx, rx) = async_channel::bounded(1);
+        let Some(ref rt) = self.runtime else {
+            let _ = tx.try_send(Err("daemon bridge stopped".to_owned()));
+            return rx;
+        };
+        let client = self.client.clone();
+        rt.spawn(async move {
+            let res = client
+                .update_profile(&id, &req)
+                .await
+                .map_err(|err| err.to_string());
+            let _ = tx.send(res).await;
+        });
+        rx
+    }
+
+    /// Sends `DELETE /v1/config/profiles/{id}` to remove an inactive VLM profile.
+    #[must_use]
+    pub fn delete_profile(
+        &self,
+        id: String,
+    ) -> async_channel::Receiver<Result<ConfigResponse, String>> {
+        let (tx, rx) = async_channel::bounded(1);
+        let Some(ref rt) = self.runtime else {
+            let _ = tx.try_send(Err("daemon bridge stopped".to_owned()));
+            return rx;
+        };
+        let client = self.client.clone();
+        rt.spawn(async move {
+            let res = client
+                .delete_profile(&id)
+                .await
+                .map_err(|err| err.to_string());
+            let _ = tx.send(res).await;
+        });
+        rx
+    }
+
+    /// Sends `POST /v1/config/profiles/test` to probe `/v1/models` on a remote endpoint.
+    #[must_use]
+    pub fn test_profile(
+        &self,
+        req: TestProfileRequest,
+    ) -> async_channel::Receiver<Result<TestProfileResponse, String>> {
+        let (tx, rx) = async_channel::bounded(1);
+        let Some(ref rt) = self.runtime else {
+            let _ = tx.try_send(Err("daemon bridge stopped".to_owned()));
+            return rx;
+        };
+        let client = self.client.clone();
+        rt.spawn(async move {
+            let res = client
+                .test_profile(&req)
+                .await
+                .map_err(|err| err.to_string());
+            let _ = tx.send(res).await;
+        });
+        rx
+    }
+
     /// Explicitly signals shutdown and terminates worker threads immediately.
     pub fn shutdown(&mut self) {
         let _ = self.shutdown_tx.send(true);
@@ -888,11 +1017,13 @@ fn spawn_coalesced_rehydrate(
         let _guard = Guard(in_flight);
 
         let fetch_fut = async {
-            let (status_res, meta_res) = tokio::join!(client.status(), client.meta());
+            let (status_res, meta_res, cfg_res) =
+                tokio::join!(client.status(), client.meta(), client.get_config());
             match (status_res, meta_res) {
                 (Ok(status), Ok(meta)) => Some(BridgeEvent::Hydrated {
                     status: Box::new(status),
                     meta: Box::new(meta),
+                    config: cfg_res.ok().map(Box::new),
                 }),
                 (Err(err), _) | (_, Err(err)) => {
                     tracing::debug!(error = %err, "coalesced re-hydration failed");
@@ -1142,7 +1273,7 @@ mod tests {
                                 saw_reconnected_conn2 = true;
                             }
                         }
-                        BridgeEvent::Hydrated { status, meta } => {
+                        BridgeEvent::Hydrated { status, meta, .. } => {
                             assert_eq!(status.total_items, 12);
                             assert_eq!(meta.counts.inbox, 3);
                             saw_hydrated = true;
