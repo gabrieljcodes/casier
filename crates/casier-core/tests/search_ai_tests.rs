@@ -68,6 +68,8 @@ fn insert_test_item(
         pinned: false,
         metadata_json: serde_json::json!({}),
         mirror_md_path: None,
+        transcript_source: None,
+        transcript_lang: None,
         created_at: 1_700_000_000,
         updated_at: 1_700_000_000,
     };

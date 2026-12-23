@@ -79,6 +79,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/inbox", post(capture_inbox))
         .route("/v1/items", get(list_items))
         .route("/v1/items/{id}", get(get_item))
+        .route("/v1/items/{id}/transcribe", post(transcribe_item))
         .route("/v1/ingest", post(ingest_file))
         .route("/v1/dry-run", get(get_dry_run))
         .route("/v1/items/{id}/move", post(move_item))
@@ -1043,6 +1044,54 @@ async fn get_item(
     Ok(Json(detail))
 }
 
+async fn transcribe_item(
+    State(state): State<AppState>,
+    AxumPath(raw_id): AxumPath<String>,
+) -> Result<Json<casier_protocol::TranscribeResponse>, HttpApiError> {
+    let item_id = parse_uuid_param(&raw_id)?;
+    let now_secs = now_unix_secs();
+    let job_id = run_db(&state, move |db| {
+        let Some(_item) = items::get(db.conn(), item_id)? else {
+            return Err(CoreError::NotFound(format!("item {item_id} not found")));
+        };
+        let Some(_file) = files::get(db.conn(), item_id)? else {
+            return Err(CoreError::Validation(
+                "only file items can be transcribed".to_owned(),
+            ));
+        };
+        db.conn().execute(
+            "INSERT INTO jobs (
+                item_id, kind, status, priority, attempts, max_attempts,
+                run_after, last_error, created_at, updated_at
+            ) VALUES (?1, 'audio_transcribe', 'queued', 20, 0, 3, ?2, NULL, ?2, ?2)
+            ON CONFLICT(item_id, kind) DO UPDATE SET
+                status = 'queued',
+                priority = MAX(jobs.priority, excluded.priority),
+                attempts = 0,
+                max_attempts = 3,
+                run_after = excluded.run_after,
+                last_error = NULL,
+                updated_at = excluded.updated_at",
+            [&item_id.to_string(), &now_secs.to_string()],
+        )?;
+        let id: i64 = db.conn().query_row(
+            "SELECT id FROM jobs WHERE item_id = ?1 AND kind = 'audio_transcribe'",
+            [&item_id.to_string()],
+            |r| r.get(0),
+        )?;
+        Ok(id)
+    })
+    .await?;
+
+    state.audio_notify.notify_one();
+    Ok(Json(casier_protocol::TranscribeResponse {
+        job_id,
+        item_id,
+        enqueued: true,
+        message: "queued audio_transcribe".to_owned(),
+    }))
+}
+
 async fn ingest_file(
     State(state): State<AppState>,
     body_res: Result<Json<IngestRequest>, JsonRejection>,
@@ -1381,6 +1430,11 @@ async fn build_config_response(state: &AppState) -> Result<ConfigResponse, HttpA
         required_free_vram_mib: cfg.ai_gpu.required_free_vram_mib,
         max_gpu_util_avg_pct: cfg.ai_gpu.max_gpu_util_avg_pct,
         emergency_floor_vram_mib: cfg.ai_gpu.emergency_floor_vram_mib,
+        audio_enabled: cfg.ai_audio.enabled,
+        audio_use_gpu: cfg.ai_audio.use_gpu,
+        audio_model_profile: cfg.ai_audio.model_profile.clone(),
+        audio_max_transcribe_secs: cfg.ai_audio.max_transcribe_secs,
+        audio_language: cfg.ai_audio.language.clone(),
     })
 }
 
@@ -1440,6 +1494,21 @@ async fn patch_config(
     }
     if let Some(floor) = req.emergency_floor_vram_mib {
         next_cfg.ai_gpu.emergency_floor_vram_mib = floor;
+    }
+    if let Some(enabled) = req.audio_enabled {
+        next_cfg.ai_audio.enabled = enabled;
+    }
+    if let Some(use_gpu) = req.audio_use_gpu {
+        next_cfg.ai_audio.use_gpu = use_gpu;
+    }
+    if let Some(profile) = req.audio_model_profile {
+        profile.trim().clone_into(&mut next_cfg.ai_audio.model_profile);
+    }
+    if let Some(max_secs) = req.audio_max_transcribe_secs {
+        next_cfg.ai_audio.max_transcribe_secs = max_secs;
+    }
+    if let Some(lang) = req.audio_language {
+        lang.trim().clone_into(&mut next_cfg.ai_audio.language);
     }
 
     state

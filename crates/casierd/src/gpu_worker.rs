@@ -165,6 +165,9 @@ async fn run_gpu_tick(
     }
     loop_state.cached_remote = None;
 
+    let Ok(_local_gpu_guard) = state.local_gpu_lock.try_lock() else {
+        return;
+    };
     let snap = match probe_gpu_async(state).await {
         Ok(Some(snap)) => snap,
         Ok(None) => {
@@ -969,7 +972,12 @@ async fn build_image_data_url_for_file(state: &AppState, file: &FileEntry) -> Op
     )
     .await
     .ok()?;
-    let img = images.drain(..).next()?;
+    let img = if images.len() > 1 {
+        casier_core::extract::video::build_keyframe_contact_sheet(&images)
+            .or_else(|| images.drain(..).next())?
+    } else {
+        images.drain(..).next()?
+    };
     let max_edge = cfg.ai_gpu.max_image_edge_px;
     tokio::task::spawn_blocking(move || encode_resized_image_data_url(&img, max_edge))
         .await

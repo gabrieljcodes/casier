@@ -11,6 +11,7 @@ use crate::config::{UiLocale, VlmProfileKind};
 use crate::domain::{
     EventEntry, FileEntry, GpuState, Item, ItemKind, ItemRelation, ItemStatus, ItemVectorMeta,
     JobKind, JobStatus, LedgerOp, LedgerOpKind, RelationKind, SearchMode, TagAssignment,
+    TranscriptSource,
 };
 use crate::error::ProtocolError;
 
@@ -396,11 +397,22 @@ pub enum ModelKind {
     Vlm,
     /// Multimodal projector (`mmproj`) GGUF weights.
     Mmproj,
+    /// Speech-to-text GGML model (`whisper-cli`).
+    Asr,
+    /// Voice Activity Detection GGML model (`ggml-silero-*.bin`).
+    Vad,
 }
 
 impl ModelKind {
     /// All variants in declaration order.
-    pub const ALL: &'static [Self] = &[Self::Visual, Self::Text, Self::Vlm, Self::Mmproj];
+    pub const ALL: &'static [Self] = &[
+        Self::Visual,
+        Self::Text,
+        Self::Vlm,
+        Self::Mmproj,
+        Self::Asr,
+        Self::Vad,
+    ];
 
     /// Returns the canonical `snake_case` identifier.
     #[must_use]
@@ -410,6 +422,8 @@ impl ModelKind {
             Self::Text => "text",
             Self::Vlm => "vlm",
             Self::Mmproj => "mmproj",
+            Self::Asr => "asr",
+            Self::Vad => "vad",
         }
     }
 }
@@ -429,6 +443,8 @@ impl FromStr for ModelKind {
             "text" => Ok(Self::Text),
             "vlm" => Ok(Self::Vlm),
             "mmproj" => Ok(Self::Mmproj),
+            "asr" => Ok(Self::Asr),
+            "vad" => Ok(Self::Vad),
             other => Err(ProtocolError::InvalidEnumValue {
                 enum_name: "ModelKind",
                 value: other.to_owned(),
@@ -678,6 +694,12 @@ pub struct ItemDetail {
     /// Sidecar file entries attached to this primary file (e.g. `.srt`, `.xmp`).
     #[serde(default)]
     pub sidecars: Vec<FileEntry>,
+    /// Optional origin of any attached audio/video transcript (`sidecar`, `embedded`, or `whisper`).
+    #[serde(default)]
+    pub transcript_source: Option<TranscriptSource>,
+    /// Optional detected/configured language code of the transcript (e.g. `"pt"`, `"en"`).
+    #[serde(default)]
+    pub transcript_lang: Option<String>,
 }
 
 /// Optional calendar event metadata supplied via [`InboxRequest`].
@@ -1190,6 +1212,37 @@ pub struct ConfigResponse {
     pub max_gpu_util_avg_pct: u8,
     /// Emergency VRAM floor triggering immediate preemption (MiB).
     pub emergency_floor_vram_mib: u32,
+    /// Whether automatic GPU-gated audio/video transcription is enabled.
+    #[serde(default = "default_audio_enabled")]
+    pub audio_enabled: bool,
+    /// Whether `whisper-cli` uses GPU (Vulkan) acceleration.
+    #[serde(default = "default_audio_enabled")]
+    pub audio_use_gpu: bool,
+    /// Active Whisper model profile (`"whisper-turbo"` or `"whisper-large"`).
+    #[serde(default = "default_audio_profile")]
+    pub audio_model_profile: String,
+    /// Maximum media duration (seconds) eligible for automatic transcription.
+    #[serde(default = "default_audio_max_secs")]
+    pub audio_max_transcribe_secs: u64,
+    /// Default transcription language (`"auto"`, `"pt"`, `"en"`, ...).
+    #[serde(default = "default_audio_lang")]
+    pub audio_language: String,
+}
+
+const fn default_audio_enabled() -> bool {
+    true
+}
+
+fn default_audio_profile() -> String {
+    "whisper-turbo".to_owned()
+}
+
+const fn default_audio_max_secs() -> u64 {
+    900
+}
+
+fn default_audio_lang() -> String {
+    "auto".to_owned()
 }
 
 /// Partial update payload accepted by `PATCH /v1/config`.
@@ -1225,6 +1278,34 @@ pub struct PatchConfigRequest {
     /// Update `ai_gpu.emergency_floor_vram_mib`.
     #[serde(default)]
     pub emergency_floor_vram_mib: Option<u32>,
+    /// Update `ai_audio.enabled`.
+    #[serde(default)]
+    pub audio_enabled: Option<bool>,
+    /// Update `ai_audio.use_gpu`.
+    #[serde(default)]
+    pub audio_use_gpu: Option<bool>,
+    /// Update `ai_audio.model_profile` (`"whisper-turbo"` or `"whisper-large"`).
+    #[serde(default)]
+    pub audio_model_profile: Option<String>,
+    /// Update `ai_audio.max_transcribe_secs`.
+    #[serde(default)]
+    pub audio_max_transcribe_secs: Option<u64>,
+    /// Update `ai_audio.language`.
+    #[serde(default)]
+    pub audio_language: Option<String>,
+}
+
+/// Response payload for `POST /v1/items/{id}/transcribe` (`casier transcribe`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TranscribeResponse {
+    /// Queued or existing `audio_transcribe` job ID.
+    pub job_id: i64,
+    /// Target item `UUIDv7`.
+    pub item_id: Uuid,
+    /// `true` when a job was newly queued or reset to `queued`.
+    pub enqueued: bool,
+    /// Human-readable status summary.
+    pub message: String,
 }
 
 /// Create/update payload for `POST /v1/config/profiles` and `PUT /v1/config/profiles/{id}`.

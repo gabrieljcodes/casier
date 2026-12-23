@@ -42,6 +42,8 @@ fn sample_item(id: Uuid, title: &str, status: ItemStatus) -> Item {
         mirror_md_path: Some(
             "/home/user/Biblioteca/Notas & Links/lighting__01900000.md".to_owned(),
         ),
+        transcript_source: None,
+        transcript_lang: None,
         metadata_json: serde_json::json!({}),
         created_at: 1_700_000_000,
         updated_at: 1_700_000_010,
@@ -73,6 +75,8 @@ fn sample_file(item_id: Uuid) -> FileEntry {
 
 fn sample_detail(id: Uuid) -> ItemDetail {
     ItemDetail {
+        transcript_source: None,
+        transcript_lang: None,
         item: sample_item(id, "Lighting Reference", ItemStatus::Archived),
         file: Some(sample_file(id)),
         event: None,

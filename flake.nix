@@ -64,6 +64,7 @@
         ffmpeg
         poppler-utils
         tesseractPkg
+        whisper-cpp-vulkan
       ];
 
       basePackages =
@@ -133,14 +134,14 @@
             if [ -x "$out/bin/$bin" ]; then
               wrapProgram "$out/bin/$bin" \
                 --set-default ORT_DYLIB_PATH "${pkgs.onnxruntime}/lib/libonnxruntime.so" \
-                --prefix PATH : "${pkgs.lib.makeBinPath [ pkgs.ffmpeg pkgs.poppler-utils tesseractPkg ]}"
+                --prefix PATH : "${pkgs.lib.makeBinPath [ pkgs.ffmpeg pkgs.poppler-utils tesseractPkg pkgs.whisper-cpp-vulkan ]}"
             fi
           done
         '';
 
         meta = with pkgs.lib; {
           description = "Local-first Downloads organizer, hybrid semantic search, and Chat-Inbox daemon & CLI";
-          license = licenses.mit;
+          license = licenses.agpl3Only;
           platforms = [ system ];
           mainProgram = "casier";
         };
@@ -176,7 +177,7 @@
 
         meta = with pkgs.lib; {
           description = "Native Linux/Wayland GPUI desktop client for casier";
-          license = licenses.mit;
+          license = licenses.agpl3Only;
           platforms = [ system ];
           mainProgram = "casier-ui";
         };

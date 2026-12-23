@@ -204,6 +204,45 @@ pub const DEFAULT_MODEL_ARTIFACTS: &[ModelArtifact] = &[
         size_bytes: Some(752_289_728),
         size_hint_mib: Some(717),
     },
+    // ASR default profile (`whisper-turbo`): ggml-large-v3-turbo-q8_0.bin (verified 2026-12-23)
+    ModelArtifact {
+        id: "whisper-turbo",
+        artifact_id: "whisper-turbo/model",
+        kind: ModelKind::Asr,
+        repo_id: "ggerganov/whisper.cpp",
+        revision: "5359861c739e955e79d9a303bcbc70fb988958b1",
+        remote_path: "ggml-large-v3-turbo-q8_0.bin",
+        local_rel_path: "whisper/ggml-large-v3-turbo-q8_0.bin",
+        expected_sha256: Some("317eb69c11673c9de1e1f0d459b253999804ec71ac4c23c17ecf5fbe24e259a1"),
+        size_bytes: Some(874_188_075),
+        size_hint_mib: Some(834),
+    },
+    // ASR optional profile (`whisper-large`): ggml-large-v3-q5_0.bin (verified 2026-12-23; no q8_0 published upstream)
+    ModelArtifact {
+        id: "whisper-large",
+        artifact_id: "whisper-large/model",
+        kind: ModelKind::Asr,
+        repo_id: "ggerganov/whisper.cpp",
+        revision: "5359861c739e955e79d9a303bcbc70fb988958b1",
+        remote_path: "ggml-large-v3-q5_0.bin",
+        local_rel_path: "whisper/ggml-large-v3-q5_0.bin",
+        expected_sha256: Some("d75795ecff3f83b5faa89d1900604ad8c780abd5739fae406de19f23ecd98ad1"),
+        size_bytes: Some(1_081_140_203),
+        size_hint_mib: Some(1031),
+    },
+    // Silero VAD v5.1.2 for eliminating hallucinations on silence/music/game clips (verified 2026-12-23)
+    ModelArtifact {
+        id: "whisper-vad",
+        artifact_id: "whisper-vad/silero",
+        kind: ModelKind::Vad,
+        repo_id: "ggml-org/whisper-vad",
+        revision: "9ffd54a1e1ee413ddf265af9913beaf518d1639b",
+        remote_path: "ggml-silero-v5.1.2.bin",
+        local_rel_path: "whisper/ggml-silero-v5.1.2.bin",
+        expected_sha256: Some("29940d98d42b91fbd05ce489f3ecf7c72f0a42f027e4875919a28fb4c04ea2cf"),
+        size_bytes: Some(885_098),
+        size_hint_mib: Some(1),
+    },
 ];
 
 /// Validates that a manifest relative path contains only safe normal components
@@ -301,6 +340,17 @@ pub fn select_artifacts<'a>(
             return Err(CoreError::InvalidInput(format!(
                 "unknown model target: {raw}"
             )));
+        }
+        // Automatically bundle Silero VAD when pulling either Whisper ASR profile.
+        if matches!(needle, "whisper-turbo" | "whisper-large") {
+            for vad in manifest.iter().filter(|a| a.id == "whisper-vad") {
+                if !selected
+                    .iter()
+                    .any(|s: &&ModelArtifact| s.artifact_id == vad.artifact_id)
+                {
+                    selected.push(vad);
+                }
+            }
         }
     }
     Ok(selected)

@@ -480,6 +480,8 @@ fn rfc5545_ics_enforces_crlf_escaping_value_date_and_utf8_safe_folding() {
         created_at: now.timestamp(),
         updated_at: now.timestamp(),
         mirror_md_path: None,
+        transcript_source: None,
+        transcript_lang: None,
     };
     let ev = EventEntry {
         item_id: id,
@@ -583,6 +585,8 @@ fn yaml_escape_and_atomic_mirror_protect_frontmatter_and_guard() {
         created_at: now.timestamp(),
         updated_at: now.timestamp(),
         mirror_md_path: None,
+        transcript_source: None,
+        transcript_lang: None,
     };
 
     let md = render_markdown_mirror(&item, &["rust".to_owned(), "true".to_owned()], &[], None);

@@ -121,6 +121,8 @@ impl OrganizerService {
 
         if effective_dry_run {
             let detail = ItemDetail {
+                transcript_source: prepared.item.transcript_source,
+                transcript_lang: prepared.item.transcript_lang.clone(),
                 item: prepared.item,
                 file: Some(prepared.file_entry),
                 event: None,
@@ -905,6 +907,8 @@ pub fn build_item_detail(conn: &Connection, item_id: Uuid) -> CoreResult<Option<
     };
 
     Ok(Some(ItemDetail {
+        transcript_source: item.transcript_source,
+        transcript_lang: item.transcript_lang.clone(),
         item,
         file,
         event,
@@ -1046,6 +1050,8 @@ fn insert_sidecar_record(
         created_at: now_secs,
         updated_at: now_secs,
         mirror_md_path: None,
+        transcript_source: None,
+        transcript_lang: None,
     };
     let entry = FileEntry {
         item_id: item.id,
@@ -1196,6 +1202,8 @@ fn prepare_ingest(
         created_at: now_secs,
         updated_at: now_secs,
         mirror_md_path: None,
+        transcript_source: None,
+        transcript_lang: None,
     };
     let file_entry = FileEntry {
         item_id: item.id,

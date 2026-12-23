@@ -49,6 +49,13 @@ pub enum CliError {
     #[error("invalid JSON payload: {0}")]
     Json(#[from] serde_json::Error),
 
+    /// Invalid UUID passed on the command line.
+    #[error("invalid UUID `{value}`")]
+    InvalidUuid {
+        /// Raw argument value supplied by the user.
+        value: String,
+    },
+
     /// Protocol configuration or path-expansion error.
     #[error(transparent)]
     Protocol(#[from] ProtocolError),
@@ -222,6 +229,14 @@ impl CasierClient {
         req: &casier_protocol::RetriageRequest,
     ) -> Result<casier_protocol::RetriageResponse, CliError> {
         Ok(self.inner.retriage(req).await?)
+    }
+
+    /// Sends `POST /v1/items/{id}/transcribe`.
+    pub async fn transcribe_item(
+        &self,
+        id: Uuid,
+    ) -> Result<casier_protocol::TranscribeResponse, CliError> {
+        Ok(self.inner.transcribe_item(id).await?)
     }
 
     /// Streams Server-Sent Events from `GET /v1/events`.

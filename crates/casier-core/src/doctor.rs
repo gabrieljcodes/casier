@@ -24,7 +24,7 @@ use crate::gpu::probe::{GpuProbe, NvmlProbe};
 use crate::models::list_model_status;
 
 /// Expected `SQLite` schema version for this `casier` build.
-pub const EXPECTED_SCHEMA_VERSION: i64 = 2;
+pub const EXPECTED_SCHEMA_VERSION: i64 = 3;
 
 /// Required `tesseract` traineddata languages for EN + PT-BR OCR.
 pub const REQUIRED_TESSERACT_LANGS: &[&str] = &["eng", "por"];
@@ -36,8 +36,8 @@ pub const CORE_CPU_MODEL_IDS: &[&str] = &["siglip2-base-patch16-256", "multiling
 pub const REQUIRED_CLI_TOOLS: &[&str] =
     &["ffmpeg", "ffprobe", "pdftotext", "pdftoppm", "tesseract"];
 
-/// Optional external CLI tools enhancing Chat-Inbox extraction.
-pub const OPTIONAL_CLI_TOOLS: &[&str] = &["yt-dlp"];
+/// Optional external CLI tools enhancing Chat-Inbox extraction and audio transcription.
+pub const OPTIONAL_CLI_TOOLS: &[&str] = &["yt-dlp", "whisper-cli"];
 
 const SHORT_CMD_TIMEOUT: Duration = Duration::from_secs(5);
 const SHORT_CMD_POLL_INTERVAL: Duration = Duration::from_millis(25);

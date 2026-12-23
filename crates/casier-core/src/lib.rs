@@ -5,6 +5,7 @@
 //! and model manifest/downloader for `casier`.
 
 pub mod ai;
+pub mod audio;
 pub mod db;
 pub mod desktop;
 pub mod doctor;

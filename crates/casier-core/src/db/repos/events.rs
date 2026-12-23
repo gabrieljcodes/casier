@@ -93,7 +93,7 @@ pub fn list_due_unreminded(
             i.id, i.kind, i.status, i.title, i.summary, i.body_text,
             i.origin_url, i.referrer_url, i.origin_domain, i.category_slug,
             i.ai_confidence, i.pinned, i.metadata_json, i.created_at, i.updated_at,
-            i.mirror_md_path
+            i.mirror_md_path, i.transcript_source, i.transcript_lang
          FROM event_entries e
          JOIN items i ON i.id = e.item_id
          WHERE e.reminded_at IS NULL AND e.dtstart_utc <= ?1

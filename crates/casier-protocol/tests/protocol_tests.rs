@@ -74,6 +74,7 @@ fn domain_enum_strings_match_sqlite_checks() {
             "cpu_ocr",
             "cpu_embed",
             "gpu_vlm",
+            "audio_transcribe",
             "url_fetch",
         ],
     );
@@ -132,7 +133,10 @@ fn domain_enum_strings_match_sqlite_checks() {
         ],
         &["fts", "visual", "text", "exact", "hybrid"],
     );
-    assert_enum_roundtrip(ModelKind::ALL, &["visual", "text", "vlm", "mmproj"]);
+    assert_enum_roundtrip(
+        ModelKind::ALL,
+        &["visual", "text", "vlm", "mmproj", "asr", "vad"],
+    );
     assert_enum_roundtrip(DoctorStatus::ALL, &["ok", "warn", "fail"]);
     assert_enum_roundtrip(ThunarActionMode::ALL, &["install", "uninstall"]);
 }
@@ -351,6 +355,8 @@ fn sample_item(item_id: Uuid) -> Item {
         ai_confidence: Some(0.91),
         pinned: false,
         mirror_md_path: None,
+        transcript_source: None,
+        transcript_lang: None,
         metadata_json: serde_json::json!({ "width": 1920, "height": 1080 }),
         created_at: 1_700_000_000,
         updated_at: 1_700_000_010,
@@ -549,6 +555,8 @@ fn status_search_and_detail_roundtrip_json() {
         model_id: "siglip2-base-patch16-256".to_owned(),
     };
     assert_json_roundtrip(&ItemDetail {
+        transcript_source: None,
+        transcript_lang: None,
         item,
         file: Some(file),
         event: Some(EventEntry {
@@ -674,6 +682,8 @@ fn marco1_dtos_roundtrip_json() {
         relations: vec![],
         ledger_ops: vec![],
         sidecars: vec![],
+        transcript_source: None,
+        transcript_lang: None,
     };
     let op = LedgerOp {
         id: 1,
@@ -970,6 +980,8 @@ dry_run = false
         relations: vec![],
         ledger_ops: vec![],
         sidecars: vec![],
+        transcript_source: None,
+        transcript_lang: None,
     };
     let related = RelatedItemSummary {
         item_id: related_id,

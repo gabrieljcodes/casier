@@ -87,6 +87,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
     Ok(ExitCode::SUCCESS)
 }
 
+#[allow(clippy::too_many_lines)]
 async fn run_client_command(
     client: &CasierClient,
     command: Command,
@@ -183,6 +184,18 @@ async fn run_client_command(
             };
             let resp = client.retriage(&req).await?;
             emit(&resp, json_output, format::format_retriage)
+        }
+        Command::Transcribe { id } => {
+            let item_id = Uuid::parse_str(id.trim()).map_err(|_| CliError::InvalidUuid {
+                value: id.clone(),
+            })?;
+            let resp = client.transcribe_item(item_id).await?;
+            emit(&resp, json_output, |r| {
+                format!(
+                    "transcribe item={}  job_id={}  enqueued={}  {}",
+                    r.item_id, r.job_id, r.enqueued, r.message
+                )
+            })
         }
         Command::Reveal { target } => run_reveal(client, &target, json_output).await,
         Command::Config(_) | Command::Models(_) | Command::Thunar(_) | Command::Doctor => {

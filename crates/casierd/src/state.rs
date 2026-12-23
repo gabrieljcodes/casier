@@ -9,6 +9,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use casier_core::CoreError;
 use casier_core::CoreResult;
 use casier_core::ai::{E5_DIMS, LazyCpuAiManager, SIGLIP2_DIMS};
+use casier_core::audio::{AudioTranscriber, WhisperCliTranscriber};
 use casier_core::db::Database;
 use casier_core::extract::CpuExtractor;
 use casier_core::fs::guard::SelfWriteGuard;
@@ -218,6 +219,14 @@ pub struct AppState {
     pub gpu_drain_notify: Arc<Notify>,
     /// Flag requesting immediate eviction of `llama-server` (`POST /v1/gpu/evict`).
     pub gpu_evict_requested: Arc<AtomicBool>,
+    /// Shared mutex serializing local `llama-server` and local GPU `whisper-cli` execution.
+    pub local_gpu_lock: Arc<AsyncMutex<()>>,
+    /// One-shot `whisper-cli` audio/video transcriber (mockable in offline tests).
+    pub audio_transcriber: Arc<dyn AudioTranscriber>,
+    /// `true` when `audio_transcriber` was overridden with a test mock (skips model file check).
+    pub audio_transcriber_is_mock: bool,
+    /// Signal waking the `audio_transcribe` worker immediately (`POST /v1/items/{id}/transcribe`).
+    pub audio_notify: Arc<Notify>,
     /// SSRF-hardened HTTP fetcher used by `POST /v1/inbox` URL extractors.
     pub url_fetcher: Arc<dyn UrlFetcher>,
     /// Pure-Rust `zbus` desktop notifier for due event reminders.
@@ -305,6 +314,10 @@ impl AppState {
             vlm_backend_override: None,
             gpu_drain_notify: Arc::new(Notify::new()),
             gpu_evict_requested: Arc::new(AtomicBool::new(false)),
+            local_gpu_lock: Arc::new(AsyncMutex::new(())),
+            audio_transcriber: Arc::new(WhisperCliTranscriber),
+            audio_transcriber_is_mock: false,
+            audio_notify: Arc::new(Notify::new()),
             url_fetcher: Arc::new(SafeUreqFetcher::default()),
             notifier: Arc::new(ZbusNotifier),
         }
@@ -530,6 +543,14 @@ impl AppState {
     #[must_use]
     pub fn with_vlm_backend_override(mut self, backend: Arc<dyn VlmBackend>) -> Self {
         self.vlm_backend_override = Some(backend);
+        self
+    }
+
+    /// Replaces the `whisper-cli` audio transcriber with an offline mock for tests.
+    #[must_use]
+    pub fn with_audio_transcriber(mut self, transcriber: Arc<dyn AudioTranscriber>) -> Self {
+        self.audio_transcriber = transcriber;
+        self.audio_transcriber_is_mock = true;
         self
     }
 

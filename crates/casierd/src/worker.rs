@@ -50,12 +50,14 @@ pub fn spawn_background_workers(
         spawn_reconciler_worker(state.clone(), &watch_cfg, shutdown.clone());
     let cpu_jobs_handle = spawn_cpu_jobs_worker(state.clone(), shutdown.clone());
     let gpu_vlm_handle = crate::gpu_worker::spawn_gpu_vlm_worker(state.clone(), shutdown.clone());
+    let audio_handle =
+        crate::audio_worker::spawn_audio_transcribe_worker(state.clone(), shutdown.clone());
     let reminder_handle = spawn_reminder_worker(state.clone(), shutdown.clone());
     let maintenance_handle = spawn_maintenance_worker(state.clone(), shutdown);
 
     state.set_watcher_active(downloads_started && reconciler_started);
 
-    let mut handles = Vec::with_capacity(6);
+    let mut handles = Vec::with_capacity(7);
     if let Some(h) = downloads_handle {
         handles.push(h);
     }
@@ -64,6 +66,7 @@ pub fn spawn_background_workers(
     }
     handles.push(cpu_jobs_handle);
     handles.push(gpu_vlm_handle);
+    handles.push(audio_handle);
     handles.push(reminder_handle);
     handles.push(maintenance_handle);
     handles
@@ -485,7 +488,7 @@ pub async fn process_next_cpu_job(state: &AppState) -> bool {
         JobKind::CpuExtract => execute_cpu_extract(state, job.item_id).await,
         JobKind::CpuOcr => execute_cpu_ocr(state, job.item_id).await,
         JobKind::CpuEmbed => execute_cpu_embed(state, job.item_id).await,
-        JobKind::GpuVlm | JobKind::UrlFetch => Ok(None),
+        JobKind::GpuVlm | JobKind::AudioTranscribe | JobKind::UrlFetch => Ok(None),
     };
 
     finalize_cpu_job(state, &job, outcome).await;
@@ -600,6 +603,7 @@ async fn execute_cpu_extract(
     let thumb_key = content.thumb_key;
     let phash = content.phash;
     let text_content = content.text_content;
+    let probed_duration = content.duration_secs;
     let db = state.db.clone();
     let now_secs = now_unix_secs();
 
@@ -625,7 +629,134 @@ async fn execute_cpu_extract(
     .await
     .map_err(|err| casier_core::CoreError::Io(std::io::Error::other(err.to_string())))??;
 
+    // Tier 1 zero-waste subtitle/audio cascade (sidecar -> embedded -> audio_transcribe).
+    run_tier1_subtitle_cascade(state, item_id, &path, ext, probed_duration).await;
+
     Ok(Some(item.status))
+}
+
+#[allow(clippy::too_many_lines)]
+async fn run_tier1_subtitle_cascade(
+    state: &AppState,
+    item_id: Uuid,
+    path: &Path,
+    ext: &str,
+    probed_duration: Option<f64>,
+) {
+    use casier_core::extract::subtitles::{
+        extract_embedded_subtitle, is_audio_only_ext, is_text_subtitle_ext, is_video_ext,
+        parse_subtitle_file, probe_media_streams, should_enqueue_audio_transcribe,
+    };
+    use casier_core::extract::video::probe_video_duration_secs;
+    use casier_core::fs::sidecar::group_sidecars_in_dir;
+    use casier_protocol::domain::TranscriptSource;
+
+    let is_video = is_video_ext(ext);
+    let is_audio = is_audio_only_ext(ext);
+    if !is_video && !is_audio {
+        return;
+    }
+
+    let cfg = state.config();
+    let timeout = Duration::from_secs(cfg.ai_cpu.subprocess_timeout_secs.max(1));
+
+    // 1. Free sidecar subtitle already paired with this video (`.srt`, `.vtt`, `.ass`, `.ssa`).
+    if is_video
+        && let Ok(sidecars) = group_sidecars_in_dir(path)
+    {
+        for sc in sidecars {
+            let sc_ext = sc.extension().and_then(|e| e.to_str()).unwrap_or("");
+            if !is_text_subtitle_ext(sc_ext) {
+                continue;
+            }
+            if let Ok(Some(parsed)) = parse_subtitle_file(&sc) {
+                let db = state.db.clone();
+                let now_secs = now_unix_secs();
+                let _ = tokio::task::spawn_blocking(move || {
+                    let db_guard = db.lock().unwrap_or_else(PoisonError::into_inner);
+                    if let Some(current) = items::get(db_guard.conn(), item_id)? {
+                        let merged = crate::audio_worker::merge_transcript_into_body(
+                            &current.body_text,
+                            &parsed.text,
+                        );
+                        items::update_transcript_and_sync_fts(
+                            db_guard.conn(),
+                            item_id,
+                            &merged,
+                            TranscriptSource::Sidecar,
+                            parsed.lang_hint.as_deref(),
+                            now_secs,
+                        )?;
+                    }
+                    Ok::<_, casier_core::CoreError>(())
+                })
+                .await;
+                return;
+            }
+        }
+    }
+
+    // 2. Probe streams for audio track + embedded textual subtitle track.
+    let streams = probe_media_streams(path, timeout).await.unwrap_or_default();
+    if let Some((stream_idx, lang)) = streams.text_subtitle
+        && let Ok(Some(sub_text)) = extract_embedded_subtitle(path, stream_idx, timeout).await
+    {
+        let db = state.db.clone();
+        let now_secs = now_unix_secs();
+        let _ = tokio::task::spawn_blocking(move || {
+            let db_guard = db.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(current) = items::get(db_guard.conn(), item_id)? {
+                let merged =
+                    crate::audio_worker::merge_transcript_into_body(&current.body_text, &sub_text);
+                items::update_transcript_and_sync_fts(
+                    db_guard.conn(),
+                    item_id,
+                    &merged,
+                    TranscriptSource::Embedded,
+                    lang.as_deref(),
+                    now_secs,
+                )?;
+            }
+            Ok::<_, casier_core::CoreError>(())
+        })
+        .await;
+        return;
+    }
+
+    // 3. Only enqueue GPU `audio_transcribe` when no subtitle exists, audio is present,
+    //    and duration <= `ai_audio.max_transcribe_secs`.
+    if !cfg.ai_audio.enabled {
+        return;
+    }
+    let duration = match probed_duration {
+        Some(d) => Some(d),
+        None => probe_video_duration_secs(path, timeout).await.ok().flatten(),
+    };
+    if should_enqueue_audio_transcribe(
+        duration,
+        streams.has_audio,
+        false,
+        cfg.ai_audio.max_transcribe_secs,
+    ) {
+        let db = state.db.clone();
+        let now_secs = now_unix_secs();
+        let _ = tokio::task::spawn_blocking(move || {
+            let db_guard = db.lock().unwrap_or_else(PoisonError::into_inner);
+            jobs::enqueue(
+                db_guard.conn(),
+                &jobs::EnqueueJob {
+                    item_id,
+                    kind: JobKind::AudioTranscribe,
+                    priority: 5,
+                    max_attempts: 3,
+                    run_after: now_secs,
+                },
+                now_secs,
+            )
+        })
+        .await;
+        state.audio_notify.notify_one();
+    }
 }
 
 async fn execute_cpu_ocr(

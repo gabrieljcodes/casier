@@ -182,6 +182,8 @@ pub fn persist_inbox_item(
         created_at: now_secs,
         updated_at: now_secs,
         mirror_md_path: None,
+        transcript_source: None,
+        transcript_lang: None,
     };
 
     let collected_tags = collect_normalized_tags(req, extracted_data.as_ref(), &mut warnings);

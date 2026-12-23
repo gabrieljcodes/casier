@@ -6,6 +6,7 @@ pub mod archive;
 pub mod ocr;
 pub mod pdf;
 pub mod subprocess;
+pub mod subtitles;
 pub mod thumb;
 pub mod video;
 
@@ -28,13 +29,21 @@ pub use subprocess::{
     BoundedOutput, DEFAULT_MAX_STDERR_BYTES, DEFAULT_MAX_STDOUT_BYTES,
     DEFAULT_SUBPROCESS_TIMEOUT_SECS, SubprocessError, run_bounded_command,
 };
+pub use subtitles::{
+    AUDIO_ONLY_EXTS, MediaStreamProbe, ParsedSubtitle, TEXT_SUBTITLE_EXTS, VIDEO_EXTS,
+    extract_embedded_subtitle, infer_subtitle_lang_from_filename, is_audio_only_ext,
+    is_text_subtitle_ext, is_video_ext, parse_ffprobe_streams_json, parse_subtitle_file,
+    parse_subtitle_text, probe_media_streams, should_enqueue_audio_transcribe,
+};
 pub use thumb::{
     DEFAULT_PREVIEW_MAX_EDGE, DEFAULT_THUMB_MAX_EDGE, MAX_IMAGE_ALLOC_BYTES, MAX_IMAGE_HEIGHT,
     MAX_IMAGE_WIDTH, MAX_PREVIEW_EDGE, SIGLIP_IMAGE_SIZE, apply_exif_orientation_code,
     compute_phash_hex, encode_webp_preview, load_bounded_image, phash_hamming_distance,
     prepare_siglip_image_tensor, write_webp_thumbnail,
 };
-pub use video::{extract_video_keyframes, probe_video_duration_secs};
+pub use video::{
+    build_keyframe_contact_sheet, extract_video_keyframes, probe_video_duration_secs,
+};
 
 /// Default maximum concurrent Tier 1 CPU extraction/OCR jobs.
 pub const DEFAULT_MAX_CONCURRENT_JOBS: usize = 2;

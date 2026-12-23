@@ -2,6 +2,7 @@
 //! (`0600`), Server-Sent Events, optional Bearer-authenticated loopback HTTP, and
 //! filesystem/maintenance background workers.
 
+pub mod audio_worker;
 pub mod error;
 pub mod gpu_worker;
 pub mod routes;

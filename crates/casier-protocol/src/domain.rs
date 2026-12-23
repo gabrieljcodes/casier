@@ -136,6 +136,18 @@ string_enum! {
 }
 
 string_enum! {
+    /// Origin of an item's attached audio/video transcript.
+    pub enum TranscriptSource {
+        /// Parsed from a paired `.srt`, `.vtt`, or `.ass` sidecar file.
+        Sidecar => "sidecar",
+        /// Extracted from an embedded textual subtitle track in the container.
+        Embedded => "embedded",
+        /// Transcribed locally via `whisper-cli` (one-shot GPU/CPU ASR).
+        Whisper => "whisper",
+    }
+}
+
+string_enum! {
     /// Background job kinds stored in `jobs`.
     pub enum JobKind {
         /// Deterministic CPU extraction (MIME, BLAKE3, PDF text, EXIF, keyframes).
@@ -146,6 +158,8 @@ string_enum! {
         CpuEmbed => "cpu_embed",
         /// Preemptible local GPU VLM classification and naming.
         GpuVlm => "gpu_vlm",
+        /// One-shot GPU-gated `whisper-cli` audio/video transcription.
+        AudioTranscribe => "audio_transcribe",
         /// Metadata fetch for captured links.
         UrlFetch => "url_fetch",
     }
@@ -245,6 +259,12 @@ pub struct Item {
     /// Optional unidirectional Markdown mirror path stored in `items.mirror_md_path` (v2).
     #[serde(default)]
     pub mirror_md_path: Option<String>,
+    /// Optional origin of any attached audio/video transcript (`items.transcript_source`, v3).
+    #[serde(default)]
+    pub transcript_source: Option<TranscriptSource>,
+    /// Optional BCP-47 language code detected/supplied for the transcript (`items.transcript_lang`, v3).
+    #[serde(default)]
+    pub transcript_lang: Option<String>,
     /// Arbitrary extensible JSON metadata blob stored in `metadata_json`.
     pub metadata_json: serde_json::Value,
     /// Unix epoch timestamp in seconds when created.

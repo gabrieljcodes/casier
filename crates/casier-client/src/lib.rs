@@ -371,6 +371,15 @@ impl CasierClient {
             .await
     }
 
+    /// Sends `POST /v1/items/{id}/transcribe` to force-enqueue `audio_transcribe`.
+    pub async fn transcribe_item(
+        &self,
+        item_id: Uuid,
+    ) -> Result<casier_protocol::TranscribeResponse, ClientError> {
+        let path = format!("/v1/items/{item_id}/transcribe");
+        self.request_json::<(), _>(Method::POST, &path, None).await
+    }
+
     /// Streams Server-Sent Events from `GET /v1/events` on a dedicated UDS connection.
     ///
     /// Stops cleanly when `on_event` returns `Ok(false)` or the server closes the stream.

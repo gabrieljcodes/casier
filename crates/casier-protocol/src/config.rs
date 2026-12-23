@@ -25,6 +25,8 @@ pub struct CasierConfig {
     pub ai_cpu: AiCpuConfig,
     /// Preemptible local GPU VLM scheduler configuration.
     pub ai_gpu: AiGpuConfig,
+    /// One-shot GPU-gated audio/video transcription configuration (`whisper-cli`).
+    pub ai_audio: AiAudioConfig,
     /// Mirroring mode configuration.
     pub mirror: MirrorConfig,
     /// Chat-Inbox URL fetch, event, mirror, and reminder settings.
@@ -42,6 +44,7 @@ impl Default for CasierConfig {
             categories: default_categories(),
             ai_cpu: AiCpuConfig::default(),
             ai_gpu: AiGpuConfig::default(),
+            ai_audio: AiAudioConfig::default(),
             mirror: MirrorConfig::default(),
             inbox: InboxConfig::default(),
             server: ServerConfig::default(),
@@ -81,6 +84,7 @@ impl CasierConfig {
         validate_categories(&self.categories)?;
         self.ai_cpu.validate()?;
         self.ai_gpu.validate()?;
+        self.ai_audio.validate()?;
         self.inbox.validate()?;
         self.server.validate()?;
         Ok(())
@@ -140,6 +144,127 @@ impl FromStr for UiLocale {
                 value: other.to_owned(),
             }),
         }
+    }
+}
+
+/// Default maximum audio/video duration (seconds) eligible for automatic `audio_transcribe`.
+const fn default_max_transcribe_secs() -> u64 {
+    900
+}
+
+/// Default minimum free VRAM (MiB) required before launching `whisper-cli` on GPU.
+const fn default_audio_required_free_vram_mib() -> u32 {
+    2200
+}
+
+/// Default wall-clock timeout (seconds) for a single `whisper-cli` transcription call.
+const fn default_audio_timeout_secs() -> u64 {
+    180
+}
+
+/// Default `whisper-cli` `--no-speech-thold` threshold.
+const fn default_no_speech_thold() -> f32 {
+    0.60
+}
+
+/// Default `whisper-cli` model profile slug (`"whisper-turbo"` or `"whisper-large"`).
+fn default_audio_model_profile() -> String {
+    "whisper-turbo".to_owned()
+}
+
+/// Default `whisper-cli` language (`"auto"` for automatic PT-BR/EN detection).
+fn default_audio_language() -> String {
+    "auto".to_owned()
+}
+
+/// Default `whisper-cli` binary name (auto-discovered on `PATH` or overridden path).
+fn default_whisper_bin() -> String {
+    "whisper-cli".to_owned()
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+/// One-shot GPU-gated audio/video transcription settings (`[ai_audio]`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AiAudioConfig {
+    /// Whether automatic Tier 2 `audio_transcribe` jobs are enabled (when model is present).
+    pub enabled: bool,
+    /// `whisper-cli` binary name or path (defaults to `"whisper-cli"` on `PATH`).
+    pub whisper_bin: String,
+    /// Model profile (`"whisper-turbo"` or `"whisper-large"`).
+    pub model_profile: String,
+    /// Whether to run `whisper-cli` on GPU via Vulkan (passes `-ng` when `false`).
+    pub use_gpu: bool,
+    /// Minimum free VRAM (MiB) required by `VramGate` before launching GPU transcription.
+    pub required_free_vram_mib: u32,
+    /// Maximum media duration (seconds) eligible for automatic transcription (`900` = 15 min).
+    pub max_transcribe_secs: u64,
+    /// Language hint passed to `-l` (`"auto"`, `"pt"`, `"en"`, etc.).
+    pub language: String,
+    /// When `true`, writes a paired `<stem>.srt` sidecar next to the media file.
+    pub write_srt_sidecar: bool,
+    /// Wall-clock timeout (seconds) for a single transcription subprocess.
+    pub timeout_secs: u64,
+    /// Whisper `--no-speech-thold` threshold (`0.0..=1.0`).
+    pub no_speech_thold: f32,
+}
+
+impl Default for AiAudioConfig {
+    fn default() -> Self {
+        Self {
+            enabled: default_true(),
+            whisper_bin: default_whisper_bin(),
+            model_profile: default_audio_model_profile(),
+            use_gpu: default_true(),
+            required_free_vram_mib: default_audio_required_free_vram_mib(),
+            max_transcribe_secs: default_max_transcribe_secs(),
+            language: default_audio_language(),
+            write_srt_sidecar: false,
+            timeout_secs: default_audio_timeout_secs(),
+            no_speech_thold: default_no_speech_thold(),
+        }
+    }
+}
+
+impl AiAudioConfig {
+    /// Validates `[ai_audio]` configuration values.
+    pub fn validate(&self) -> Result<(), ProtocolError> {
+        require_non_empty("ai_audio.whisper_bin", &self.whisper_bin)?;
+        require_non_empty("ai_audio.language", &self.language)?;
+        if !matches!(self.model_profile.as_str(), "whisper-turbo" | "whisper-large") {
+            return Err(ProtocolError::validation(
+                "ai_audio.model_profile",
+                format!(
+                    "must be `whisper-turbo` or `whisper-large`, got `{}`",
+                    self.model_profile
+                ),
+            ));
+        }
+        if self.timeout_secs < 10 {
+            return Err(ProtocolError::validation(
+                "ai_audio.timeout_secs",
+                "must be at least 10 seconds",
+            ));
+        }
+        if self.max_transcribe_secs == 0 {
+            return Err(ProtocolError::validation(
+                "ai_audio.max_transcribe_secs",
+                "must be greater than 0",
+            ));
+        }
+        if !self.no_speech_thold.is_finite()
+            || self.no_speech_thold < 0.0
+            || self.no_speech_thold > 1.0
+        {
+            return Err(ProtocolError::validation(
+                "ai_audio.no_speech_thold",
+                "must be finite and in [0.0, 1.0]",
+            ));
+        }
+        Ok(())
     }
 }
 

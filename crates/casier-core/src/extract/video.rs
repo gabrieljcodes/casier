@@ -155,6 +155,46 @@ async fn probe_video_duration_secs_raw(
         .filter(|d| d.is_finite() && *d > 0.0))
 }
 
+/// Composes up to 3 extracted keyframes horizontally into a single `1×3` contact sheet
+/// (preserving aspect ratio per cell, dark `#09090B` background) for video VLM triage.
+#[must_use]
+pub fn build_keyframe_contact_sheet(frames: &[DynamicImage]) -> Option<DynamicImage> {
+    if frames.is_empty() {
+        return None;
+    }
+    if frames.len() == 1 {
+        return Some(frames[0].clone());
+    }
+    let slice = &frames[..frames.len().min(3)];
+    let gap = 4_u32;
+    let cell_h = slice
+        .iter()
+        .map(DynamicImage::height)
+        .max()
+        .unwrap_or(256)
+        .clamp(64, 512);
+    let resized: Vec<image::RgbaImage> = slice
+        .iter()
+        .map(|img| {
+            let scaled = img.resize(512, cell_h, image::imageops::FilterType::Triangle);
+            scaled.to_rgba8()
+        })
+        .collect();
+    let total_w: u32 = resized
+        .iter()
+        .map(image::RgbaImage::width)
+        .sum::<u32>()
+        .saturating_add(gap.saturating_mul(u32::try_from(resized.len().saturating_sub(1)).unwrap_or(0)));
+    let mut canvas = image::RgbaImage::from_pixel(total_w, cell_h, image::Rgba([9, 9, 11, 255]));
+    let mut cursor_x = 0_u32;
+    for tile in resized {
+        let offset_y = (cell_h.saturating_sub(tile.height())) / 2;
+        image::imageops::overlay(&mut canvas, &tile, i64::from(cursor_x), i64::from(offset_y));
+        cursor_x = cursor_x.saturating_add(tile.width()).saturating_add(gap);
+    }
+    Some(DynamicImage::ImageRgba8(canvas))
+}
+
 fn remaining_budget(deadline: Instant) -> CoreResult<Duration> {
     let now = Instant::now();
     if now >= deadline {

@@ -1,4 +1,4 @@
-use casier_protocol::domain::{Item, ItemKind, ItemStatus};
+use casier_protocol::domain::{Item, ItemKind, ItemStatus, TranscriptSource};
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, Row, params, params_from_iter};
 use uuid::Uuid;
@@ -64,12 +64,12 @@ pub fn insert(conn: &Connection, item: &Item) -> CoreResult<()> {
             id, kind, status, title, summary, body_text,
             origin_url, referrer_url, origin_domain, category_slug,
             ai_confidence, pinned, metadata_json, created_at, updated_at,
-            mirror_md_path
+            mirror_md_path, transcript_source, transcript_lang
         ) VALUES (
             ?1, ?2, ?3, ?4, ?5, ?6,
             ?7, ?8, ?9, ?10,
             ?11, ?12, ?13, ?14, ?15,
-            ?16
+            ?16, ?17, ?18
         )",
         params![
             id_str,
@@ -88,6 +88,8 @@ pub fn insert(conn: &Connection, item: &Item) -> CoreResult<()> {
             item.created_at,
             item.updated_at,
             item.mirror_md_path,
+            item.transcript_source.map(TranscriptSource::as_str),
+            item.transcript_lang,
         ],
     )
     .map_err(|err| map_sqlite_conflict(err, "insert item"))?;
@@ -107,7 +109,7 @@ pub fn get(conn: &Connection, id: Uuid) -> CoreResult<Option<Item>> {
                 id, kind, status, title, summary, body_text,
                 origin_url, referrer_url, origin_domain, category_slug,
                 ai_confidence, pinned, metadata_json, created_at, updated_at,
-                mirror_md_path
+                mirror_md_path, transcript_source, transcript_lang
              FROM items
              WHERE id = ?1",
             params![id_str],
@@ -139,7 +141,9 @@ pub fn update(conn: &Connection, item: &Item) -> CoreResult<()> {
              pinned = ?12,
              metadata_json = ?13,
              updated_at = ?14,
-             mirror_md_path = ?15
+             mirror_md_path = ?15,
+             transcript_source = ?16,
+             transcript_lang = ?17
          WHERE id = ?1",
         params![
             id_str,
@@ -157,6 +161,8 @@ pub fn update(conn: &Connection, item: &Item) -> CoreResult<()> {
             metadata_str,
             item.updated_at,
             item.mirror_md_path,
+            item.transcript_source.map(TranscriptSource::as_str),
+            item.transcript_lang,
         ],
     )?;
     if changed == 0 {
@@ -215,7 +221,7 @@ pub fn list(
             i.id, i.kind, i.status, i.title, i.summary, i.body_text,
             i.origin_url, i.referrer_url, i.origin_domain, i.category_slug,
             i.ai_confidence, i.pinned, i.metadata_json, i.created_at, i.updated_at,
-            i.mirror_md_path
+            i.mirror_md_path, i.transcript_source, i.transcript_lang
          FROM items i
          WHERE 1 = 1",
     );
@@ -517,6 +523,33 @@ pub fn list_filtered_ids(
     Ok(ids)
 }
 
+/// Updates an item's transcript metadata (`transcript_source`, `transcript_lang`),
+/// merges `body_text`, and resynchronizes its `items_fts` entry.
+pub fn update_transcript_and_sync_fts(
+    conn: &Connection,
+    id: Uuid,
+    body_text: &str,
+    source: TranscriptSource,
+    lang: Option<&str>,
+    updated_at: i64,
+) -> CoreResult<()> {
+    let id_str = id.to_string();
+    let changed = conn.execute(
+        "UPDATE items
+         SET body_text = ?2,
+             transcript_source = ?3,
+             transcript_lang = ?4,
+             updated_at = ?5
+         WHERE id = ?1",
+        params![id_str, body_text, source.as_str(), lang, updated_at],
+    )?;
+    if changed == 0 {
+        return Err(CoreError::NotFound(format!("item {id_str}")));
+    }
+    sync_item_fts(conn, &id_str)?;
+    Ok(())
+}
+
 pub(crate) struct RawItem {
     id: String,
     kind: String,
@@ -534,6 +567,8 @@ pub(crate) struct RawItem {
     created_at: i64,
     updated_at: i64,
     mirror_md_path: Option<String>,
+    transcript_source: Option<String>,
+    transcript_lang: Option<String>,
 }
 
 pub(crate) fn read_raw_item(row: &Row<'_>) -> rusqlite::Result<RawItem> {
@@ -558,10 +593,17 @@ pub(crate) fn read_raw_item_offset(row: &Row<'_>, offset: usize) -> rusqlite::Re
         created_at: row.get(offset + 13)?,
         updated_at: row.get(offset + 14)?,
         mirror_md_path: row.get(offset + 15)?,
+        transcript_source: row.get(offset + 16)?,
+        transcript_lang: row.get(offset + 17)?,
     })
 }
 
 pub(crate) fn map_raw_item(raw: RawItem) -> CoreResult<Item> {
+    let transcript_source = raw
+        .transcript_source
+        .as_deref()
+        .map(|s| parse_enum::<TranscriptSource>(s, "items.transcript_source"))
+        .transpose()?;
     Ok(Item {
         id: parse_uuid(&raw.id)?,
         kind: parse_enum::<ItemKind>(&raw.kind, "items.kind")?,
@@ -579,5 +621,7 @@ pub(crate) fn map_raw_item(raw: RawItem) -> CoreResult<Item> {
         created_at: raw.created_at,
         updated_at: raw.updated_at,
         mirror_md_path: raw.mirror_md_path,
+        transcript_source,
+        transcript_lang: raw.transcript_lang,
     })
 }

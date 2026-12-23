@@ -84,6 +84,8 @@ fn seed_archived_file(
         ai_confidence: Some(0.93),
         pinned: false,
         mirror_md_path: None,
+        transcript_source: None,
+        transcript_lang: None,
         metadata_json: serde_json::json!({ "source": "test" }),
         created_at: now_unix,
         updated_at: now_unix,

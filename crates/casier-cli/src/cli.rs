@@ -101,6 +101,12 @@ pub enum Command {
     /// Re-enqueue `gpu_vlm` only for existing non-pinned images (preserving Tier 1 & user tags).
     Retriage(RetriageArgs),
 
+    /// Force-enqueue one-shot `audio_transcribe` for a video or audio item (even if > 15 min).
+    Transcribe {
+        /// Target item UUID.
+        id: String,
+    },
+
     /// Reveal an item UUID or local path in the desktop file manager.
     Reveal {
         /// Item UUID or local file path.
