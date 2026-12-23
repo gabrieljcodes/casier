@@ -688,6 +688,9 @@ pub struct AiGpuConfig {
     /// Optional file path (e.g. `~/.config/casier/remote_api_key`, mode `0600`) containing the Bearer API key.
     #[serde(default)]
     pub remote_api_key_file: Option<PathBuf>,
+    /// Optional user-configured archival tagging instructions appended to the VLM system prompt.
+    #[serde(default)]
+    pub tagging_instructions: Option<String>,
     /// Optional global override replacing the active profile's free VRAM floor (MiB).
     pub required_free_vram_mib: Option<u32>,
     /// Emergency free VRAM floor (MiB) triggering immediate preemption.
@@ -731,6 +734,7 @@ impl Default for AiGpuConfig {
             remote_model: None,
             remote_api_key_env: None,
             remote_api_key_file: None,
+            tagging_instructions: None,
             required_free_vram_mib: None,
             emergency_floor_vram_mib: 550,
             max_gpu_util_avg_pct: 48,

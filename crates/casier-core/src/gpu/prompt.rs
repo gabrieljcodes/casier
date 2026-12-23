@@ -308,6 +308,16 @@ fn build_system_prompt(ctx: &TriageContext, config: &AiGpuConfig) -> String {
         }
     }
 
+    if let Some(ref custom) = config.tagging_instructions {
+        let trimmed = custom.trim();
+        if !trimmed.is_empty() {
+            lines.push(format!(
+                "Additional tagging guidelines: {}",
+                truncate_utf8_chars(trimmed, 1024)
+            ));
+        }
+    }
+
     lines.join("\n")
 }
 
