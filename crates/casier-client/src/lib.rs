@@ -10,11 +10,12 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use casier_protocol::{
-    ApiError, DryRunResponse, ErrorCode, GpuActionResponse, InboxRequest, InboxResponse,
-    IngestRequest, IngestResponse, ItemDetail, ListItemsQuery, ListItemsResponse, MetaResponse,
-    ModelStatusResponse, MoveRequest, MoveResponse, PinRequest, PinResponse, SearchQuery,
-    SearchResponse, SimilarFileRequest, SimilarQuery, SseEvent, StatusResponse, UndoRequest,
-    UndoResponse,
+    ApiError, ConfigResponse, DryRunResponse, ErrorCode, GpuActionResponse, InboxRequest,
+    InboxResponse, IngestRequest, IngestResponse, ItemDetail, ListItemsQuery, ListItemsResponse,
+    MetaResponse, ModelStatusResponse, MoveRequest, MoveResponse, PatchConfigRequest, PinRequest,
+    PinResponse, RetriageRequest, RetriageResponse, SearchQuery, SearchResponse,
+    SimilarFileRequest, SimilarQuery, SseEvent, StatusResponse, TestProfileRequest,
+    TestProfileResponse, UndoRequest, UndoResponse, UpsertProfileRequest,
 };
 use http::{Method, Request, StatusCode, header};
 use http_body_util::{BodyExt, Full};
@@ -311,6 +312,62 @@ impl CasierClient {
     /// Sends `POST /v1/gpu/evict`.
     pub async fn gpu_evict(&self) -> Result<GpuActionResponse, ClientError> {
         self.request_json::<(), _>(Method::POST, "/v1/gpu/evict", None)
+            .await
+    }
+
+    /// Queries `GET /v1/config` (redacted runtime config and VLM profiles).
+    pub async fn get_config(&self) -> Result<ConfigResponse, ClientError> {
+        self.request_json::<(), _>(Method::GET, "/v1/config", None)
+            .await
+    }
+
+    /// Sends `PATCH /v1/config` to update settings or hot-swap the active VLM profile.
+    pub async fn patch_config(
+        &self,
+        req: &PatchConfigRequest,
+    ) -> Result<ConfigResponse, ClientError> {
+        self.request_json(Method::PATCH, "/v1/config", Some(req))
+            .await
+    }
+
+    /// Sends `POST /v1/config/profiles` to create a new local or remote VLM profile.
+    pub async fn create_profile(
+        &self,
+        req: &UpsertProfileRequest,
+    ) -> Result<ConfigResponse, ClientError> {
+        self.request_json(Method::POST, "/v1/config/profiles", Some(req))
+            .await
+    }
+
+    /// Sends `PUT /v1/config/profiles/{id}` to update an existing VLM profile.
+    pub async fn update_profile(
+        &self,
+        id: &str,
+        req: &UpsertProfileRequest,
+    ) -> Result<ConfigResponse, ClientError> {
+        let target = format!("/v1/config/profiles/{id}");
+        self.request_json(Method::PUT, &target, Some(req)).await
+    }
+
+    /// Sends `DELETE /v1/config/profiles/{id}` to remove an inactive VLM profile.
+    pub async fn delete_profile(&self, id: &str) -> Result<ConfigResponse, ClientError> {
+        let target = format!("/v1/config/profiles/{id}");
+        self.request_json::<(), _>(Method::DELETE, &target, None)
+            .await
+    }
+
+    /// Sends `POST /v1/config/profiles/test` to probe `/v1/models` on a remote VLM endpoint.
+    pub async fn test_profile(
+        &self,
+        req: &TestProfileRequest,
+    ) -> Result<TestProfileResponse, ClientError> {
+        self.request_json(Method::POST, "/v1/config/profiles/test", Some(req))
+            .await
+    }
+
+    /// Sends `POST /v1/retriage` to re-enqueue `gpu_vlm` only for non-pinned images.
+    pub async fn retriage(&self, req: &RetriageRequest) -> Result<RetriageResponse, ClientError> {
+        self.request_json(Method::POST, "/v1/retriage", Some(req))
             .await
     }
 

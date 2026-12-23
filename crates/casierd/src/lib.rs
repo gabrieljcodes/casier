@@ -29,16 +29,12 @@ pub use state::{AppState, default_api_token_path, load_or_create_api_token, now_
 pub use uds::{UdsGuard, bind_uds_exclusively};
 pub use worker::spawn_background_workers;
 
-/// Loads TOML configuration from `path` (falling back to defaults if absent),
-/// validates it, and expands `~` and environment variables in all paths.
-pub fn load_and_expand_config(path: &Path) -> Result<CasierConfig, DaemonError> {
-    let mut cfg = match std::fs::read_to_string(path) {
+/// Loads raw TOML configuration from `path` (falling back to defaults if absent) without
+/// expanding `~` placeholders, so atomic config saves preserve user path formatting.
+pub fn load_raw_config(path: &Path) -> Result<CasierConfig, DaemonError> {
+    let cfg = match std::fs::read_to_string(path) {
         Ok(raw) => CasierConfig::from_toml_str(&raw)?,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            tracing::info!(
-                path = %path.display(),
-                "config file not found; using built-in defaults"
-            );
             let default_cfg = CasierConfig::default();
             default_cfg.validate()?;
             default_cfg
@@ -50,9 +46,14 @@ pub fn load_and_expand_config(path: &Path) -> Result<CasierConfig, DaemonError> 
             )));
         }
     };
-
-    cfg = expand_config_paths(cfg)?;
     Ok(cfg)
+}
+
+/// Loads TOML configuration from `path` (falling back to defaults if absent),
+/// validates it, and expands `~` and environment variables in all paths.
+pub fn load_and_expand_config(path: &Path) -> Result<CasierConfig, DaemonError> {
+    let cfg = load_raw_config(path)?;
+    expand_config_paths(cfg)
 }
 
 /// Expands `~` and `$VAR` placeholders in `CasierConfig::paths` and `server.uds_path`.
@@ -79,12 +80,20 @@ pub fn expand_config_paths(mut cfg: CasierConfig) -> Result<CasierConfig, Daemon
 /// Starts `casierd` with the provided configuration and runs until interrupted
 /// by SIGINT or SIGTERM.
 pub async fn run_daemon(config: CasierConfig) -> Result<(), DaemonError> {
+    run_daemon_with_config_path(config, None).await
+}
+
+/// Starts `casierd` with an optional on-disk `config_path` enabling atomic `/v1/config*` persistence.
+pub async fn run_daemon_with_config_path(
+    config: CasierConfig,
+    config_path: Option<std::path::PathBuf>,
+) -> Result<(), DaemonError> {
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let signal_task = tokio::spawn(async move {
         wait_for_shutdown_signal().await;
         let _ = shutdown_tx.send(true);
     });
-    let res = run_daemon_with_shutdown(config, shutdown_rx).await;
+    let res = run_daemon_with_shutdown_and_path(config, config_path, shutdown_rx).await;
     signal_task.abort();
     res
 }
@@ -98,8 +107,17 @@ pub async fn run_daemon_with_shutdown(
     config: CasierConfig,
     shutdown_rx: watch::Receiver<bool>,
 ) -> Result<(), DaemonError> {
-    config.validate()?;
-    let config = expand_config_paths(config)?;
+    run_daemon_with_shutdown_and_path(config, None, shutdown_rx).await
+}
+
+/// Variant of [`run_daemon_with_shutdown`] attaching the source `config_path` for `/v1/config` writes.
+pub async fn run_daemon_with_shutdown_and_path(
+    raw_config: CasierConfig,
+    config_path: Option<std::path::PathBuf>,
+    shutdown_rx: watch::Receiver<bool>,
+) -> Result<(), DaemonError> {
+    raw_config.validate()?;
+    let config = expand_config_paths(raw_config.clone())?;
 
     // Acquire the exclusive UDS lock before opening resources or starting workers.
     let (uds_listener, uds_guard) = bind_uds_exclusively(&config.server.uds_path)?;
@@ -143,13 +161,16 @@ pub async fn run_daemon_with_shutdown(
     let bearer_token = http_listener_and_token
         .as_ref()
         .map(|(_, token)| token.clone());
-    let state = AppState::new(
+    let mut state = AppState::new(
         Arc::new(config),
         Arc::new(Mutex::new(db)),
         Arc::new(SelfWriteGuard::default()),
         bearer_token,
     )
     .with_shutdown(shutdown_rx.clone());
+    if let Some(path) = config_path {
+        state = state.with_config_file(path, raw_config);
+    }
 
     match state.hydrate_arenas_from_db() {
         Ok((visual_count, text_count)) => {

@@ -139,6 +139,60 @@ impl OpenAiVlmClient {
         Self::build_request_body_with_model(req, None)
     }
 
+    /// Probes `GET {base_url}/v1/models` to verify connectivity, API key auth, latency,
+    /// and advertised model IDs (used by `POST /v1/config/profiles/test`).
+    pub fn probe_models(&self, timeout: Duration) -> CoreResult<(u16, Vec<String>, u64)> {
+        let endpoint = format!("{}/v1/models", self.base_url);
+        let started = Instant::now();
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .timeout_global(Some(timeout))
+            .build()
+            .into();
+
+        let mut request = agent.get(&endpoint);
+        if let Some(ref key) = self.api_key {
+            request = request.header("authorization", &format!("Bearer {key}"));
+        }
+        let mut response = request.call().map_err(|err| {
+            CoreError::Io(std::io::Error::other(format!(
+                "probe to {endpoint} failed: {err}"
+            )))
+        })?;
+
+        let status = response.status().as_u16();
+        let body_text = response.body_mut().read_to_string().unwrap_or_default();
+        let latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        if !(200..300).contains(&status) {
+            return Ok((status, Vec::new(), latency_ms));
+        }
+
+        let mut models = Vec::new();
+        if let Ok(parsed) = serde_json::from_str::<Value>(&body_text) {
+            if let Some(arr) = parsed.get("data").and_then(Value::as_array) {
+                for item in arr {
+                    if let Some(id) = item.get("id").and_then(Value::as_str) {
+                        models.push(id.to_owned());
+                    }
+                }
+            }
+            if models.is_empty()
+                && let Some(arr) = parsed.get("models").and_then(Value::as_array)
+            {
+                for item in arr {
+                    if let Some(name) = item
+                        .get("model")
+                        .or_else(|| item.get("name"))
+                        .and_then(Value::as_str)
+                    {
+                        models.push(name.to_owned());
+                    }
+                }
+            }
+        }
+        Ok((status, models, latency_ms))
+    }
+
     fn build_request_body_with_model(req: &VlmRequest, model: Option<&str>) -> Value {
         let mut body = json!({
             "messages": req.messages,

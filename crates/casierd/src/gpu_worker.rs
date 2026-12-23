@@ -52,7 +52,8 @@ pub fn spawn_gpu_vlm_worker(
     mut shutdown: watch::Receiver<bool>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
-        if !state.config.ai_gpu.enabled {
+        let initial_cfg = state.config();
+        if !initial_cfg.ai_gpu.enabled {
             let (telemetry, changed) = state.update_gpu_telemetry(|tel| {
                 tel.state = GpuState::Disabled;
                 tel.blocked_by_process = None;
@@ -65,7 +66,7 @@ pub fn spawn_gpu_vlm_worker(
             return;
         }
 
-        let poll_ms = state.config.ai_gpu.poll_interval_ms.max(200);
+        let poll_ms = initial_cfg.ai_gpu.poll_interval_ms.max(200);
         let mut tick = interval(Duration::from_millis(poll_ms));
         tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
         let mut loop_state = GpuLoopState::new();
@@ -102,8 +103,9 @@ async fn run_gpu_tick(
         return;
     }
 
+    let cfg = state.config();
     if state.vlm_backend_override.is_none()
-        && let Some(remote_res) = build_remote_vlm_backend(&state.config)
+        && let Some(remote_res) = build_remote_vlm_backend(&cfg)
     {
         run_remote_gpu_tick(state, loop_state, remote_res, shutdown).await;
         return;
@@ -130,7 +132,7 @@ async fn run_gpu_tick(
         return;
     }
 
-    let required_mib = match state.config.ai_gpu.effective_required_free_vram_mib() {
+    let required_mib = match cfg.ai_gpu.effective_required_free_vram_mib() {
         Ok(mib) => mib,
         Err(err) => {
             tracing::warn!(error = %err, "invalid active VLM profile config");
@@ -195,16 +197,10 @@ async fn run_gpu_tick(
 fn build_remote_vlm_backend(
     config: &CasierConfig,
 ) -> Option<casier_core::CoreResult<(std::sync::Arc<dyn VlmBackend>, String)>> {
-    let raw_url = config
-        .ai_gpu
-        .remote_base_url
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())?;
+    let remote = config.ai_gpu.effective_remote_profile()?;
 
-    let mut api_key = config
-        .ai_gpu
-        .remote_api_key_env
+    let mut api_key = remote
+        .api_key_env
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -213,7 +209,7 @@ fn build_remote_vlm_backend(
         .filter(|s| !s.is_empty());
 
     if api_key.is_none()
-        && let Some(ref key_path) = config.ai_gpu.remote_api_key_file
+        && let Some(ref key_path) = remote.api_key_file
     {
         match expand_path(key_path)
             .map_err(CoreError::from)
@@ -227,17 +223,13 @@ fn build_remote_vlm_backend(
             }
             Err(err) => {
                 return Some(Err(CoreError::Io(std::io::Error::other(format!(
-                    "failed reading ai_gpu.remote_api_key_file: {err}"
+                    "failed reading remote profile api_key_file: {err}"
                 )))));
             }
         }
     }
 
-    let client = match OpenAiVlmClient::new_remote(
-        raw_url,
-        config.ai_gpu.remote_model.clone(),
-        api_key,
-    ) {
+    let client = match OpenAiVlmClient::new_remote(&remote.base_url, remote.model, api_key) {
         Ok(c) => c,
         Err(err) => return Some(Err(err)),
     };
@@ -382,7 +374,7 @@ async fn handle_idle_tick(
         gate.avg_util_pct(now)
     };
 
-    let idle_limit = Duration::from_secs(state.config.ai_gpu.idle_shutdown_secs);
+    let idle_limit = Duration::from_secs(state.config().ai_gpu.idle_shutdown_secs);
     let next_state = if own_pid_pgid.is_some() {
         let timed_out = loop_state
             .last_activity
@@ -424,7 +416,7 @@ async fn handle_gate_denied(
         | GateDecision::Allow => None,
     };
     if matches!(decision, GateDecision::DenyBlockedProcess(_))
-        || snap.free_vram_mib < u64::from(state.config.ai_gpu.emergency_floor_vram_mib)
+        || snap.free_vram_mib < u64::from(state.config().ai_gpu.emergency_floor_vram_mib)
     {
         loop_state.baseline_external_vram_mib = None;
         state
@@ -449,9 +441,9 @@ async fn ensure_vlm_backend(
     snap: &GpuSnapshot,
     avg_util: Option<f32>,
 ) -> Option<std::sync::Arc<dyn VlmBackend>> {
+    let cfg = state.config();
     if let Some(ref override_backend) = state.vlm_backend_override {
-        let model_name = state
-            .config
+        let model_name = cfg
             .ai_gpu
             .active_vlm_profile()
             .ok()
@@ -490,20 +482,20 @@ async fn ensure_vlm_backend(
     }
     drop(sup_guard);
 
-    let Some((model_path, mmproj_path)) = resolve_active_vlm_paths(&state.config) else {
+    let Some((model_path, mmproj_path)) = resolve_active_vlm_paths(&cfg) else {
         tracing::debug!("active VLM GGUF model not installed; keeping gpu_vlm jobs queued");
         publish_unavailable(state, loop_state);
         return None;
     };
 
-    let Ok(profile) = state.config.ai_gpu.active_vlm_profile().cloned() else {
+    let Ok(profile) = cfg.ai_gpu.active_vlm_profile().cloned() else {
         publish_unavailable(state, loop_state);
         return None;
     };
-    let bin_path = state.config.ai_gpu.llama_server_bin.clone();
-    let bind_addr = state.config.ai_gpu.bind_addr.clone();
+    let bin_path = cfg.ai_gpu.llama_server_bin.clone();
+    let bind_addr = cfg.ai_gpu.bind_addr.clone();
     let startup_timeout = Duration::from_secs(profile.startup_timeout_secs);
-    let grace = Duration::from_secs(state.config.ai_gpu.shutdown_grace_secs);
+    let grace = Duration::from_secs(cfg.ai_gpu.shutdown_grace_secs);
     let model_label = profile.model_id.clone();
 
     let sup = match OwnedLlamaSupervisor::spawn(
@@ -650,12 +642,13 @@ async fn finish_claimed_gpu_job(
     allowed_categories: &[String],
     raw_json: &str,
 ) {
+    let cfg = state.config();
     let sanitized = match sanitize_vlm_output(
         raw_json,
         &file.original_filename,
         file.ext.as_deref(),
         allowed_categories,
-        state.config.organizer.rename_generic_only,
+        cfg.organizer.rename_generic_only,
     ) {
         Ok(out) => out,
         Err(err) => {
@@ -665,7 +658,7 @@ async fn finish_claimed_gpu_job(
     };
 
     let db = state.db.clone();
-    let config = state.config.clone();
+    let config = cfg;
     let item_id = job.item_id;
     let now_secs = now_unix_secs();
     let persist_res = tokio::task::spawn_blocking(move || {
@@ -719,7 +712,8 @@ async fn prepare_vlm_request(
     state: &AppState,
     item_id: Uuid,
 ) -> casier_core::CoreResult<Option<PreparedVlmRequest>> {
-    let config = state.config.clone();
+    let cfg = state.config();
+    let config = cfg.clone();
     let db = state.db.clone();
     let loaded = tokio::task::spawn_blocking(move || {
         let db_guard = db.lock().unwrap_or_else(PoisonError::into_inner);
@@ -755,14 +749,12 @@ async fn prepare_vlm_request(
 
     let image_data_url = build_image_data_url_for_file(state, &file).await;
     let (extracted_text, ocr_text) = split_body_text(&item.body_text);
-    let allowed_categories: Vec<String> = state
-        .config
+    let allowed_categories: Vec<String> = cfg
         .categories
         .iter()
         .map(|c| c.slug.clone())
         .collect();
-    let category_descriptions: Vec<(String, String)> = state
-        .config
+    let category_descriptions: Vec<(String, String)> = cfg
         .categories
         .iter()
         .map(|c| (c.slug.clone(), c.description.clone()))
@@ -782,13 +774,18 @@ async fn prepare_vlm_request(
         image_data_url,
     };
 
-    let profile = state.config.ai_gpu.active_vlm_profile().ok();
+    let profile = cfg.ai_gpu.active_vlm_profile().ok();
     let reasoning_off = profile
         .and_then(|p| p.reasoning_mode.as_deref())
         .is_none_or(|m| m != "on");
-    let timeout_secs = profile.map_or(60, |p| p.request_timeout_secs);
+    let timeout_secs = cfg
+        .ai_gpu
+        .effective_remote_profile()
+        .map(|r| r.timeout_secs)
+        .or_else(|| profile.map(|p| p.request_timeout_secs))
+        .unwrap_or(60);
     let request = VlmRequest {
-        messages: build_triage_messages(&ctx, &state.config.ai_gpu),
+        messages: build_triage_messages(&ctx, &cfg.ai_gpu),
         json_schema: build_classification_json_schema(&allowed_categories),
         max_tokens: VLM_MAX_TOKENS,
         timeout: Duration::from_secs(timeout_secs),
@@ -807,7 +804,8 @@ async fn build_image_data_url_for_file(state: &AppState, file: &FileEntry) -> Op
     if !path.is_file() {
         return None;
     }
-    let timeout = Duration::from_secs(state.config.ai_cpu.subprocess_timeout_secs.max(1));
+    let cfg = state.config();
+    let timeout = Duration::from_secs(cfg.ai_cpu.subprocess_timeout_secs.max(1));
     let mut images = load_visual_images(
         &path,
         file.mime_type.as_deref().unwrap_or(""),
@@ -818,7 +816,7 @@ async fn build_image_data_url_for_file(state: &AppState, file: &FileEntry) -> Op
     .await
     .ok()?;
     let img = images.drain(..).next()?;
-    let max_edge = state.config.ai_gpu.max_image_edge_px;
+    let max_edge = cfg.ai_gpu.max_image_edge_px;
     tokio::task::spawn_blocking(move || encode_resized_image_data_url(&img, max_edge))
         .await
         .ok()?
@@ -882,7 +880,7 @@ async fn requeue_preempted_gpu_job(
     reason: &str,
     next_state: GpuState,
 ) {
-    let backoff = i64::try_from(state.config.ai_gpu.preemption_backoff_secs).unwrap_or(15);
+    let backoff = i64::try_from(state.config().ai_gpu.preemption_backoff_secs).unwrap_or(15);
     let run_after = now_unix_secs().saturating_add(backoff);
     let job_id = job.id;
     let item_id = job.item_id;

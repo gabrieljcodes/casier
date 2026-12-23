@@ -536,8 +536,20 @@ pub fn format_sse_event(event: &SseEvent) -> String {
             batch_id,
             reverted_ops,
         } => format!("ledger_undone    batch={batch_id}  reverted_ops={reverted_ops}"),
+        SseEvent::ConfigUpdated {
+            active_profile,
+            dry_run,
+        } => format!("config_updated   profile={active_profile}  dry_run={dry_run}"),
         SseEvent::Heartbeat { ts } => format!("heartbeat        ts={ts}"),
     }
+}
+
+/// Formats `POST /v1/retriage` (`casier retriage`) output.
+pub fn format_retriage(resp: &casier_protocol::RetriageResponse) -> String {
+    format!(
+        "retriage enqueued={}  skipped_pinned={}",
+        resp.enqueued, resp.skipped_pinned
+    )
 }
 
 /// Formats `casier models list` output as an aligned monospace table.

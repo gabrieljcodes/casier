@@ -1,6 +1,7 @@
 //! Declarative TOML configuration, validation, and path expansion helpers.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -555,45 +556,155 @@ impl AiCpuConfig {
     }
 }
 
-/// Ready-to-use local VLM profile invoked via `llama-server`.
+/// Execution backend kind for a named VLM profile.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VlmProfileKind {
+    /// Local `llama-server` subprocess managed by the daemon's NVML `VramGate`.
+    #[default]
+    Local,
+    /// External OpenAI-compatible HTTP/HTTPS `/v1/chat/completions` endpoint.
+    Remote,
+}
+
+impl VlmProfileKind {
+    /// Returns the canonical `snake_case` identifier.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Local => "local",
+            Self::Remote => "remote",
+        }
+    }
+}
+
+impl fmt::Display for VlmProfileKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Resolved remote VLM endpoint metadata used by `casierd`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedRemoteProfile {
+    /// Profile slug (`"nemochonk-95b"`, or `"legacy-remote"` for old flat `remote_*` fields).
+    pub profile_id: String,
+    /// Human-readable display label.
+    pub label: String,
+    /// Base URL (`https://...` or `http://...`).
+    pub base_url: String,
+    /// Optional model ID included in `/v1/chat/completions`.
+    pub model: Option<String>,
+    /// Optional env var holding the Bearer API key.
+    pub api_key_env: Option<String>,
+    /// Optional `0600` file path holding the Bearer API key.
+    pub api_key_file: Option<PathBuf>,
+    /// Request wall-clock timeout in seconds.
+    pub timeout_secs: u64,
+}
+
+/// Named VLM profile supporting both managed local `llama-server` and remote `OpenAI` endpoints.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct VlmProfile {
-    /// Model family identifier (e.g. `"Qwen3-VL-4B"` or `"Qwen3-VL-8B"` / `"Qwen3.5-9B"`).
+    /// Unique profile slug (e.g. `"local-4b"` or `"nemochonk-95b"`).
+    pub id: String,
+    /// Human-readable label shown in the UI (defaults to `id` if empty).
+    pub label: String,
+    /// Backend kind (`local` or `remote`).
+    pub kind: VlmProfileKind,
+    /// Model identifier (`"Qwen3-VL-4B"` locally, or remote model name like `"nemochonk-nano-95b"`).
+    #[serde(alias = "model")]
     pub model_id: String,
-    /// Primary GGUF quantization (e.g. `"Q5_K_M"` or `"Q4_K_M"`).
+    /// Primary GGUF quantization for local profiles (e.g. `"Q5_K_M"` or `"Q4_K_M"`).
     pub quantization: String,
-    /// Multimodal projector (`mmproj`) quantization (`"Q8_0"` to save VRAM).
+    /// Multimodal projector (`mmproj`) quantization for local profiles (`"Q8_0"` to save VRAM).
     pub mmproj_quantization: String,
-    /// Minimum free VRAM (MiB) required before launching this profile.
+    /// Minimum free VRAM (MiB) required before launching a local profile.
     pub required_free_vram_mib: u32,
-    /// Context length passed as `-c`.
+    /// Context length passed as `-c` for local profiles.
+    #[serde(alias = "context_size")]
     pub ctx_size: u32,
-    /// Whether flash attention (`-fa`) is enabled.
+    /// Number of layers offloaded to GPU (`-ngl`) for local profiles.
+    pub gpu_layers: u32,
+    /// Whether flash attention (`-fa`) is enabled for local profiles.
     pub flash_attn: bool,
     /// Key KV cache quantization passed as `-ctk`.
+    #[serde(alias = "kv_cache_type")]
     pub cache_type_k: String,
     /// Value KV cache quantization passed as `-ctv`.
     pub cache_type_v: String,
     /// Parallel slot count passed as `-np`.
     pub parallel: u32,
     /// Optional local GGUF model path overriding `casier models pull`.
-    #[serde(default)]
+    #[serde(alias = "model_path")]
     pub model_path_override: Option<PathBuf>,
     /// Optional local `mmproj` GGUF path overriding `casier models pull`.
-    #[serde(default)]
+    #[serde(alias = "mmproj_path")]
     pub mmproj_path_override: Option<PathBuf>,
     /// Reasoning mode passed to `--reasoning` (`"off"`, `"on"`, or `"auto"`).
-    #[serde(default = "default_reasoning_mode")]
     pub reasoning_mode: Option<String>,
     /// Optional multimodal token budget passed to `--image-max-tokens`.
-    #[serde(default = "default_image_max_tokens")]
     pub image_max_tokens: Option<u32>,
-    /// Seconds to wait for `llama-server` `/health` to report ready.
-    #[serde(default = "default_startup_timeout_secs")]
+    /// Seconds to wait for local `llama-server` `/health` to report ready.
     pub startup_timeout_secs: u64,
     /// Seconds to wait for a single VLM chat completion request.
-    #[serde(default = "default_request_timeout_secs")]
+    #[serde(alias = "timeout_secs")]
     pub request_timeout_secs: u64,
+    /// Base URL for `kind = "remote"` profiles (e.g. `"https://llama.gabrieljcodes.online"`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
+    /// Optional environment variable holding the Bearer API key for `kind = "remote"`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub api_key_env: Option<String>,
+    /// Optional `0600` file path holding the Bearer API key for `kind = "remote"`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub api_key_file: Option<PathBuf>,
+}
+
+impl Default for VlmProfile {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            label: String::new(),
+            kind: VlmProfileKind::Local,
+            model_id: "Qwen3-VL-4B".to_owned(),
+            quantization: "Q4_K_M".to_owned(),
+            mmproj_quantization: "Q8_0".to_owned(),
+            required_free_vram_mib: 4200,
+            ctx_size: 4096,
+            gpu_layers: 99,
+            flash_attn: true,
+            cache_type_k: "q8_0".to_owned(),
+            cache_type_v: "q8_0".to_owned(),
+            parallel: 1,
+            model_path_override: None,
+            mmproj_path_override: None,
+            reasoning_mode: default_reasoning_mode(),
+            image_max_tokens: default_image_max_tokens(),
+            startup_timeout_secs: default_startup_timeout_secs(),
+            request_timeout_secs: default_request_timeout_secs(),
+            base_url: None,
+            api_key_env: None,
+            api_key_file: None,
+        }
+    }
+}
+
+impl VlmProfile {
+    /// Returns the human-readable label (falling back to `id` or `model_id`).
+    #[must_use]
+    pub fn display_label(&self, fallback_id: &str) -> String {
+        let trimmed = self.label.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_owned();
+        }
+        let id_trimmed = self.id.trim();
+        if !id_trimmed.is_empty() {
+            return id_trimmed.to_owned();
+        }
+        fallback_id.to_owned()
+    }
 }
 
 #[allow(clippy::unnecessary_wraps)]
@@ -614,6 +725,90 @@ const fn default_request_timeout_secs() -> u64 {
     60
 }
 
+/// Default reserved English content-rating tags always injected into VLM prompts outside
+/// the top-64 DB tag competition.
+#[must_use]
+pub fn default_reserved_tags() -> Vec<String> {
+    vec_strings(&[
+        "nsfw",
+        "nude",
+        "topless",
+        "lingerie",
+        "bikini",
+        "suggestive",
+        "ecchi",
+        "hentai",
+    ])
+}
+
+fn serialize_profiles<S>(
+    profiles: &BTreeMap<String, VlmProfile>,
+    serializer: S,
+) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    let list: Vec<VlmProfile> = profiles
+        .iter()
+        .map(|(key, prof)| {
+            let mut item = prof.clone();
+            if item.id.trim().is_empty() {
+                item.id.clone_from(key);
+            }
+            if item.label.trim().is_empty() {
+                item.label.clone_from(&item.id);
+            }
+            item
+        })
+        .collect();
+    list.serialize(serializer)
+}
+
+fn deserialize_profiles<'de, D>(
+    deserializer: D,
+) -> Result<BTreeMap<String, VlmProfile>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum ProfilesInput {
+        List(Vec<VlmProfile>),
+        Map(BTreeMap<String, VlmProfile>),
+    }
+
+    let mut out = BTreeMap::new();
+    match ProfilesInput::deserialize(deserializer)? {
+        ProfilesInput::List(items) => {
+            for mut prof in items {
+                let id = prof.id.trim().to_owned();
+                if id.is_empty() {
+                    return Err(serde::de::Error::custom(
+                        "each [[ai_gpu.profiles]] entry must declare a non-empty `id`",
+                    ));
+                }
+                if prof.label.trim().is_empty() {
+                    prof.label.clone_from(&id);
+                }
+                prof.id.clone_from(&id);
+                out.insert(id, prof);
+            }
+        }
+        ProfilesInput::Map(map) => {
+            for (key, mut prof) in map {
+                if prof.id.trim().is_empty() {
+                    prof.id.clone_from(&key);
+                }
+                if prof.label.trim().is_empty() {
+                    prof.label.clone_from(&key);
+                }
+                out.insert(key, prof);
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// Returns the default VLM profiles tuned for an 8 GiB RTX 4060.
 #[must_use]
 pub fn default_vlm_profiles() -> BTreeMap<String, VlmProfile> {
@@ -622,11 +817,15 @@ pub fn default_vlm_profiles() -> BTreeMap<String, VlmProfile> {
     profiles.insert(
         "fast".to_owned(),
         VlmProfile {
+            id: "fast".to_owned(),
+            label: "Qwen3-VL 4B (Local)".to_owned(),
+            kind: VlmProfileKind::Local,
             model_id: "Qwen3-VL-4B".to_owned(),
             quantization: "Q5_K_M".to_owned(),
             mmproj_quantization: "Q8_0".to_owned(),
             required_free_vram_mib: 4200,
             ctx_size: 4096,
+            gpu_layers: 99,
             flash_attn: true,
             cache_type_k: "q8_0".to_owned(),
             cache_type_v: "q8_0".to_owned(),
@@ -637,17 +836,24 @@ pub fn default_vlm_profiles() -> BTreeMap<String, VlmProfile> {
             image_max_tokens: default_image_max_tokens(),
             startup_timeout_secs: default_startup_timeout_secs(),
             request_timeout_secs: default_request_timeout_secs(),
+            base_url: None,
+            api_key_env: None,
+            api_key_file: None,
         },
     );
     // Quality profile: Qwen3-VL-8B (or Qwen3.5-9B override) + Q8_0 mmproj.
     profiles.insert(
         "quality".to_owned(),
         VlmProfile {
+            id: "quality".to_owned(),
+            label: "Qwen3-VL 8B (Local)".to_owned(),
+            kind: VlmProfileKind::Local,
             model_id: "Qwen3-VL-8B".to_owned(),
             quantization: "Q4_K_M".to_owned(),
             mmproj_quantization: "Q8_0".to_owned(),
             required_free_vram_mib: 6600,
             ctx_size: 4096,
+            gpu_layers: 99,
             flash_attn: true,
             cache_type_k: "q8_0".to_owned(),
             cache_type_v: "q8_0".to_owned(),
@@ -658,6 +864,9 @@ pub fn default_vlm_profiles() -> BTreeMap<String, VlmProfile> {
             image_max_tokens: default_image_max_tokens(),
             startup_timeout_secs: default_startup_timeout_secs(),
             request_timeout_secs: default_request_timeout_secs(),
+            base_url: None,
+            api_key_env: None,
+            api_key_file: None,
         },
     );
     profiles
@@ -675,22 +884,25 @@ pub struct AiGpuConfig {
     pub llama_server_bin: PathBuf,
     /// Loopback bind address for the managed `llama-server` subprocess.
     pub bind_addr: String,
-    /// Optional external OpenAI-compatible VLM base URL (e.g. `https://llama.example.com`).
-    /// When set, `casierd` sends `/v1/chat/completions` remotely instead of spawning local `llama-server`.
-    #[serde(default)]
+    /// Optional external OpenAI-compatible VLM base URL (legacy fallback; prefer `[[ai_gpu.profiles]]`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote_base_url: Option<String>,
-    /// Optional model identifier included in remote `/v1/chat/completions` requests.
-    #[serde(default)]
+    /// Optional model identifier included in legacy remote `/v1/chat/completions` requests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote_model: Option<String>,
-    /// Optional environment variable name storing the Bearer API key for `remote_base_url`.
-    #[serde(default)]
+    /// Optional environment variable name storing the Bearer API key for legacy `remote_base_url`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote_api_key_env: Option<String>,
-    /// Optional file path (e.g. `~/.config/casier/remote_api_key`, mode `0600`) containing the Bearer API key.
-    #[serde(default)]
+    /// Optional file path containing the Bearer API key for legacy `remote_base_url`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote_api_key_file: Option<PathBuf>,
     /// Optional user-configured archival tagging instructions appended to the VLM system prompt.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tagging_instructions: Option<String>,
+    /// Reserved canonical English tags ALWAYS injected into VLM prompts outside the top-64 DB
+    /// tag competition (e.g. `nsfw`, `nude`, `topless`, `lingerie`, `suggestive`, `ecchi`).
+    #[serde(default = "default_reserved_tags")]
+    pub reserved_tags: Vec<String>,
     /// Optional global override replacing the active profile's free VRAM floor (MiB).
     pub required_free_vram_mib: Option<u32>,
     /// Emergency free VRAM floor (MiB) triggering immediate preemption.
@@ -719,7 +931,12 @@ pub struct AiGpuConfig {
     pub preemption_backoff_secs: u64,
     /// Grace period in seconds between `SIGTERM` and `SIGKILL` when stopping `llama-server`.
     pub shutdown_grace_secs: u64,
-    /// Named VLM profiles ready for selection.
+    /// Named VLM profiles ready for selection (accepts both `[[ai_gpu.profiles]]` and legacy
+    /// `[ai_gpu.profiles.<id>]` TOML forms).
+    #[serde(
+        serialize_with = "serialize_profiles",
+        deserialize_with = "deserialize_profiles"
+    )]
     pub profiles: BTreeMap<String, VlmProfile>,
 }
 
@@ -735,6 +952,7 @@ impl Default for AiGpuConfig {
             remote_api_key_env: None,
             remote_api_key_file: None,
             tagging_instructions: None,
+            reserved_tags: default_reserved_tags(),
             required_free_vram_mib: None,
             emergency_floor_vram_mib: 550,
             max_gpu_util_avg_pct: 48,
@@ -773,6 +991,48 @@ impl AiGpuConfig {
                 format!("unknown profile `{}`", self.active_profile),
             )
         })
+    }
+
+    /// Returns the effective remote endpoint when the active profile has `kind = "remote"`
+    /// (or falls back to legacy top-level `ai_gpu.remote_base_url` if set).
+    #[must_use]
+    pub fn effective_remote_profile(&self) -> Option<ResolvedRemoteProfile> {
+        if let Ok(profile) = self.active_vlm_profile()
+            && profile.kind == VlmProfileKind::Remote
+            && let Some(ref url) = profile.base_url
+            && !url.trim().is_empty()
+        {
+            let model = (!profile.model_id.trim().is_empty()).then(|| profile.model_id.clone());
+            return Some(ResolvedRemoteProfile {
+                profile_id: self.active_profile.clone(),
+                label: profile.display_label(&self.active_profile),
+                base_url: url.trim().to_owned(),
+                model,
+                api_key_env: profile.api_key_env.clone(),
+                api_key_file: profile.api_key_file.clone(),
+                timeout_secs: profile.request_timeout_secs,
+            });
+        }
+        if let Some(ref url) = self.remote_base_url
+            && !url.trim().is_empty()
+        {
+            let timeout_secs = self
+                .active_vlm_profile()
+                .map_or(60, |p| p.request_timeout_secs);
+            return Some(ResolvedRemoteProfile {
+                profile_id: self.active_profile.clone(),
+                label: self
+                    .remote_model
+                    .clone()
+                    .unwrap_or_else(|| "remote".to_owned()),
+                base_url: url.trim().to_owned(),
+                model: self.remote_model.clone(),
+                api_key_env: self.remote_api_key_env.clone(),
+                api_key_file: self.remote_api_key_file.clone(),
+                timeout_secs,
+            });
+        }
+        None
     }
 
     /// Returns the effective minimum free VRAM (MiB) required before spawning the VLM.
@@ -896,65 +1156,85 @@ impl AiGpuConfig {
     fn validate_profile(&self, name: &str, profile: &VlmProfile) -> Result<(), ProtocolError> {
         let prefix = format!("ai_gpu.profiles.{name}");
         validate_slug(&prefix, name)?;
-        require_non_empty(&format!("{prefix}.model_id"), &profile.model_id)?;
-        require_non_empty(&format!("{prefix}.quantization"), &profile.quantization)?;
-        require_non_empty(
-            &format!("{prefix}.mmproj_quantization"),
-            &profile.mmproj_quantization,
-        )?;
-        require_non_empty(&format!("{prefix}.cache_type_k"), &profile.cache_type_k)?;
-        require_non_empty(&format!("{prefix}.cache_type_v"), &profile.cache_type_v)?;
-        if profile.ctx_size < 256 {
-            return Err(ProtocolError::validation(
-                format!("{prefix}.ctx_size"),
-                "must be at least 256",
-            ));
-        }
-        if profile.parallel == 0 {
-            return Err(ProtocolError::validation(
-                format!("{prefix}.parallel"),
-                "must be at least 1",
-            ));
-        }
-        if profile.required_free_vram_mib <= self.emergency_floor_vram_mib {
-            return Err(ProtocolError::validation(
-                format!("{prefix}.required_free_vram_mib"),
-                "must exceed ai_gpu.emergency_floor_vram_mib",
-            ));
-        }
-        if let Some(mode) = &profile.reasoning_mode
-            && !matches!(mode.as_str(), "off" | "on" | "auto")
-        {
-            return Err(ProtocolError::validation(
-                format!("{prefix}.reasoning_mode"),
-                "must be one of `off`, `on`, or `auto`",
-            ));
-        }
-        if let Some(max_tokens) = profile.image_max_tokens
-            && max_tokens < 64
-        {
-            return Err(ProtocolError::validation(
-                format!("{prefix}.image_max_tokens"),
-                "must be at least 64",
-            ));
-        }
-        if profile.startup_timeout_secs < 5 {
-            return Err(ProtocolError::validation(
-                format!("{prefix}.startup_timeout_secs"),
-                "must be at least 5",
-            ));
-        }
         if profile.request_timeout_secs < 5 {
             return Err(ProtocolError::validation(
                 format!("{prefix}.request_timeout_secs"),
                 "must be at least 5",
             ));
         }
-        if let Some(path) = &profile.model_path_override {
-            require_non_empty_path(&format!("{prefix}.model_path_override"), path)?;
-        }
-        if let Some(path) = &profile.mmproj_path_override {
-            require_non_empty_path(&format!("{prefix}.mmproj_path_override"), path)?;
+
+        match profile.kind {
+            VlmProfileKind::Remote => {
+                let raw_url = profile.base_url.as_deref().map_or("", str::trim);
+                if raw_url.is_empty()
+                    || !(raw_url.starts_with("https://") || raw_url.starts_with("http://"))
+                    || raw_url.chars().any(char::is_whitespace)
+                {
+                    return Err(ProtocolError::validation(
+                        format!("{prefix}.base_url"),
+                        "remote profile must define a valid http:// or https:// base_url without whitespace",
+                    ));
+                }
+                if let Some(path) = &profile.api_key_file {
+                    require_non_empty_path(&format!("{prefix}.api_key_file"), path)?;
+                }
+            }
+            VlmProfileKind::Local => {
+                require_non_empty(&format!("{prefix}.model_id"), &profile.model_id)?;
+                require_non_empty(&format!("{prefix}.quantization"), &profile.quantization)?;
+                require_non_empty(
+                    &format!("{prefix}.mmproj_quantization"),
+                    &profile.mmproj_quantization,
+                )?;
+                require_non_empty(&format!("{prefix}.cache_type_k"), &profile.cache_type_k)?;
+                require_non_empty(&format!("{prefix}.cache_type_v"), &profile.cache_type_v)?;
+                if profile.ctx_size < 256 {
+                    return Err(ProtocolError::validation(
+                        format!("{prefix}.ctx_size"),
+                        "must be at least 256",
+                    ));
+                }
+                if profile.parallel == 0 {
+                    return Err(ProtocolError::validation(
+                        format!("{prefix}.parallel"),
+                        "must be at least 1",
+                    ));
+                }
+                if profile.required_free_vram_mib <= self.emergency_floor_vram_mib {
+                    return Err(ProtocolError::validation(
+                        format!("{prefix}.required_free_vram_mib"),
+                        "must exceed ai_gpu.emergency_floor_vram_mib",
+                    ));
+                }
+                if let Some(mode) = &profile.reasoning_mode
+                    && !matches!(mode.as_str(), "off" | "on" | "auto")
+                {
+                    return Err(ProtocolError::validation(
+                        format!("{prefix}.reasoning_mode"),
+                        "must be one of `off`, `on`, or `auto`",
+                    ));
+                }
+                if let Some(max_tokens) = profile.image_max_tokens
+                    && max_tokens < 64
+                {
+                    return Err(ProtocolError::validation(
+                        format!("{prefix}.image_max_tokens"),
+                        "must be at least 64",
+                    ));
+                }
+                if profile.startup_timeout_secs < 5 {
+                    return Err(ProtocolError::validation(
+                        format!("{prefix}.startup_timeout_secs"),
+                        "must be at least 5",
+                    ));
+                }
+                if let Some(path) = &profile.model_path_override {
+                    require_non_empty_path(&format!("{prefix}.model_path_override"), path)?;
+                }
+                if let Some(path) = &profile.mmproj_path_override {
+                    require_non_empty_path(&format!("{prefix}.mmproj_path_override"), path)?;
+                }
+            }
         }
         Ok(())
     }

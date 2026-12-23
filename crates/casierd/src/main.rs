@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use casier_protocol::config::default_config_path;
-use casierd::{load_and_expand_config, run_daemon};
+use casierd::{load_raw_config, run_daemon_with_config_path};
 use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
@@ -17,7 +17,7 @@ async fn main() -> ExitCode {
         }
     };
 
-    let config = match load_and_expand_config(&config_path) {
+    let config = match load_raw_config(&config_path) {
         Ok(cfg) => cfg,
         Err(err) => {
             eprintln!("casierd: {err}");
@@ -27,7 +27,7 @@ async fn main() -> ExitCode {
 
     init_tracing(&config.general.log_level);
 
-    if let Err(err) = run_daemon(config).await {
+    if let Err(err) = run_daemon_with_config_path(config, Some(config_path)).await {
         tracing::error!(error = %err, "casierd exited with error");
         eprintln!("casierd: {err}");
         return ExitCode::FAILURE;

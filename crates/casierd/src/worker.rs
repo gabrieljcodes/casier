@@ -40,8 +40,9 @@ pub fn spawn_background_workers(
     state: &AppState,
     shutdown: watch::Receiver<bool>,
 ) -> Vec<JoinHandle<()>> {
-    let watch_cfg = WatchConfig::from_casier_config(&state.config);
-    ensure_watched_dirs(&watch_cfg, &state.config.paths.quarantine_dir);
+    let cfg = state.config();
+    let watch_cfg = WatchConfig::from_casier_config(&cfg);
+    ensure_watched_dirs(&watch_cfg, &cfg.paths.quarantine_dir);
 
     let (downloads_started, downloads_handle) =
         spawn_downloads_worker(state.clone(), &watch_cfg, shutdown.clone());
@@ -171,7 +172,7 @@ fn spawn_downloads_worker(
 
 async fn ingest_stabilized_file(state: &AppState, path: PathBuf) {
     let db = state.db.clone();
-    let config = state.config.clone();
+    let config = state.config();
     let guard = state.guard.clone();
     let path_for_log = path.clone();
 
@@ -593,7 +594,7 @@ async fn execute_cpu_extract(
     let ext = file.ext.as_deref().unwrap_or("");
     let content = state
         .extractor
-        .extract_file(&path, &blake3, mime, ext, &state.config)
+        .extract_file(&path, &blake3, mime, ext, &state.config())
         .await?;
 
     let thumb_key = content.thumb_key;
@@ -631,7 +632,8 @@ async fn execute_cpu_ocr(
     state: &AppState,
     item_id: Uuid,
 ) -> casier_core::CoreResult<Option<ItemStatus>> {
-    if !state.config.ai_cpu.ocr.enabled {
+    let cfg = state.config();
+    if !cfg.ai_cpu.ocr.enabled {
         return Ok(None);
     }
 
@@ -643,7 +645,7 @@ async fn execute_cpu_ocr(
         return Ok(Some(item.status));
     }
 
-    let timeout = Duration::from_secs(state.config.ai_cpu.subprocess_timeout_secs.max(1));
+    let timeout = Duration::from_secs(state.config().ai_cpu.subprocess_timeout_secs.max(1));
     let images = load_visual_images(
         &path,
         file.mime_type.as_deref().unwrap_or(""),
@@ -658,7 +660,7 @@ async fn execute_cpu_ocr(
 
     let ocr_text = state
         .extractor
-        .run_ocr_for_images(&images, &state.config)
+        .run_ocr_for_images(&images, &state.config())
         .await?;
     let trimmed = ocr_text.trim().to_owned();
     if trimmed.is_empty() {
@@ -770,7 +772,7 @@ async fn embed_visuals_for_item(
     if !path.is_file() {
         return Ok(());
     }
-    let timeout = Duration::from_secs(state.config.ai_cpu.subprocess_timeout_secs.max(1));
+    let timeout = Duration::from_secs(state.config().ai_cpu.subprocess_timeout_secs.max(1));
     let images = load_visual_images(
         &path,
         file.mime_type.as_deref().unwrap_or(""),
@@ -923,7 +925,7 @@ fn merge_ocr_text(existing_body: &str, ocr_text: &str) -> String {
 }
 
 fn run_idle_unload_sweep(state: &AppState) {
-    let idle_secs = state.config.ai_cpu.idle_unload_secs;
+    let idle_secs = state.config().ai_cpu.idle_unload_secs;
     if idle_secs == 0 {
         return;
     }
@@ -934,10 +936,10 @@ fn run_idle_unload_sweep(state: &AppState) {
 
 fn spawn_reminder_worker(state: AppState, mut shutdown: watch::Receiver<bool>) -> JoinHandle<()> {
     tokio::spawn(async move {
-        if !state.config.inbox.notifications_enabled {
+        if !state.config().inbox.notifications_enabled {
             return;
         }
-        let poll_secs = state.config.inbox.reminder_poll_secs.max(1);
+        let poll_secs = state.config().inbox.reminder_poll_secs.max(1);
         let mut tick = interval(Duration::from_secs(poll_secs));
         tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
@@ -962,7 +964,7 @@ fn spawn_reminder_worker(state: AppState, mut shutdown: watch::Receiver<bool>) -
 /// preventing duplicate notifications across restarts while safely retrying after
 /// headless/no-D-Bus [`NotifyOutcome::Unavailable`] responses.
 pub async fn process_due_reminders(state: &AppState) -> usize {
-    if !state.config.inbox.notifications_enabled {
+    if !state.config().inbox.notifications_enabled {
         return 0;
     }
 
@@ -1026,7 +1028,7 @@ pub async fn process_due_reminders(state: &AppState) -> usize {
 
 async fn run_cooling_pass(state: &AppState) {
     let db = state.db.clone();
-    let config = state.config.clone();
+    let config = state.config();
     let guard = state.guard.clone();
     let now_secs = now_unix_secs();
 
@@ -1061,9 +1063,10 @@ async fn run_cooling_pass(state: &AppState) {
 }
 
 async fn run_recents_gc(state: &AppState) {
-    let recent_dir = state.config.paths.recent_symlinks_dir.clone();
-    let ttl_days = state.config.organizer.recent_ttl_days;
-    let max_symlinks = state.config.organizer.recent_max_symlinks;
+    let cfg = state.config();
+    let recent_dir = cfg.paths.recent_symlinks_dir.clone();
+    let ttl_days = cfg.organizer.recent_ttl_days;
+    let max_symlinks = cfg.organizer.recent_max_symlinks;
     let guard = state.guard.clone();
     let now_secs = now_unix_secs();
 

@@ -1211,8 +1211,8 @@ async fn gpu_mid_batch_preemption_requeues_with_zero_net_attempts() {
         .with_gpu_probe(probe)
         .with_vlm_backend_override(backend);
     let (listener, _uds_guard) =
-        bind_uds_exclusively(&state.config.server.uds_path).expect("bind uds");
-    let sock_path = state.config.server.uds_path.clone();
+        bind_uds_exclusively(&state.config().server.uds_path).expect("bind uds");
+    let sock_path = state.config().server.uds_path.clone();
     let router = build_router(state.clone());
     let mut serve_shutdown = state.shutdown_rx.clone();
     let server = tokio::spawn(async move {
@@ -2089,6 +2089,221 @@ async fn m6_meta_views_sidecars_and_keepalive_client_work_over_uds() {
         client.idle_connections().await >= 1,
         "keep-alive pool should retain idle UDS connection after GET burst"
     );
+
+    let _ = shutdown_tx.send(true);
+    let _ = server.await;
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn config_api_redacts_api_keys_hotswaps_local_remote_and_retriages_safely() {
+    use std::os::unix::fs::PermissionsExt;
+
+    use casier_client::CasierClient;
+    use casier_protocol::api::{
+        PatchConfigRequest, RetriageRequest, UpsertProfileRequest,
+    };
+    use casier_protocol::config::VlmProfileKind;
+    use casier_protocol::domain::{FileEntry, JobKind, TagSource};
+
+    let tmp = TempDir::new().expect("tempdir");
+    let cfg_path = tmp.path().join("config.toml");
+    let cfg = test_config(tmp.path());
+    let sock_path = cfg.server.uds_path.clone();
+    let (mut state, shutdown_tx) = test_state(cfg.clone(), None);
+    state = state.with_config_file(cfg_path.clone(), cfg);
+
+    // Seed 2 images in references-visual: one normal (with user + vlm tags) and one pinned.
+    let img_normal = uuid::Uuid::now_v7();
+    let img_pinned = uuid::Uuid::now_v7();
+    {
+        let db = state.db.lock().expect("lock db");
+        let conn = db.conn();
+        for (id, pinned, ts) in [(img_normal, false, 100), (img_pinned, true, 101)] {
+            item_repo::insert(
+                conn,
+                &Item {
+                    id,
+                    kind: ItemKind::File,
+                    status: ItemStatus::Archived,
+                    title: format!("img-{id}.png"),
+                    summary: "old summary".to_owned(),
+                    body_text: String::new(),
+                    origin_url: None,
+                    referrer_url: None,
+                    origin_domain: None,
+                    category_slug: Some("references-visual".to_owned()),
+                    ai_confidence: Some(0.85),
+                    pinned,
+                    mirror_md_path: None,
+                    metadata_json: serde_json::json!({}),
+                    created_at: ts,
+                    updated_at: ts,
+                },
+            )
+            .expect("insert image");
+            file_repo::upsert(
+                conn,
+                &FileEntry {
+                    item_id: id,
+                    group_id: None,
+                    is_sidecar_of: None,
+                    original_filename: format!("img-{id}.png"),
+                    suggested_filename: None,
+                    current_path: format!("/tmp/lib/{id}.png"),
+                    recent_symlink_path: None,
+                    mirror_md_path: None,
+                    mime_type: Some("image/png".to_owned()),
+                    ext: Some("png".to_owned()),
+                    size_bytes: 512,
+                    blake3: None,
+                    phash: None,
+                    dev_id: None,
+                    inode: None,
+                    thumb_key: None,
+                    cooling_until: None,
+                    archived_at: Some(ts),
+                },
+            )
+            .expect("upsert file");
+        }
+        casier_core::db::repos::tags::attach(conn, img_normal, "my-user-tag", TagSource::User)
+            .expect("attach user tag");
+        casier_core::db::repos::tags::attach(conn, img_normal, "stale-vlm-tag", TagSource::Vlm)
+            .expect("attach vlm tag");
+    }
+
+    let (listener, _uds_guard) = bind_uds_exclusively(&sock_path).expect("bind uds");
+    let app = build_router(state.clone());
+    let mut rx = shutdown_tx.subscribe();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app)
+            .with_graceful_shutdown(async move {
+                let _ = rx.changed().await;
+            })
+            .await;
+    });
+
+    let client = CasierClient::new(&sock_path);
+    let secret = "sk-super-secret-do-not-leak-12345";
+
+    // 1. Create a remote profile with a write-only raw API key -> saved 0600, redacted in response!
+    let created = client
+        .create_profile(&UpsertProfileRequest {
+            id: "nemochonk-95b".to_owned(),
+            label: "Nemochonk 95B".to_owned(),
+            kind: VlmProfileKind::Remote,
+            model: "nemochonk-nano-95b".to_owned(),
+            base_url: Some("https://llama.example.com".to_owned()),
+            api_key: Some(secret.to_owned()),
+            api_key_env: None,
+            api_key_file: None,
+            model_path: None,
+            mmproj_path: None,
+            context_size: None,
+            gpu_layers: None,
+            required_free_vram_mib: None,
+            kv_cache_type: None,
+            flash_attn: None,
+            timeout_secs: Some(45),
+            activate: true,
+        })
+        .await
+        .expect("create remote profile");
+
+    let serialized_resp = serde_json::to_string(&created).expect("serialize config resp");
+    assert!(
+        !serialized_resp.contains(secret),
+        "GET/POST /v1/config MUST NEVER expose raw API keys!"
+    );
+    assert_eq!(created.active_profile, "nemochonk-95b");
+    let remote_dto = created
+        .profiles
+        .iter()
+        .find(|p| p.id == "nemochonk-95b")
+        .expect("remote profile present");
+    assert!(remote_dto.has_api_key);
+    let key_file = std::path::PathBuf::from(remote_dto.api_key_file.as_ref().expect("key path"));
+    let mode = fs::metadata(&key_file)
+        .expect("key metadata")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode, 0o600, "saved profile key file must have chmod 0600");
+
+    // 2. Hot-swap active profile back to local `fast` and toggle dry_run -> persisted to config.toml!
+    let swapped = client
+        .patch_config(&PatchConfigRequest {
+            active_profile: Some("fast".to_owned()),
+            dry_run: Some(true),
+            reserved_tags: Some(vec!["nsfw".to_owned(), "nude".to_owned()]),
+            ..PatchConfigRequest::default()
+        })
+        .await
+        .expect("patch config hot-swap");
+    assert_eq!(swapped.active_profile, "fast");
+    assert!(swapped.dry_run);
+    assert_eq!(swapped.reserved_tags, vec!["nsfw", "nude"]);
+    assert!(cfg_path.is_file(), "atomic config.toml write must succeed");
+    assert_eq!(state.snapshot_gpu_telemetry().active_profile, "fast");
+
+    // 3. Cannot delete currently active profile; CAN delete inactive remote profile.
+    assert!(client.delete_profile("fast").await.is_err());
+    let after_del = client
+        .delete_profile("nemochonk-95b")
+        .await
+        .expect("delete inactive profile");
+    assert!(!after_del.profiles.iter().any(|p| p.id == "nemochonk-95b"));
+
+    // 4. POST /v1/retriage enqueues ONLY gpu_vlm for non-pinned image and skips pinned!
+    let retriage = client
+        .retriage(&RetriageRequest {
+            category: Some("references-visual".to_owned()),
+            limit: Some(10),
+        })
+        .await
+        .expect("POST /v1/retriage");
+    assert_eq!(retriage.enqueued, 1);
+    assert_eq!(retriage.skipped_pinned, 1);
+    assert_eq!(retriage.item_ids, vec![img_normal]);
+
+    // Verify ONLY a gpu_vlm job was created (zero Tier 1 CPU jobs).
+    {
+        let db = state.db.lock().expect("lock db");
+        let kinds: Vec<String> = db
+            .conn()
+            .prepare("SELECT kind FROM jobs WHERE item_id = ?1")
+            .unwrap()
+            .query_map([img_normal.to_string()], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(kinds, vec![JobKind::GpuVlm.as_str().to_owned()]);
+
+        // Verify persist_vlm_triage preserves user tag while replacing stale VLM tag!
+        drop(db);
+        let mut db_mut = state.db.lock().expect("lock db");
+        let cfg_now = state.config();
+        let detail = casier_core::fs::pipeline::OrganizerService::persist_vlm_triage(
+            &mut db_mut,
+            &cfg_now,
+            img_normal,
+            "references-visual",
+            None,
+            "new summary",
+            &["nsfw".to_owned(), "portrait".to_owned()],
+            0.92,
+            200,
+        )
+        .expect("persist retriage");
+        let slugs: Vec<&str> = detail.tags.iter().map(|t| t.slug.as_str()).collect();
+        assert!(slugs.contains(&"my-user-tag"), "user tag must be preserved");
+        assert!(slugs.contains(&"nsfw"), "new VLM tag must be attached");
+        assert!(
+            !slugs.contains(&"stale-vlm-tag"),
+            "stale automated VLM tag must be replaced on retriage"
+        );
+    }
 
     let _ = shutdown_tx.send(true);
     let _ = server.await;

@@ -7,6 +7,7 @@ use std::str::FromStr;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::config::VlmProfileKind;
 use crate::domain::{
     EventEntry, FileEntry, GpuState, Item, ItemKind, ItemRelation, ItemStatus, ItemVectorMeta,
     JobKind, JobStatus, LedgerOp, LedgerOpKind, RelationKind, SearchMode, TagAssignment,
@@ -847,6 +848,13 @@ pub enum SseEvent {
         /// Count of reverted operations.
         reverted_ops: usize,
     },
+    /// Runtime configuration or active VLM profile changed via `/v1/config*`.
+    ConfigUpdated {
+        /// Newly active VLM profile slug.
+        active_profile: String,
+        /// Current `dry_run` flag.
+        dry_run: bool,
+    },
     /// Periodic keep-alive tick.
     Heartbeat {
         /// Unix epoch timestamp in seconds.
@@ -1029,4 +1037,225 @@ pub struct ThunarActionResult {
     /// Resulting XML preview populated when `dry_run` is `true`.
     #[serde(default)]
     pub xml_preview: Option<String>,
+}
+
+/// Redacted VLM profile view returned by `GET /v1/config` (never exposes raw API keys).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProfileSummaryDto {
+    /// Unique profile slug.
+    pub id: String,
+    /// Human-readable label.
+    pub label: String,
+    /// Backend kind (`local` or `remote`).
+    pub kind: VlmProfileKind,
+    /// Model ID (`Qwen3-VL-4B`, `nemochonk-nano-95b`, etc.).
+    pub model: String,
+    /// Remote base URL when `kind == Remote`.
+    #[serde(default)]
+    pub base_url: Option<String>,
+    /// Environment variable name holding API key, if configured.
+    #[serde(default)]
+    pub api_key_env: Option<String>,
+    /// Path to `0600` API key file, if configured.
+    #[serde(default)]
+    pub api_key_file: Option<String>,
+    /// `true` when an API key is configured via file or environment variable (secret itself is NEVER returned).
+    pub has_api_key: bool,
+    /// Optional local GGUF path.
+    #[serde(default)]
+    pub model_path: Option<String>,
+    /// Optional local `mmproj` GGUF path.
+    #[serde(default)]
+    pub mmproj_path: Option<String>,
+    /// Local context size (`-c`).
+    pub context_size: u32,
+    /// Local GPU layers (`-ngl`).
+    pub gpu_layers: u32,
+    /// Minimum free VRAM (MiB) required for local launch.
+    pub required_free_vram_mib: u32,
+    /// Local KV cache quantization (`q8_0`, `f16`, etc.).
+    pub kv_cache_type: String,
+    /// Whether flash attention (`-fa`) is enabled locally.
+    pub flash_attn: bool,
+    /// Request timeout in seconds.
+    pub timeout_secs: u64,
+}
+
+/// Redacted runtime configuration snapshot returned by `GET /v1/config`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfigResponse {
+    /// Whether `dry_run` simulation mode is active.
+    pub dry_run: bool,
+    /// Cooling period in seconds before moving classified items.
+    pub cooling_period_secs: u64,
+    /// Resolved watched downloads directory.
+    pub downloads_dir: String,
+    /// Resolved organized library directory.
+    pub library_dir: String,
+    /// Active semantic categories summary.
+    pub categories: Vec<CategoryMeta>,
+    /// Currently active VLM profile slug.
+    pub active_profile: String,
+    /// Registered local and remote VLM profiles (with API keys redacted).
+    pub profiles: Vec<ProfileSummaryDto>,
+    /// Optional archival tagging instructions appended to the VLM prompt.
+    #[serde(default)]
+    pub tagging_instructions: Option<String>,
+    /// Reserved canonical English tags always included in VLM prompts.
+    #[serde(default)]
+    pub reserved_tags: Vec<String>,
+    /// Local `llama-server` idle unload timeout in seconds.
+    pub idle_shutdown_secs: u64,
+    /// Optional global free VRAM floor override (MiB).
+    #[serde(default)]
+    pub required_free_vram_mib: Option<u32>,
+    /// Moving-average GPU utilization ceiling (`1..=100`).
+    pub max_gpu_util_avg_pct: u8,
+    /// Emergency VRAM floor triggering immediate preemption (MiB).
+    pub emergency_floor_vram_mib: u32,
+}
+
+/// Partial update payload accepted by `PATCH /v1/config`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PatchConfigRequest {
+    /// Switch active VLM profile in runtime (with automatic local/remote hot-swap).
+    #[serde(default)]
+    pub active_profile: Option<String>,
+    /// Toggle `general.dry_run`.
+    #[serde(default)]
+    pub dry_run: Option<bool>,
+    /// Update `organizer.cooling_period_secs`.
+    #[serde(default)]
+    pub cooling_period_secs: Option<u64>,
+    /// Update `ai_gpu.tagging_instructions` (empty string clears it).
+    #[serde(default)]
+    pub tagging_instructions: Option<String>,
+    /// Replace `ai_gpu.reserved_tags`.
+    #[serde(default)]
+    pub reserved_tags: Option<Vec<String>>,
+    /// Update `ai_gpu.idle_shutdown_secs`.
+    #[serde(default)]
+    pub idle_shutdown_secs: Option<u64>,
+    /// Update `ai_gpu.required_free_vram_mib` (`Some(0)` clears override; `Some(n)` sets override).
+    #[serde(default)]
+    pub required_free_vram_mib: Option<u32>,
+    /// Update `ai_gpu.max_gpu_util_avg_pct`.
+    #[serde(default)]
+    pub max_gpu_util_avg_pct: Option<u8>,
+    /// Update `ai_gpu.emergency_floor_vram_mib`.
+    #[serde(default)]
+    pub emergency_floor_vram_mib: Option<u32>,
+}
+
+/// Create/update payload for `POST /v1/config/profiles` and `PUT /v1/config/profiles/{id}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpsertProfileRequest {
+    /// Unique slug identifier (e.g. `"nemochonk-95b"` or `"local-4b"`).
+    pub id: String,
+    /// Human-readable label.
+    pub label: String,
+    /// Backend kind (`local` or `remote`).
+    pub kind: VlmProfileKind,
+    /// Model ID (`"Qwen3-VL-4B"` or remote model name).
+    #[serde(default)]
+    pub model: String,
+    /// Remote `OpenAI` base URL when `kind == Remote`.
+    #[serde(default)]
+    pub base_url: Option<String>,
+    /// Optional write-only raw API key (saved exclusively to `~/.config/casier/keys/<id>` with mode `0600`).
+    #[serde(default)]
+    pub api_key: Option<String>,
+    /// Optional environment variable name holding the API key.
+    #[serde(default)]
+    pub api_key_env: Option<String>,
+    /// Optional existing API key file path.
+    #[serde(default)]
+    pub api_key_file: Option<String>,
+    /// Optional local GGUF model path.
+    #[serde(default)]
+    pub model_path: Option<String>,
+    /// Optional local `mmproj` path.
+    #[serde(default)]
+    pub mmproj_path: Option<String>,
+    /// Local context size (`-c`).
+    #[serde(default)]
+    pub context_size: Option<u32>,
+    /// Local GPU layers (`-ngl`).
+    #[serde(default)]
+    pub gpu_layers: Option<u32>,
+    /// Minimum free VRAM (MiB) for local launch.
+    #[serde(default)]
+    pub required_free_vram_mib: Option<u32>,
+    /// Local KV cache quantization (`q8_0`, `f16`, ...).
+    #[serde(default)]
+    pub kv_cache_type: Option<String>,
+    /// Flash attention toggle for local profiles.
+    #[serde(default)]
+    pub flash_attn: Option<bool>,
+    /// Request timeout in seconds.
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
+    /// When `true`, immediately activates this profile after saving.
+    #[serde(default)]
+    pub activate: bool,
+}
+
+/// Request payload for `POST /v1/config/profiles/test` (live `/v1/models` connectivity probe).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TestProfileRequest {
+    /// Optional existing profile ID to pull saved `base_url` / `api_key_file` from.
+    #[serde(default)]
+    pub profile_id: Option<String>,
+    /// Remote base URL to probe (overrides `profile_id` when non-empty).
+    #[serde(default)]
+    pub base_url: Option<String>,
+    /// Optional write-only raw API key to test before saving.
+    #[serde(default)]
+    pub api_key: Option<String>,
+    /// Optional API key env var name.
+    #[serde(default)]
+    pub api_key_env: Option<String>,
+    /// Optional API key file path.
+    #[serde(default)]
+    pub api_key_file: Option<String>,
+}
+
+/// Response payload from `POST /v1/config/profiles/test`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TestProfileResponse {
+    /// `true` if `/v1/models` returned HTTP 2xx.
+    pub ok: bool,
+    /// HTTP status code received, if a response arrived.
+    #[serde(default)]
+    pub status_code: Option<u16>,
+    /// Model IDs reported by `/v1/models`.
+    #[serde(default)]
+    pub models: Vec<String>,
+    /// Round-trip latency in milliseconds.
+    pub latency_ms: u64,
+    /// Concise status/error summary (never contains API keys).
+    pub message: String,
+}
+
+/// Request payload for `POST /v1/retriage` (`casier retriage`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RetriageRequest {
+    /// Optional category slug filter (e.g. `"references-visual"`).
+    #[serde(default)]
+    pub category: Option<String>,
+    /// Maximum number of non-pinned images to re-enqueue for `gpu_vlm` (default 50, max 500).
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+/// Response payload for `POST /v1/retriage`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RetriageResponse {
+    /// Number of `gpu_vlm` jobs enqueued.
+    pub enqueued: usize,
+    /// Number of matching items skipped because `pinned = 1`.
+    pub skipped_pinned: usize,
+    /// Item UUIDs enqueued for VLM re-triage.
+    #[serde(default)]
+    pub item_ids: Vec<Uuid>,
 }

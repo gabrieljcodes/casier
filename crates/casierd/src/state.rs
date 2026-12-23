@@ -174,8 +174,14 @@ impl OwnedLlamaSupervisor {
 /// Shared runtime state passed to Axum route handlers and background workers.
 #[derive(Clone)]
 pub struct AppState {
-    /// Validated configuration with expanded filesystem paths.
-    pub config: Arc<CasierConfig>,
+    /// Hot-swappable validated configuration with expanded filesystem paths.
+    pub config_store: Arc<RwLock<Arc<CasierConfig>>>,
+    /// Unexpanded configuration mirror used for clean atomic TOML persistence (preserving `~`).
+    pub disk_config_store: Arc<RwLock<CasierConfig>>,
+    /// Optional path to `config.toml` for atomic persistence via `/v1/config*`.
+    pub config_path: Option<PathBuf>,
+    /// Serializes config updates and atomic TOML writes.
+    pub config_write_lock: Arc<AsyncMutex<()>>,
     /// SQLite handle guarded by a synchronous `Mutex`; always accessed inside `spawn_blocking`.
     pub db: Arc<Mutex<Database>>,
     /// Shared guard suppressing watcher feedback loops on daemon-initiated FS writes.
@@ -256,8 +262,12 @@ impl AppState {
             child_pid: None,
             preemptions: 0,
         }));
+        let disk_cfg = (*config).clone();
         Self {
-            config,
+            config_store: Arc::new(RwLock::new(config)),
+            disk_config_store: Arc::new(RwLock::new(disk_cfg)),
+            config_path: None,
+            config_write_lock: Arc::new(AsyncMutex::new(())),
             db,
             guard,
             events_tx,
@@ -279,6 +289,184 @@ impl AppState {
             url_fetcher: Arc::new(SafeUreqFetcher::default()),
             notifier: Arc::new(ZbusNotifier),
         }
+    }
+
+    /// Returns the latest hot-swappable expanded [`CasierConfig`].
+    #[must_use]
+    pub fn config(&self) -> Arc<CasierConfig> {
+        self.config_store
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Returns a cloned snapshot of the unexpanded disk [`CasierConfig`] for mutations.
+    #[must_use]
+    pub fn disk_config(&self) -> CasierConfig {
+        self.disk_config_store
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Attaches the on-disk `config.toml` path and raw unexpanded config for atomic persistence.
+    #[must_use]
+    pub fn with_config_file(mut self, path: PathBuf, raw_disk_config: CasierConfig) -> Self {
+        self.config_path = Some(path);
+        *self
+            .disk_config_store
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = raw_disk_config;
+        self
+    }
+
+    /// Resolves the owner-only `0700` directory used to store per-profile `0600` API keys.
+    #[must_use]
+    pub fn keys_dir(&self) -> PathBuf {
+        if let Some(ref cfg_path) = self.config_path
+            && let Some(parent) = cfg_path.parent()
+        {
+            return parent.join("keys");
+        }
+        casier_protocol::config::default_config_path()
+            .parent()
+            .map_or_else(|| PathBuf::from(".casier-keys"), |p| p.join("keys"))
+    }
+
+    /// Saves a profile's Bearer API key to `<keys_dir>/<profile_id>` with strict `0600`
+    /// permissions (never logging the secret).
+    pub fn save_profile_api_key(
+        &self,
+        profile_id: &str,
+        raw_key: &str,
+    ) -> Result<PathBuf, DaemonError> {
+        let trimmed = raw_key.trim();
+        if trimmed.is_empty() {
+            return Err(DaemonError::Config("API key cannot be empty".to_owned()));
+        }
+        let dir = self.keys_dir();
+        if !dir.exists() {
+            DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(&dir)?;
+        }
+        let target = dir.join(profile_id);
+        let tmp = dir.join(format!(".{profile_id}.tmp.{}", std::process::id()));
+        {
+            let mut f = OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&tmp)?;
+            writeln!(f, "{trimmed}")?;
+            f.sync_all()?;
+        }
+        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
+        fs::rename(&tmp, &target)?;
+        Ok(target)
+    }
+
+    /// Atomically persists `disk_cfg` to `self.config_path` (with timestamped backup) when configured.
+    fn persist_config_atomically(&self, disk_cfg: &CasierConfig) -> Result<(), DaemonError> {
+        let Some(ref path) = self.config_path else {
+            return Ok(());
+        };
+        if let Some(parent) = path.parent()
+            && !parent.exists()
+        {
+            fs::create_dir_all(parent)?;
+        }
+        if path.exists() {
+            let backup = path.with_extension(format!("toml.bak.{}", now_unix_secs()));
+            let _ = fs::copy(path, backup);
+        }
+        let serialized = disk_cfg.to_toml_string()?;
+        let tmp = path.with_extension(format!("toml.tmp.{}", std::process::id()));
+        {
+            let mut f = OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&tmp)?;
+            f.write_all(serialized.as_bytes())?;
+            f.sync_all()?;
+        }
+        fs::rename(&tmp, path)?;
+        Ok(())
+    }
+
+    /// Validates, persists atomically, and hot-swaps configuration in runtime.
+    ///
+    /// When switching from `local` to `remote` or changing local profiles, cleanly evicts the
+    /// managed `llama-server` subprocess (0 MiB VRAM) and updates `VramGate` + telemetry + SSE.
+    pub async fn apply_config_update(
+        &self,
+        next_disk_cfg: CasierConfig,
+    ) -> Result<Arc<CasierConfig>, DaemonError> {
+        let _write_guard = self.config_write_lock.lock().await;
+        next_disk_cfg.validate()?;
+        let expanded = crate::expand_config_paths(next_disk_cfg.clone())?;
+        self.persist_config_atomically(&next_disk_cfg)?;
+
+        let prev = self.config();
+        let prev_remote = prev.ai_gpu.effective_remote_profile();
+        let next_remote = expanded.ai_gpu.effective_remote_profile();
+        let profile_changed = prev.ai_gpu.active_profile != expanded.ai_gpu.active_profile
+            || prev_remote != next_remote
+            || prev.ai_gpu.active_vlm_profile().ok() != expanded.ai_gpu.active_vlm_profile().ok();
+
+        // If switching away from local llama-server (local -> remote) or changing local profile,
+        // evict the local subprocess cleanly to 0 MiB VRAM before exposing the new config.
+        let should_evict_local =
+            (prev_remote.is_none() && next_remote.is_some()) || (profile_changed && next_remote.is_none());
+        if should_evict_local {
+            self.shutdown_gpu_supervisor(Some(GpuState::Idle)).await;
+        }
+
+        let next_arc = Arc::new(expanded);
+        *self
+            .config_store
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = next_arc.clone();
+        *self
+            .disk_config_store
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = next_disk_cfg;
+
+        {
+            let mut gate = self
+                .vram_gate
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            *gate = VramGate::from_config(&next_arc.ai_gpu);
+        }
+
+        let remote_label = next_remote
+            .as_ref()
+            .map(|r| format!("remote:{}", r.label));
+        let (telemetry, _) = self.update_gpu_telemetry(|tel| {
+            tel.active_profile.clone_from(&next_arc.ai_gpu.active_profile);
+            tel.util_window_secs = next_arc.ai_gpu.gpu_util_window_secs;
+            if let Some(ref lbl) = remote_label {
+                tel.loaded_model = Some(lbl.clone());
+                tel.blocked_by_process = None;
+                tel.child_pid = None;
+            } else if profile_changed {
+                tel.loaded_model = None;
+            }
+        });
+
+        self.publish_event(SseEvent::ConfigUpdated {
+            active_profile: next_arc.ai_gpu.active_profile.clone(),
+            dry_run: next_arc.general.dry_run,
+        });
+        self.publish_event(SseEvent::GpuStateChanged { telemetry });
+        self.gpu_drain_notify.notify_one();
+
+        Ok(next_arc)
     }
 
     /// Attaches an external shutdown receiver for long-lived SSE streams.
@@ -355,12 +543,14 @@ impl AppState {
         let prev_blocked = guard.blocked_by_process.clone();
         let prev_pid = guard.child_pid;
         let prev_preemptions = guard.preemptions;
+        let prev_profile = guard.active_profile.clone();
         let prev_model = guard.loaded_model.clone();
         f(&mut guard);
         let changed = guard.state != prev_state
             || guard.blocked_by_process != prev_blocked
             || guard.child_pid != prev_pid
             || guard.preemptions != prev_preemptions
+            || guard.active_profile != prev_profile
             || guard.loaded_model != prev_model;
         (guard.clone(), changed)
     }
@@ -369,7 +559,7 @@ impl AppState {
     pub async fn shutdown_gpu_supervisor(&self, next_state: Option<GpuState>) {
         let maybe_sup = self.gpu_supervisor.lock().await.take();
         if let Some(sup) = maybe_sup {
-            let grace = Duration::from_secs(self.config.ai_gpu.shutdown_grace_secs);
+            let grace = Duration::from_secs(self.config().ai_gpu.shutdown_grace_secs);
             if let Err(err) = sup.shutdown(grace).await {
                 tracing::warn!(error = %err, "error shutting down llama-server supervisor");
             }

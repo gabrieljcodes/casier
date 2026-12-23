@@ -216,6 +216,14 @@ impl CasierClient {
         Ok(self.inner.gpu_evict().await?)
     }
 
+    /// Sends `POST /v1/retriage`.
+    pub async fn retriage(
+        &self,
+        req: &casier_protocol::RetriageRequest,
+    ) -> Result<casier_protocol::RetriageResponse, CliError> {
+        Ok(self.inner.retriage(req).await?)
+    }
+
     /// Streams Server-Sent Events from `GET /v1/events`.
     pub async fn stream_events<F>(&self, on_event: F) -> Result<(), CliError>
     where

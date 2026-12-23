@@ -19,7 +19,8 @@ use casier_core::doctor::{RealDoctorEnv, run_doctor};
 use casier_core::models::{PullProgress, PullStatus, list_model_status, pull_models};
 use casier_protocol::{
     ApiError, ErrorCode, IngestRequest, ItemStatus, ListItemsQuery, ModelStatusResponse,
-    MoveRequest, SearchQuery, SimilarFileRequest, SimilarQuery, UndoRequest, expand_path,
+    MoveRequest, RetriageRequest, SearchQuery, SimilarFileRequest, SimilarQuery, UndoRequest,
+    expand_path,
 };
 use clap::Parser;
 use http::StatusCode;
@@ -175,6 +176,14 @@ async fn run_client_command(
         }
         Command::WatchEvents => run_watch_events(client, json_output).await,
         Command::Gpu(gpu_args) => run_gpu_command(client, &gpu_args.command, json_output).await,
+        Command::Retriage(args) => {
+            let req = RetriageRequest {
+                category: args.category,
+                limit: args.limit,
+            };
+            let resp = client.retriage(&req).await?;
+            emit(&resp, json_output, format::format_retriage)
+        }
         Command::Reveal { target } => run_reveal(client, &target, json_output).await,
         Command::Config(_) | Command::Models(_) | Command::Thunar(_) | Command::Doctor => {
             unreachable!("handled above")

@@ -58,6 +58,34 @@ pub struct TriageContext {
     pub image_data_url: Option<String>,
 }
 
+/// Structured content-rating classification emitted by the VLM JSON Schema.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContentRating {
+    /// Non-adult / general-audience content.
+    #[default]
+    Safe,
+    /// Suggestive, sensual, swimwear, lingerie, or ecchi without explicit nudity.
+    Suggestive,
+    /// Nudity, topless, or clearly adult/NSFW imagery.
+    Nsfw,
+    /// Explicit adult/sexual content.
+    Explicit,
+}
+
+impl ContentRating {
+    /// Returns the canonical `snake_case` string.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Safe => "safe",
+            Self::Suggestive => "suggestive",
+            Self::Nsfw => "nsfw",
+            Self::Explicit => "explicit",
+        }
+    }
+}
+
 /// Validated, sanitized classification result returned by [`sanitize_vlm_output`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct SanitizedTriage {
@@ -67,8 +95,10 @@ pub struct SanitizedTriage {
     pub suggested_filename: Option<String>,
     /// Bounded concise summary text.
     pub summary: String,
-    /// Deduplicated canonical English `[a-z0-9-]+` tag slugs.
+    /// Deduplicated canonical English `[a-z0-9-]+` tag slugs (with content-rating tags guaranteed).
     pub tags: Vec<String>,
+    /// Structured content rating returned by constrained decoding.
+    pub content_rating: ContentRating,
     /// Finite confidence score clamped to `[0.0, 1.0]`.
     pub confidence: f32,
 }
@@ -80,6 +110,8 @@ struct RawTriage {
     suggested_stem: String,
     summary: String,
     tags: Vec<String>,
+    #[serde(default)]
+    content_rating: ContentRating,
     confidence: f64,
 }
 
@@ -121,7 +153,14 @@ pub fn build_classification_json_schema(allowed_categories: &[String]) -> Value 
     json!({
         "type": "object",
         "additionalProperties": false,
-        "required": ["category", "suggested_stem", "summary", "tags", "confidence"],
+        "required": [
+            "category",
+            "suggested_stem",
+            "summary",
+            "tags",
+            "content_rating",
+            "confidence"
+        ],
         "properties": {
             "category": {
                 "type": "string",
@@ -139,6 +178,11 @@ pub fn build_classification_json_schema(allowed_categories: &[String]) -> Value 
                 "type": "array",
                 "items": { "type": "string" },
                 "maxItems": MAX_TAGS,
+            },
+            "content_rating": {
+                "type": "string",
+                "enum": ["safe", "suggestive", "nsfw", "explicit"],
+                "description": "Objective personal-archive content rating."
             },
             "confidence": {
                 "type": "number",
@@ -205,14 +249,29 @@ pub fn sanitize_vlm_output(
 
     let mut tags = Vec::new();
     let mut seen = HashSet::new();
+
+    // Post-processing guarantee: always inject canonical English rating tags derived from
+    // the structured `content_rating` enum before filling remaining slots up to MAX_TAGS.
+    let mandatory_rating_tags: &[&str] = match parsed.content_rating {
+        ContentRating::Safe => &[],
+        ContentRating::Suggestive => &["suggestive"],
+        ContentRating::Nsfw => &["nsfw"],
+        ContentRating::Explicit => &["nsfw", "explicit"],
+    };
+    for &rating_tag in mandatory_rating_tags {
+        if seen.insert(rating_tag.to_owned()) {
+            tags.push(rating_tag.to_owned());
+        }
+    }
+
     for raw_tag in &parsed.tags {
+        if tags.len() >= MAX_TAGS {
+            break;
+        }
         if let Ok(slug) = normalize_slug(raw_tag)
             && seen.insert(slug.clone())
         {
             tags.push(slug);
-            if tags.len() >= MAX_TAGS {
-                break;
-            }
         }
     }
 
@@ -227,6 +286,7 @@ pub fn sanitize_vlm_output(
         suggested_filename,
         summary,
         tags,
+        content_rating: parsed.content_rating,
         confidence,
     })
 }
@@ -282,11 +342,32 @@ fn build_system_prompt(ctx: &TriageContext, config: &AiGpuConfig) -> String {
         }
     }
 
+    lines.push(
+        "Always classify `content_rating` objectively for personal archive filtering: `safe` (general content), `suggestive` (swimwear/lingerie/sensual/ecchi without nudity), `nsfw` (visible nudity/topless/adult content), or `explicit` (explicit sexual content)."
+            .to_owned(),
+    );
+
+    // Always inject reserved tags unconditionally OUTSIDE the top-64 DB tag competition.
+    let mut reserved_seen = HashSet::new();
+    let reserved: Vec<String> = config
+        .reserved_tags
+        .iter()
+        .filter_map(|t| normalize_slug(t).ok())
+        .filter(|slug| reserved_seen.insert(slug.clone()))
+        .collect();
+    if !reserved.is_empty() {
+        lines.push(format!(
+            "Reserved English tags (ALWAYS include when applicable): {}.",
+            reserved.join(", ")
+        ));
+    }
+
     let canonical: Vec<String> = ctx
         .canonical_tags
         .iter()
         .take(config.max_canonical_tags)
         .filter_map(|t| normalize_slug(t).ok())
+        .filter(|slug| !reserved_seen.contains(slug))
         .collect();
     if !canonical.is_empty() {
         lines.push(format!(
@@ -451,4 +532,77 @@ fn build_suggested_filename(raw_stem: &str, validated_ext: Option<&str>) -> Opti
         return None;
     }
     Some(build_safe_filename(&safe_stem, validated_ext))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn content_rating_post_processing_guarantees_nsfw_and_suggestive_tags_and_reserved_tags_prompt() {
+        let allowed = vec!["fotos-pessoas".to_owned(), "ilustracao-anime".to_owned()];
+        let schema = build_classification_json_schema(&allowed);
+        assert_eq!(
+            schema["properties"]["content_rating"]["enum"],
+            json!(["safe", "suggestive", "nsfw", "explicit"])
+        );
+
+        let raw_nsfw = r#"{
+            "category": "fotos-pessoas",
+            "suggested_stem": "mirror-portrait",
+            "summary": "Personal portrait in bedroom.",
+            "tags": ["portrait", "selfie"],
+            "content_rating": "nsfw",
+            "confidence": 0.93
+        }"#;
+        let out_nsfw = sanitize_vlm_output(raw_nsfw, "IMG_001.png", Some("png"), &allowed, true)
+            .expect("sanitize nsfw");
+        assert_eq!(out_nsfw.content_rating, ContentRating::Nsfw);
+        assert!(out_nsfw.tags.contains(&"nsfw".to_owned()));
+
+        let raw_sugg = r#"{
+            "category": "ilustracao-anime",
+            "suggested_stem": "anime-beach",
+            "summary": "Anime illustration on the beach.",
+            "tags": ["anime", "bikini"],
+            "content_rating": "suggestive",
+            "confidence": 0.91
+        }"#;
+        let out_sugg = sanitize_vlm_output(raw_sugg, "art.png", Some("png"), &allowed, true)
+            .expect("sanitize suggestive");
+        assert_eq!(out_sugg.content_rating, ContentRating::Suggestive);
+        assert!(out_sugg.tags.contains(&"suggestive".to_owned()));
+
+        let raw_expl = r#"{
+            "category": "fotos-pessoas",
+            "suggested_stem": "explicit-photo",
+            "summary": "Explicit personal photo.",
+            "tags": ["portrait"],
+            "content_rating": "explicit",
+            "confidence": 0.96
+        }"#;
+        let out_expl = sanitize_vlm_output(raw_expl, "img.png", Some("png"), &allowed, true)
+            .expect("sanitize explicit");
+        assert!(out_expl.tags.contains(&"nsfw".to_owned()));
+        assert!(out_expl.tags.contains(&"explicit".to_owned()));
+
+        // Reserved tags are ALWAYS included in system prompt outside the top-64 DB tag cap.
+        let cfg = AiGpuConfig {
+            max_canonical_tags: 2,
+            reserved_tags: vec!["nsfw".to_owned(), "nude".to_owned(), "ecchi".to_owned()],
+            ..AiGpuConfig::default()
+        };
+        let ctx = TriageContext {
+            original_filename: "img.png".to_owned(),
+            allowed_categories: allowed,
+            canonical_tags: vec!["portrait".to_owned(), "selfie".to_owned(), "extra".to_owned()],
+            ..TriageContext::default()
+        };
+        let msgs = build_triage_messages(&ctx, &cfg);
+        let sys = msgs[0]["content"].as_str().expect("system prompt");
+        assert!(sys.contains("Reserved English tags"));
+        assert!(sys.contains("nsfw, nude, ecchi"));
+        assert!(sys.contains("portrait, selfie"));
+        assert!(!sys.contains("extra"));
+    }
 }

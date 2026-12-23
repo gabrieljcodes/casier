@@ -98,6 +98,9 @@ pub enum Command {
     /// Inspect or control the Tier 2 GPU VLM scheduler.
     Gpu(GpuArgs),
 
+    /// Re-enqueue `gpu_vlm` only for existing non-pinned images (preserving Tier 1 & user tags).
+    Retriage(RetriageArgs),
+
     /// Reveal an item UUID or local path in the desktop file manager.
     Reveal {
         /// Item UUID or local file path.
@@ -147,6 +150,18 @@ pub struct SearchArgs {
     /// Maximum number of hits to return.
     #[arg(long, default_value_t = 30)]
     pub limit: usize,
+}
+
+/// Arguments for `casier retriage`.
+#[derive(Debug, Clone, Args)]
+pub struct RetriageArgs {
+    /// Optional category slug to restrict re-triage (e.g. `references-visual`).
+    #[arg(long, value_name = "SLUG")]
+    pub category: Option<String>,
+
+    /// Maximum number of non-pinned images to re-enqueue for `gpu_vlm` (default 50, max 500).
+    #[arg(long)]
+    pub limit: Option<usize>,
 }
 
 /// Arguments for `casier list`.

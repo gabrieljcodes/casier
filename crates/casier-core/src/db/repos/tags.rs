@@ -146,6 +146,38 @@ pub fn detach(conn: &Connection, item_id: Uuid, raw_slug: &str) -> CoreResult<bo
     }
 }
 
+/// Detaches all tags attached to `item_id` with a specific [`TagSource`] (e.g. clearing stale
+/// automated `TagSource::Vlm` tags before re-triaging while preserving `TagSource::User` tags).
+pub fn detach_by_source(
+    conn: &Connection,
+    item_id: Uuid,
+    source: TagSource,
+) -> CoreResult<usize> {
+    let item_id_str = item_id.to_string();
+    let mut stmt = conn.prepare(
+        "SELECT tag_id FROM item_tags WHERE item_id = ?1 AND source = ?2",
+    )?;
+    let tag_ids: Vec<i64> = stmt
+        .query_map(params![item_id_str, source.as_str()], |row| row.get(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if tag_ids.is_empty() {
+        return Ok(0);
+    }
+
+    let removed = conn.execute(
+        "DELETE FROM item_tags WHERE item_id = ?1 AND source = ?2",
+        params![item_id_str, source.as_str()],
+    )?;
+    for tag_id in tag_ids {
+        conn.execute(
+            "UPDATE tags SET usage_count = MAX(usage_count - 1, 0) WHERE id = ?1",
+            params![tag_id],
+        )?;
+    }
+    sync_item_fts(conn, &item_id_str)?;
+    Ok(removed)
+}
+
 /// Lists tags assigned to `item_id`, ordered by provenance relevance (`user` > `vlm` > `rule`
 /// > `extractor`), then usage count descending and slug ascending.
 ///

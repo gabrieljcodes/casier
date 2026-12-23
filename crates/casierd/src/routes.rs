@@ -11,7 +11,7 @@ use axum::extract::{Path as AxumPath, Query, Request, State};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use casier_core::CoreError;
 use casier_core::ai::f32_to_f16_le_bytes;
@@ -24,18 +24,22 @@ use casier_core::extract::thumb::{
 use casier_core::extract::video::extract_video_keyframes;
 use casier_core::fs::naming::validate_within_root;
 use casier_core::fs::pipeline::{IngestOptions, OrganizerService, build_item_detail};
+use casier_core::gpu::OpenAiVlmClient;
 use casier_core::inbox::{extract_url, persist_inbox_item, resolve_inbox_url};
 use casier_core::models::list_model_status;
 use casier_core::search::rrf::{
     SimilarFilter, find_similar_to_image, find_similar_with_filters, hybrid_search,
 };
 use casier_protocol::api::{
-    ApiError, CategoryMeta, DryRunResponse, ErrorCode, GpuActionResponse, InboxRequest,
-    InboxResponse, IngestRequest, IngestResponse, ItemDetail, ItemSummary, ListItemsQuery,
-    ListItemsResponse, ListView, MetaResponse, ModelStatusResponse, MoveRequest, MoveResponse,
-    PinRequest, PinResponse, SearchQuery, SearchResponse, SimilarFileRequest, SimilarQuery,
-    SseEvent, StatusResponse, TagMeta, UndoRequest, UndoResponse, ViewCounts,
+    ApiError, CategoryMeta, ConfigResponse, DryRunResponse, ErrorCode, GpuActionResponse,
+    InboxRequest, InboxResponse, IngestRequest, IngestResponse, ItemDetail, ItemSummary,
+    ListItemsQuery, ListItemsResponse, ListView, MetaResponse, ModelStatusResponse, MoveRequest,
+    MoveResponse, PatchConfigRequest, PinRequest, PinResponse, ProfileSummaryDto, RetriageRequest,
+    RetriageResponse, SearchQuery, SearchResponse, SimilarFileRequest, SimilarQuery, SseEvent,
+    StatusResponse, TagMeta, TestProfileRequest, TestProfileResponse, UndoRequest, UndoResponse,
+    UpsertProfileRequest, ViewCounts,
 };
+use casier_protocol::config::{VlmProfile, VlmProfileKind, expand_path};
 use casier_protocol::domain::{GpuState, ItemKind, ItemStatus, JobStatus, SearchMode};
 use chrono::Utc;
 use futures_util::stream::{self, Stream, StreamExt};
@@ -56,6 +60,14 @@ pub fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/v1/status", get(get_status))
         .route("/v1/meta", get(get_meta))
+        .route("/v1/config", get(get_config).patch(patch_config))
+        .route("/v1/config/profiles", post(create_profile))
+        .route("/v1/config/profiles/test", post(test_profile))
+        .route(
+            "/v1/config/profiles/{id}",
+            put(update_profile).delete(delete_profile),
+        )
+        .route("/v1/retriage", post(retriage_items))
         .route("/v1/search", get(search_items))
         .route("/v1/search/similar/{id}", post(search_similar_item))
         .route("/v1/search/similar-file", post(search_similar_file))
@@ -312,7 +324,7 @@ async fn get_status(State(state): State<AppState>) -> Result<Json<StatusResponse
 
     Ok(Json(StatusResponse {
         version: env!("CARGO_PKG_VERSION").to_owned(),
-        dry_run: state.config.general.dry_run,
+        dry_run: state.config().general.dry_run,
         uptime_secs: state.uptime_secs(),
         gpu,
         queued_jobs,
@@ -327,7 +339,7 @@ async fn get_status(State(state): State<AppState>) -> Result<Json<StatusResponse
 }
 
 async fn get_meta(State(state): State<AppState>) -> Result<Json<MetaResponse>, HttpApiError> {
-    let categories_cfg = state.config.categories.clone();
+    let categories_cfg = state.config().categories.clone();
     let (counts, cat_counts, top_tags) = run_db(&state, move |db| {
         let conn = db.conn();
         let mut counts = ViewCounts::default();
@@ -439,7 +451,7 @@ async fn search_items(
     let visual_arena = state.visual_arena.clone();
     let text_arena = state.text_arena.clone();
     let cpu_ai = state.cpu_ai.clone();
-    let visual_min_score = state.config.ai_cpu.visual_min_score;
+    let visual_min_score = state.config().ai_cpu.visual_min_score;
 
     let response = run_db(&state, move |db| {
         let visual_embedder = if matches!(query.mode, SearchMode::All | SearchMode::Visual) {
@@ -492,7 +504,7 @@ async fn search_similar_item(
 
     let visual_arena = state.visual_arena.clone();
     let text_arena = state.text_arena.clone();
-    let visual_min_score = state.config.ai_cpu.visual_min_score;
+    let visual_min_score = state.config().ai_cpu.visual_min_score;
 
     let response = run_db(&state, move |db| {
         let visual_guard = visual_arena.read().unwrap_or_else(PoisonError::into_inner);
@@ -556,7 +568,7 @@ async fn search_similar_file(
     let limit = req.limit.unwrap_or(DEFAULT_LIST_LIMIT).min(MAX_QUERY_LIMIT);
     let path = req.path;
     let visual_arena = state.visual_arena.clone();
-    let visual_min_score = state.config.ai_cpu.visual_min_score;
+    let visual_min_score = state.config().ai_cpu.visual_min_score;
 
     let response = run_db(&state, move |db| {
         let img = load_bounded_image(&path)?;
@@ -578,7 +590,7 @@ async fn search_similar_file(
 async fn get_models(
     State(state): State<AppState>,
 ) -> Result<Json<ModelStatusResponse>, HttpApiError> {
-    let config = state.config.clone();
+    let config = state.config();
     let models = tokio::task::spawn_blocking(move || list_model_status(&config, false))
         .await
         .map_err(|err| HttpApiError::internal(format!("worker task panicked: {err}")))?;
@@ -606,7 +618,7 @@ async fn get_thumb(
         ));
     }
 
-    let thumbs_root = state.config.paths.cache_dir.join("thumbs");
+    let thumbs_root = state.config().paths.cache_dir.join("thumbs");
     let candidate = thumbs_root.join(&thumb_key);
     let bytes = tokio::task::spawn_blocking(move || {
         let contained = validate_within_root(&candidate, &thumbs_root)?;
@@ -667,10 +679,11 @@ async fn get_item_preview(
         .ok_or_else(|| HttpApiError::not_found(format!("file preview for item {id} not found")))?;
 
     let current_path = std::path::PathBuf::from(&file.current_path);
+    let cfg = state.config();
     let allowed_roots = [
-        state.config.paths.library_dir.clone(),
-        state.config.paths.downloads_dir.clone(),
-        state.config.paths.quarantine_dir.clone(),
+        cfg.paths.library_dir.clone(),
+        cfg.paths.downloads_dir.clone(),
+        cfg.paths.quarantine_dir.clone(),
     ];
     let contained = allowed_roots
         .iter()
@@ -685,7 +698,7 @@ async fn get_item_preview(
 
     let mime = file.mime_type.as_deref().unwrap_or("").to_ascii_lowercase();
     let ext = file.ext.as_deref().unwrap_or("").to_ascii_lowercase();
-    let timeout = Duration::from_secs(state.config.ai_cpu.subprocess_timeout_secs.max(1));
+    let timeout = Duration::from_secs(state.config().ai_cpu.subprocess_timeout_secs.max(1));
 
     let encoded: Result<Vec<u8>, CoreError> = if mime.starts_with("video/")
         || matches!(ext.as_str(), "mp4" | "mkv" | "webm" | "mov" | "avi" | "m4v" | "mpg")
@@ -737,7 +750,7 @@ async fn read_cached_thumb_fallback(
         .filter(|k| is_safe_thumb_key(k))
         .ok_or_else(|| CoreError::NotFound("preview unavailable".to_owned()))?
         .to_owned();
-    let thumbs_root = state.config.paths.cache_dir.join("thumbs");
+    let thumbs_root = state.config().paths.cache_dir.join("thumbs");
     let candidate = thumbs_root.join(&key);
     tokio::task::spawn_blocking(move || {
         let contained = validate_within_root(&candidate, &thumbs_root)?;
@@ -780,7 +793,7 @@ async fn gpu_drain(State(state): State<AppState>) -> Json<GpuActionResponse> {
 async fn gpu_evict(State(state): State<AppState>) -> Json<GpuActionResponse> {
     state.gpu_evict_requested.store(true, Ordering::Release);
     state.gpu_drain_notify.notify_one();
-    let next_state = if state.config.ai_gpu.enabled {
+    let next_state = if state.config().ai_gpu.enabled {
         Some(GpuState::Idle)
     } else {
         Some(GpuState::Disabled)
@@ -938,7 +951,8 @@ async fn capture_inbox(
     let req = extract_json(body_res)?;
     let resolved_url = resolve_inbox_url(&req).map_err(HttpApiError::from)?;
     let extracted = if let Some(url) = resolved_url {
-        let data = extract_url(&url, state.url_fetcher.clone(), &state.config)
+        let cfg = state.config();
+        let data = extract_url(&url, state.url_fetcher.clone(), &cfg)
             .await
             .map_err(HttpApiError::from)?;
         Some((url, data))
@@ -962,7 +976,7 @@ async fn capture_inbox(
         None
     };
 
-    let config = state.config.clone();
+    let config = state.config();
     let guard = state.guard.clone();
     let text_arena = state.text_arena.clone();
     let now_utc = Utc::now();
@@ -1020,7 +1034,7 @@ async fn ingest_file(
         ));
     }
 
-    let config = state.config.clone();
+    let config = state.config();
     let guard = state.guard.clone();
     let (existed, resp) = run_db(&state, move |db| {
         let existed = files::find_by_current_path(db.conn(), &req.path)?.is_some();
@@ -1075,7 +1089,7 @@ async fn ingest_file(
 }
 
 async fn get_dry_run(State(state): State<AppState>) -> Result<Json<DryRunResponse>, HttpApiError> {
-    let config = state.config.clone();
+    let config = state.config();
     let plan = run_db(&state, move |db| {
         OrganizerService::plan_dry_run(db, &config)
     })
@@ -1095,7 +1109,7 @@ async fn move_item(
     }
 
     let feedback_embed_f16 = compute_move_feedback_embedding(&state, id).await;
-    let config = state.config.clone();
+    let config = state.config();
     let guard = state.guard.clone();
     let resp = run_db(&state, move |db| {
         OrganizerService::move_item_with_feedback_embed(
@@ -1156,7 +1170,7 @@ async fn undo_batch(
     body_res: Result<Json<UndoRequest>, JsonRejection>,
 ) -> Result<Json<UndoResponse>, HttpApiError> {
     let req = extract_json(body_res)?;
-    let config = state.config.clone();
+    let config = state.config();
     let guard = state.guard.clone();
     let (resp, updated_statuses) = run_db(&state, move |db| {
         let resp = OrganizerService::undo(db, &config, &guard, &req)?;
@@ -1240,7 +1254,486 @@ const fn sse_event_name(ev: &SseEvent) -> &'static str {
         SseEvent::GpuStateChanged { .. } => "gpu_state_changed",
         SseEvent::LedgerExecuted { .. } => "ledger_executed",
         SseEvent::LedgerUndone { .. } => "ledger_undone",
+        SseEvent::ConfigUpdated { .. } => "config_updated",
         SseEvent::Heartbeat { .. } => "heartbeat",
+    }
+}
+
+fn build_profile_summary(id: &str, prof: &VlmProfile) -> ProfileSummaryDto {
+    let env_present = prof
+        .api_key_env
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|v| std::env::var(v).ok())
+        .is_some_and(|s| !s.trim().is_empty());
+    let file_present = prof
+        .api_key_file
+        .as_ref()
+        .and_then(|p| expand_path(p).ok())
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .is_some_and(|s| !s.trim().is_empty());
+
+    ProfileSummaryDto {
+        id: id.to_owned(),
+        label: prof.display_label(id),
+        kind: prof.kind,
+        model: prof.model_id.clone(),
+        base_url: prof.base_url.clone(),
+        api_key_env: prof.api_key_env.clone(),
+        api_key_file: prof
+            .api_key_file
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned()),
+        has_api_key: env_present || file_present,
+        model_path: prof
+            .model_path_override
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned()),
+        mmproj_path: prof
+            .mmproj_path_override
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned()),
+        context_size: prof.ctx_size,
+        gpu_layers: prof.gpu_layers,
+        required_free_vram_mib: prof.required_free_vram_mib,
+        kv_cache_type: prof.cache_type_k.clone(),
+        flash_attn: prof.flash_attn,
+        timeout_secs: prof.request_timeout_secs,
+    }
+}
+
+async fn build_config_response(state: &AppState) -> Result<ConfigResponse, HttpApiError> {
+    let cfg = state.config();
+    let categories_cfg = cfg.categories.clone();
+    let category_counts = run_db(state, |db| {
+        let mut stmt = db.conn().prepare(
+            "SELECT category_slug, COUNT(*)
+             FROM items
+             WHERE category_slug IS NOT NULL
+               AND status NOT IN ('duplicate', 'missing', 'ignored')
+             GROUP BY category_slug",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })?;
+        let mut map = HashMap::new();
+        for row in rows {
+            let (slug, cnt) = row?;
+            map.insert(slug, u64::try_from(cnt).unwrap_or(0));
+        }
+        Ok(map)
+    })
+    .await?;
+
+    let categories: Vec<CategoryMeta> = categories_cfg
+        .into_iter()
+        .map(|cat| CategoryMeta {
+            count: category_counts.get(&cat.slug).copied().unwrap_or(0),
+            slug: cat.slug,
+            folder: cat.folder,
+            description: cat.description,
+        })
+        .collect();
+
+    let profiles: Vec<ProfileSummaryDto> = cfg
+        .ai_gpu
+        .profiles
+        .iter()
+        .map(|(id, prof)| build_profile_summary(id, prof))
+        .collect();
+
+    Ok(ConfigResponse {
+        dry_run: cfg.general.dry_run,
+        cooling_period_secs: cfg.organizer.cooling_period_secs,
+        downloads_dir: cfg.paths.downloads_dir.to_string_lossy().into_owned(),
+        library_dir: cfg.paths.library_dir.to_string_lossy().into_owned(),
+        categories,
+        active_profile: cfg.ai_gpu.active_profile.clone(),
+        profiles,
+        tagging_instructions: cfg.ai_gpu.tagging_instructions.clone(),
+        reserved_tags: cfg.ai_gpu.reserved_tags.clone(),
+        idle_shutdown_secs: cfg.ai_gpu.idle_shutdown_secs,
+        required_free_vram_mib: cfg.ai_gpu.required_free_vram_mib,
+        max_gpu_util_avg_pct: cfg.ai_gpu.max_gpu_util_avg_pct,
+        emergency_floor_vram_mib: cfg.ai_gpu.emergency_floor_vram_mib,
+    })
+}
+
+async fn get_config(State(state): State<AppState>) -> Result<Json<ConfigResponse>, HttpApiError> {
+    Ok(Json(build_config_response(&state).await?))
+}
+
+async fn patch_config(
+    State(state): State<AppState>,
+    payload: Result<Json<PatchConfigRequest>, JsonRejection>,
+) -> Result<Json<ConfigResponse>, HttpApiError> {
+    let Json(req) = payload.map_err(|err| HttpApiError::bad_request(err.body_text()))?;
+    let mut next_cfg = state.disk_config();
+
+    if let Some(active) = req.active_profile {
+        let slug = active.trim().to_owned();
+        if !next_cfg.ai_gpu.profiles.contains_key(&slug) {
+            return Err(HttpApiError::not_found(format!(
+                "unknown VLM profile `{slug}`"
+            )));
+        }
+        next_cfg.ai_gpu.active_profile = slug;
+        // Clear legacy flat override once user explicitly switches named profiles.
+        next_cfg.ai_gpu.remote_base_url = None;
+        next_cfg.ai_gpu.remote_model = None;
+        next_cfg.ai_gpu.remote_api_key_env = None;
+        next_cfg.ai_gpu.remote_api_key_file = None;
+    }
+    if let Some(dry_run) = req.dry_run {
+        next_cfg.general.dry_run = dry_run;
+    }
+    if let Some(cooling) = req.cooling_period_secs {
+        next_cfg.organizer.cooling_period_secs = cooling;
+    }
+    if let Some(instructions) = req.tagging_instructions {
+        let trimmed = instructions.trim().to_owned();
+        next_cfg.ai_gpu.tagging_instructions = (!trimmed.is_empty()).then_some(trimmed);
+    }
+    if let Some(reserved) = req.reserved_tags {
+        let cleaned: Vec<String> = reserved
+            .into_iter()
+            .filter_map(|t| tags::normalize_slug(&t).ok())
+            .collect();
+        next_cfg.ai_gpu.reserved_tags = cleaned;
+    }
+    if let Some(idle_secs) = req.idle_shutdown_secs {
+        next_cfg.ai_gpu.idle_shutdown_secs = idle_secs;
+    }
+    if let Some(req_vram) = req.required_free_vram_mib {
+        next_cfg.ai_gpu.required_free_vram_mib = (req_vram > 0).then_some(req_vram);
+    }
+    if let Some(max_util) = req.max_gpu_util_avg_pct {
+        next_cfg.ai_gpu.max_gpu_util_avg_pct = max_util;
+    }
+    if let Some(floor) = req.emergency_floor_vram_mib {
+        next_cfg.ai_gpu.emergency_floor_vram_mib = floor;
+    }
+
+    state
+        .apply_config_update(next_cfg)
+        .await
+        .map_err(map_daemon_error)?;
+    Ok(Json(build_config_response(&state).await?))
+}
+
+fn apply_upsert_profile(
+    state: &AppState,
+    existing: Option<&VlmProfile>,
+    id: &str,
+    req: UpsertProfileRequest,
+) -> Result<VlmProfile, HttpApiError> {
+    let mut prof = existing.cloned().unwrap_or_default();
+    id.clone_into(&mut prof.id);
+    let label = req.label.trim();
+    prof.label = if label.is_empty() {
+        id.to_owned()
+    } else {
+        label.to_owned()
+    };
+    prof.kind = req.kind;
+    if !req.model.trim().is_empty() {
+        req.model.trim().clone_into(&mut prof.model_id);
+    } else if prof.kind == VlmProfileKind::Remote {
+        prof.model_id = String::new();
+    }
+
+    match prof.kind {
+        VlmProfileKind::Remote => {
+            prof.base_url = req
+                .base_url
+                .map(|u| u.trim().to_owned())
+                .filter(|u| !u.is_empty());
+            prof.api_key_env = req
+                .api_key_env
+                .map(|e| e.trim().to_owned())
+                .filter(|e| !e.is_empty());
+            if let Some(raw_key) = req.api_key.as_deref().map(str::trim).filter(|k| !k.is_empty()) {
+                let saved_path = state
+                    .save_profile_api_key(id, raw_key)
+                    .map_err(map_daemon_error)?;
+                prof.api_key_file = Some(saved_path);
+            } else if let Some(path_str) = req.api_key_file {
+                let trimmed = path_str.trim();
+                prof.api_key_file = (!trimmed.is_empty()).then(|| std::path::PathBuf::from(trimmed));
+            }
+            if let Some(t) = req.timeout_secs {
+                prof.request_timeout_secs = t;
+            }
+        }
+        VlmProfileKind::Local => {
+            prof.base_url = None;
+            prof.api_key_env = None;
+            prof.api_key_file = None;
+            if let Some(mp) = req.model_path {
+                let trimmed = mp.trim();
+                prof.model_path_override =
+                    (!trimmed.is_empty()).then(|| std::path::PathBuf::from(trimmed));
+            }
+            if let Some(mm) = req.mmproj_path {
+                let trimmed = mm.trim();
+                prof.mmproj_path_override =
+                    (!trimmed.is_empty()).then(|| std::path::PathBuf::from(trimmed));
+            }
+            if let Some(c) = req.context_size {
+                prof.ctx_size = c;
+            }
+            if let Some(ngl) = req.gpu_layers {
+                prof.gpu_layers = ngl;
+            }
+            if let Some(vram) = req.required_free_vram_mib {
+                prof.required_free_vram_mib = vram;
+            }
+            if let Some(kv) = req.kv_cache_type
+                && !kv.trim().is_empty()
+            {
+                let kv_trimmed = kv.trim().to_owned();
+                prof.cache_type_k.clone_from(&kv_trimmed);
+                prof.cache_type_v = kv_trimmed;
+            }
+            if let Some(fa) = req.flash_attn {
+                prof.flash_attn = fa;
+            }
+            if let Some(t) = req.timeout_secs {
+                prof.request_timeout_secs = t;
+            }
+        }
+    }
+    Ok(prof)
+}
+
+async fn create_profile(
+    State(state): State<AppState>,
+    payload: Result<Json<UpsertProfileRequest>, JsonRejection>,
+) -> Result<Json<ConfigResponse>, HttpApiError> {
+    let Json(req) = payload.map_err(|err| HttpApiError::bad_request(err.body_text()))?;
+    let id = req.id.trim().to_owned();
+    if id.is_empty() {
+        return Err(HttpApiError::bad_request("profile `id` must not be empty"));
+    }
+    let mut next_cfg = state.disk_config();
+    if next_cfg.ai_gpu.profiles.contains_key(&id) {
+        return Err(HttpApiError::new(
+            StatusCode::CONFLICT,
+            ErrorCode::Conflict,
+            format!("profile `{id}` already exists"),
+        ));
+    }
+    let activate = req.activate;
+    let prof = apply_upsert_profile(&state, None, &id, req)?;
+    next_cfg.ai_gpu.profiles.insert(id.clone(), prof);
+    if activate {
+        next_cfg.ai_gpu.active_profile = id;
+        next_cfg.ai_gpu.remote_base_url = None;
+        next_cfg.ai_gpu.remote_model = None;
+        next_cfg.ai_gpu.remote_api_key_env = None;
+        next_cfg.ai_gpu.remote_api_key_file = None;
+    }
+    state
+        .apply_config_update(next_cfg)
+        .await
+        .map_err(map_daemon_error)?;
+    Ok(Json(build_config_response(&state).await?))
+}
+
+async fn update_profile(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    payload: Result<Json<UpsertProfileRequest>, JsonRejection>,
+) -> Result<Json<ConfigResponse>, HttpApiError> {
+    let Json(req) = payload.map_err(|err| HttpApiError::bad_request(err.body_text()))?;
+    let id = id.trim().to_owned();
+    let mut next_cfg = state.disk_config();
+    let existing = next_cfg.ai_gpu.profiles.get(&id).cloned();
+    if existing.is_none() {
+        return Err(HttpApiError::not_found(format!(
+            "profile `{id}` not found"
+        )));
+    }
+    let activate = req.activate;
+    let prof = apply_upsert_profile(&state, existing.as_ref(), &id, req)?;
+    next_cfg.ai_gpu.profiles.insert(id.clone(), prof);
+    if activate {
+        next_cfg.ai_gpu.active_profile = id;
+        next_cfg.ai_gpu.remote_base_url = None;
+        next_cfg.ai_gpu.remote_model = None;
+        next_cfg.ai_gpu.remote_api_key_env = None;
+        next_cfg.ai_gpu.remote_api_key_file = None;
+    }
+    state
+        .apply_config_update(next_cfg)
+        .await
+        .map_err(map_daemon_error)?;
+    Ok(Json(build_config_response(&state).await?))
+}
+
+async fn delete_profile(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<ConfigResponse>, HttpApiError> {
+    let id = id.trim().to_owned();
+    let mut next_cfg = state.disk_config();
+    if !next_cfg.ai_gpu.profiles.contains_key(&id) {
+        return Err(HttpApiError::not_found(format!(
+            "profile `{id}` not found"
+        )));
+    }
+    if next_cfg.ai_gpu.active_profile == id {
+        return Err(HttpApiError::new(
+            StatusCode::CONFLICT,
+            ErrorCode::Conflict,
+            format!("cannot delete currently active profile `{id}`"),
+        ));
+    }
+    if next_cfg.ai_gpu.profiles.len() <= 1 {
+        return Err(HttpApiError::new(
+            StatusCode::CONFLICT,
+            ErrorCode::Conflict,
+            "cannot delete the last remaining VLM profile",
+        ));
+    }
+    next_cfg.ai_gpu.profiles.remove(&id);
+    state
+        .apply_config_update(next_cfg)
+        .await
+        .map_err(map_daemon_error)?;
+    Ok(Json(build_config_response(&state).await?))
+}
+
+async fn test_profile(
+    State(state): State<AppState>,
+    payload: Result<Json<TestProfileRequest>, JsonRejection>,
+) -> Result<Json<TestProfileResponse>, HttpApiError> {
+    let Json(req) = payload.map_err(|err| HttpApiError::bad_request(err.body_text()))?;
+    let cfg = state.config();
+    let saved_prof = req
+        .profile_id
+        .as_deref()
+        .and_then(|id| cfg.ai_gpu.profiles.get(id));
+
+    let base_url = req
+        .base_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| saved_prof.and_then(|p| p.base_url.clone()))
+        .ok_or_else(|| HttpApiError::bad_request("base_url is required to test remote profile"))?;
+
+    let mut api_key = req
+        .api_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
+    if api_key.is_none() {
+        let env_var = req
+            .api_key_env
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| saved_prof.and_then(|p| p.api_key_env.as_deref()));
+        if let Some(var) = env_var
+            && let Ok(val) = std::env::var(var)
+            && !val.trim().is_empty()
+        {
+            api_key = Some(val.trim().to_owned());
+        }
+    }
+    if api_key.is_none() {
+        let key_file = req
+            .api_key_file
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(std::path::PathBuf::from)
+            .or_else(|| saved_prof.and_then(|p| p.api_key_file.clone()));
+        if let Some(ref kf) = key_file
+            && let Ok(expanded) = expand_path(kf)
+            && let Ok(contents) = std::fs::read_to_string(expanded)
+            && !contents.trim().is_empty()
+        {
+            api_key = Some(contents.trim().to_owned());
+        }
+    }
+
+    let client = OpenAiVlmClient::new_remote(&base_url, None, api_key)
+        .map_err(|err| HttpApiError::bad_request(err.to_string()))?;
+
+    let probe_res = tokio::task::spawn_blocking(move || client.probe_models(Duration::from_secs(12)))
+        .await
+        .map_err(|err| HttpApiError::internal(format!("profile test task panicked: {err}")))?;
+
+    match probe_res {
+        Ok((status, models, latency_ms)) => {
+            let ok = (200..300).contains(&status);
+            let message = if ok {
+                if models.is_empty() {
+                    format!("Conectado (HTTP {status} em {latency_ms} ms)")
+                } else {
+                    format!(
+                        "OK ({latency_ms} ms) · modelos: {}",
+                        models.join(", ")
+                    )
+                }
+            } else if status == 401 || status == 403 {
+                format!("Falha de autenticação (HTTP {status}) — verifique a API Key")
+            } else {
+                format!("Servidor respondeu HTTP {status} ({latency_ms} ms)")
+            };
+            Ok(Json(TestProfileResponse {
+                ok,
+                status_code: Some(status),
+                models,
+                latency_ms,
+                message,
+            }))
+        }
+        Err(err) => Ok(Json(TestProfileResponse {
+            ok: false,
+            status_code: None,
+            models: Vec::new(),
+            latency_ms: 0,
+            message: format!("Falha ao conectar: {err}"),
+        })),
+    }
+}
+
+async fn retriage_items(
+    State(state): State<AppState>,
+    payload: Result<Json<RetriageRequest>, JsonRejection>,
+) -> Result<Json<RetriageResponse>, HttpApiError> {
+    let Json(req) = payload.map_err(|err| HttpApiError::bad_request(err.body_text()))?;
+    let limit = req.limit.unwrap_or(50).clamp(1, 500);
+    let category = req.category.clone();
+    let now_secs = now_unix_secs();
+
+    let resp = run_db(&state, move |db| {
+        OrganizerService::enqueue_retriage(db, category.as_deref(), limit, now_secs)
+    })
+    .await?;
+
+    if resp.enqueued > 0 {
+        state.gpu_drain_notify.notify_one();
+    }
+    Ok(Json(resp))
+}
+
+fn map_daemon_error(err: DaemonError) -> HttpApiError {
+    match err {
+        DaemonError::Protocol(perr) => HttpApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            ErrorCode::ValidationFailed,
+            perr.to_string(),
+        ),
+        DaemonError::Config(msg) => HttpApiError::bad_request(msg),
+        other => HttpApiError::internal(other.to_string()),
     }
 }
 

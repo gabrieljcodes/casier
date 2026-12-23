@@ -2,8 +2,8 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use casier_protocol::api::{
-    DryRunAction, DryRunResponse, IngestResponse, ItemDetail, MoveResponse, UndoRequest,
-    UndoResponse,
+    DryRunAction, DryRunResponse, IngestResponse, ItemDetail, MoveResponse, RetriageResponse,
+    UndoRequest, UndoResponse,
 };
 use casier_protocol::config::{CasierConfig, CategoryConfig};
 use casier_protocol::domain::{
@@ -392,6 +392,8 @@ impl OrganizerService {
             items::update(tx, &item)?;
             files::upsert(tx, &file)?;
 
+            // Replace stale automated VLM tags while strictly preserving user/rule/extractor tags.
+            let _ = tags::detach_by_source(tx, item_id, TagSource::Vlm)?;
             for raw_tag in vlm_tags {
                 if let Ok(slug) = tags::normalize_slug(raw_tag) {
                     tags::attach(tx, item_id, &slug, TagSource::Vlm)?;
@@ -402,6 +404,100 @@ impl OrganizerService {
 
         build_item_detail(db.conn(), item_id)?
             .ok_or_else(|| CoreError::NotFound(format!("item {item_id}")))
+    }
+
+    /// Re-enqueues ONLY `gpu_vlm` jobs for existing images (skipping Tier 1 CPU/thumbnails/embeddings
+    /// and strictly skipping `pinned = 1` items; existing `user` tags are preserved by `persist_vlm_triage`).
+    pub fn enqueue_retriage(
+        db: &mut Database,
+        category_slug: Option<&str>,
+        limit: usize,
+        now_secs: i64,
+    ) -> CoreResult<RetriageResponse> {
+        let effective_limit = limit.clamp(1, 500);
+        let category_filter = category_slug
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+
+        let (item_ids, skipped_pinned) = db.with_transaction(|tx| {
+            let mut sql = String::from(
+                "SELECT i.id, i.pinned
+                 FROM items i
+                 JOIN file_entries f ON f.item_id = i.id
+                 WHERE i.kind = 'file'
+                   AND f.is_sidecar_of IS NULL
+                   AND i.status NOT IN ('duplicate', 'missing', 'ignored')
+                   AND (
+                       LOWER(COALESCE(f.mime_type, '')) LIKE 'image/%'
+                       OR LOWER(COALESCE(f.ext, '')) IN ('png','jpg','jpeg','webp','gif','bmp','tif','tiff','avif')
+                   )",
+            );
+            let mut params_vec: Vec<rusqlite::types::Value> = Vec::new();
+            if let Some(ref cat) = category_filter {
+                sql.push_str(" AND i.category_slug = ?1");
+                params_vec.push(rusqlite::types::Value::Text(cat.clone()));
+            }
+            sql.push_str(" ORDER BY i.updated_at ASC, i.id ASC");
+
+            let mut stmt = tx.prepare(&sql)?;
+            let rows = stmt
+                .query_map(rusqlite::params_from_iter(params_vec), |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? != 0))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+
+            let mut enqueued_ids = Vec::new();
+            let mut skipped_pinned = 0_usize;
+
+            for (raw_id, pinned) in rows {
+                if enqueued_ids.len() >= effective_limit {
+                    break;
+                }
+                if pinned {
+                    skipped_pinned += 1;
+                    continue;
+                }
+                let Ok(item_id) = Uuid::parse_str(&raw_id) else {
+                    continue;
+                };
+                // Avoid duplicate queued/running gpu_vlm job for the same item.
+                let already_queued: Option<i64> = tx
+                    .query_row(
+                        "SELECT 1 FROM jobs WHERE item_id = ?1 AND kind = 'gpu_vlm' AND status IN ('queued', 'running') LIMIT 1",
+                        rusqlite::params![raw_id],
+                        |row| row.get(0),
+                    )
+                    .ok();
+                if already_queued.is_some() {
+                    continue;
+                }
+                tx.execute(
+                    "INSERT INTO jobs (
+                        item_id, kind, status, priority, attempts, max_attempts,
+                        run_after, last_error, created_at, updated_at
+                    ) VALUES (?1, 'gpu_vlm', 'queued', 10, 0, 3, ?2, NULL, ?2, ?2)
+                    ON CONFLICT(item_id, kind) DO UPDATE SET
+                        status = 'queued',
+                        priority = MAX(jobs.priority, excluded.priority),
+                        attempts = 0,
+                        max_attempts = 3,
+                        run_after = excluded.run_after,
+                        last_error = NULL,
+                        updated_at = excluded.updated_at",
+                    rusqlite::params![raw_id, now_secs],
+                )?;
+                enqueued_ids.push(item_id);
+            }
+
+            Ok::<_, CoreError>((enqueued_ids, skipped_pinned))
+        })?;
+
+        Ok(RetriageResponse {
+            enqueued: item_ids.len(),
+            skipped_pinned,
+            item_ids,
+        })
     }
 
     /// Reverts a ledger batch (`batch_id`, latest active batch for `item_id`, or global `"last"`).

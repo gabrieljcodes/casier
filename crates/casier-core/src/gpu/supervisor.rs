@@ -86,7 +86,7 @@ pub fn build_llama_server_args(
         "-np".to_owned(),
         profile.parallel.to_string(),
         "-ngl".to_owned(),
-        "99".to_owned(),
+        profile.gpu_layers.to_string(),
         "-fa".to_owned(),
         flash_arg.to_owned(),
         "-ctk".to_owned(),

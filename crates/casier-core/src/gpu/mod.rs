@@ -18,7 +18,7 @@ pub use probe::{
     parse_pgid_from_stat,
 };
 pub use prompt::{
-    SanitizedTriage, TriageContext, UNTRUSTED_CLOSE_TAG, UNTRUSTED_OPEN_TAG,
+    ContentRating, SanitizedTriage, TriageContext, UNTRUSTED_CLOSE_TAG, UNTRUSTED_OPEN_TAG,
     build_classification_json_schema, build_triage_messages, encode_resized_image_data_url,
     escape_untrusted_delimiters, sanitize_vlm_output, truncate_utf8_chars,
 };
