@@ -180,6 +180,8 @@ async fn run_client_command(
         Command::Retriage(args) => {
             let req = RetriageRequest {
                 category: args.category,
+                kind: args.kind,
+                missing_summary: args.missing_summary,
                 limit: args.limit,
             };
             let resp = client.retriage(&req).await?;

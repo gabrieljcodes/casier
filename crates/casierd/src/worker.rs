@@ -691,10 +691,15 @@ async fn run_tier1_subtitle_cascade(
                     Ok::<_, casier_core::CoreError>(())
                 })
                 .await;
+                // Sidecar subtitle is ready -> enqueue gpu_vlm immediately (no audio_transcribe needed).
+                enqueue_gpu_vlm_for_media(state, item_id, is_video, is_audio, true).await;
                 return;
             }
         }
     }
+
+    // Check sidecar/embedded result helper: if we attached a subtitle above we already returned;
+    // keep going below only when no sidecar subtitle was found.
 
     // 2. Probe streams for audio track + embedded textual subtitle track.
     let streams = probe_media_streams(path, timeout).await.unwrap_or_default();
@@ -720,24 +725,27 @@ async fn run_tier1_subtitle_cascade(
             Ok::<_, casier_core::CoreError>(())
         })
         .await;
+        // Subtitle is already ready -> enqueue gpu_vlm immediately (no audio_transcribe needed).
+        enqueue_gpu_vlm_for_media(state, item_id, is_video, is_audio, true).await;
         return;
     }
 
     // 3. Only enqueue GPU `audio_transcribe` when no subtitle exists, audio is present,
     //    and duration <= `ai_audio.max_transcribe_secs`.
-    if !cfg.ai_audio.enabled {
-        return;
-    }
+    //    When `audio_transcribe` IS queued, do NOT enqueue `gpu_vlm` yet — `audio_worker`
+    //    chains `gpu_vlm` automatically once transcription finishes (avoids double VLM calls).
     let duration = match probed_duration {
         Some(d) => Some(d),
         None => probe_video_duration_secs(path, timeout).await.ok().flatten(),
     };
-    if should_enqueue_audio_transcribe(
-        duration,
-        streams.has_audio,
-        false,
-        cfg.ai_audio.max_transcribe_secs,
-    ) {
+    if cfg.ai_audio.enabled
+        && should_enqueue_audio_transcribe(
+            duration,
+            streams.has_audio,
+            false,
+            cfg.ai_audio.max_transcribe_secs,
+        )
+    {
         let db = state.db.clone();
         let now_secs = now_unix_secs();
         let _ = tokio::task::spawn_blocking(move || {
@@ -756,6 +764,54 @@ async fn run_tier1_subtitle_cascade(
         })
         .await;
         state.audio_notify.notify_one();
+        return;
+    }
+
+    // No `audio_transcribe` queued (disabled, silent, or > max_transcribe_secs):
+    // enqueue `gpu_vlm` directly so videos still get AI summary + tags from 3 keyframes.
+    enqueue_gpu_vlm_for_media(state, item_id, is_video, is_audio, false).await;
+}
+
+/// Enqueues `gpu_vlm` for a video/audio item when enabled by `[ai_gpu]` enrichment toggles.
+///
+/// For pure audio items, requires either a transcript (`has_transcript == true`) to avoid
+/// wasting VLM calls on silent/blank audio without visual frames.
+pub(crate) async fn enqueue_gpu_vlm_for_media(
+    state: &AppState,
+    item_id: Uuid,
+    is_video: bool,
+    is_audio: bool,
+    has_transcript: bool,
+) {
+    let cfg = state.config();
+    if !cfg.ai_gpu.enabled {
+        return;
+    }
+    let should_enrich = (is_video && cfg.ai_gpu.enrich_videos_with_vlm)
+        || (is_audio && cfg.ai_gpu.enrich_audio_with_vlm && has_transcript);
+    if !should_enrich {
+        return;
+    }
+
+    let db = state.db.clone();
+    let now_secs = now_unix_secs();
+    let enqueued = tokio::task::spawn_blocking(move || {
+        let db_guard = db.lock().unwrap_or_else(PoisonError::into_inner);
+        jobs::enqueue(
+            db_guard.conn(),
+            &jobs::EnqueueJob {
+                item_id,
+                kind: JobKind::GpuVlm,
+                priority: 0,
+                max_attempts: 5,
+                run_after: now_secs,
+            },
+            now_secs,
+        )
+    })
+    .await;
+    if enqueued.is_ok() {
+        state.gpu_drain_notify.notify_one();
     }
 }
 

@@ -161,11 +161,19 @@ pub struct SearchArgs {
 /// Arguments for `casier retriage`.
 #[derive(Debug, Clone, Args)]
 pub struct RetriageArgs {
-    /// Optional category slug to restrict re-triage (e.g. `references-visual`).
+    /// Optional category slug to restrict re-triage (e.g. `references-visual` or `videos-clips`).
     #[arg(long, value_name = "SLUG")]
     pub category: Option<String>,
 
-    /// Maximum number of non-pinned images to re-enqueue for `gpu_vlm` (default 50, max 500).
+    /// Media kind to re-enqueue (`image`, `video`, `audio`, or `all`; defaults to `image`).
+    #[arg(long, value_name = "KIND")]
+    pub kind: Option<String>,
+
+    /// Only re-enqueue items whose AI `summary` is empty.
+    #[arg(long)]
+    pub missing_summary: bool,
+
+    /// Maximum number of non-pinned items to re-enqueue for `gpu_vlm` (default 50, max 500).
     #[arg(long)]
     pub limit: Option<usize>,
 }

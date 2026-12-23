@@ -761,6 +761,7 @@ async fn run_claimed_gpu_job(
     .await;
 }
 
+#[allow(clippy::too_many_lines)]
 async fn finish_claimed_gpu_job(
     state: &AppState,
     loop_state: &mut GpuLoopState,
@@ -790,19 +791,43 @@ async fn finish_claimed_gpu_job(
     let config = cfg;
     let item_id = job.item_id;
     let now_secs = now_unix_secs();
+    let is_deterministic_ext = file
+        .ext
+        .as_deref()
+        .is_some_and(|e| {
+            let lower = e.trim().trim_start_matches('.').to_ascii_lowercase();
+            config
+                .categories
+                .iter()
+                .any(|c| c.deterministic_exts.iter().any(|d| d.eq_ignore_ascii_case(&lower)))
+        });
     let persist_res = tokio::task::spawn_blocking(move || {
         let mut db_guard = db.lock().unwrap_or_else(PoisonError::into_inner);
-        OrganizerService::persist_vlm_triage(
-            &mut db_guard,
-            &config,
-            item_id,
-            &sanitized.category,
-            sanitized.suggested_filename.as_deref(),
-            &sanitized.summary,
-            &sanitized.tags,
-            sanitized.confidence,
-            now_secs,
-        )
+        if is_deterministic_ext {
+            OrganizerService::persist_vlm_enrichment_preserving_route(
+                &mut db_guard,
+                &config,
+                item_id,
+                &sanitized.category,
+                sanitized.suggested_filename.as_deref(),
+                &sanitized.summary,
+                &sanitized.tags,
+                sanitized.confidence,
+                now_secs,
+            )
+        } else {
+            OrganizerService::persist_vlm_triage(
+                &mut db_guard,
+                &config,
+                item_id,
+                &sanitized.category,
+                sanitized.suggested_filename.as_deref(),
+                &sanitized.summary,
+                &sanitized.tags,
+                sanitized.confidence,
+                now_secs,
+            )
+        }
     })
     .await;
 
@@ -904,8 +929,16 @@ async fn prepare_vlm_request(
         return Ok(None);
     };
 
-    let image_data_url = build_image_data_url_for_file(state, &file).await;
-    let (extracted_text, ocr_text) = split_body_text(&item.body_text);
+    let (image_data_url, is_video_contact_sheet) = build_image_data_url_for_file(state, &file).await;
+    let (extracted_text, ocr_text, transcript_text) = split_body_text(&item.body_text);
+    let profile = cfg.ai_gpu.active_vlm_profile().ok();
+    let is_wide_context = cfg.ai_gpu.effective_remote_profile().is_some()
+        || profile.is_some_and(|p| p.ctx_size >= 8192);
+    let transcript_char_budget = Some(if is_wide_context {
+        4000
+    } else {
+        cfg.ai_gpu.max_untrusted_text_chars.min(2000)
+    });
     let allowed_categories: Vec<String> = cfg
         .categories
         .iter()
@@ -924,6 +957,9 @@ async fn prepare_vlm_request(
         mime_type: file.mime_type.clone(),
         ocr_text,
         extracted_text,
+        transcript_text,
+        transcript_char_budget,
+        is_video_contact_sheet,
         allowed_categories: allowed_categories.clone(),
         category_descriptions,
         canonical_tags,
@@ -931,7 +967,6 @@ async fn prepare_vlm_request(
         image_data_url,
     };
 
-    let profile = cfg.ai_gpu.active_vlm_profile().ok();
     let reasoning_off = profile
         .and_then(|p| p.reasoning_mode.as_deref())
         .is_none_or(|m| m != "on");
@@ -956,14 +991,14 @@ async fn prepare_vlm_request(
     }))
 }
 
-async fn build_image_data_url_for_file(state: &AppState, file: &FileEntry) -> Option<String> {
+async fn build_image_data_url_for_file(state: &AppState, file: &FileEntry) -> (Option<String>, bool) {
     let path = PathBuf::from(&file.current_path);
     if !path.is_file() {
-        return None;
+        return (None, false);
     }
     let cfg = state.config();
     let timeout = Duration::from_secs(cfg.ai_cpu.subprocess_timeout_secs.max(1));
-    let mut images = load_visual_images(
+    let Ok(mut images) = load_visual_images(
         &path,
         file.mime_type.as_deref().unwrap_or(""),
         file.ext.as_deref().unwrap_or(""),
@@ -971,30 +1006,58 @@ async fn build_image_data_url_for_file(state: &AppState, file: &FileEntry) -> Op
         true,
     )
     .await
-    .ok()?;
-    let img = if images.len() > 1 {
-        casier_core::extract::video::build_keyframe_contact_sheet(&images)
-            .or_else(|| images.drain(..).next())?
-    } else {
-        images.drain(..).next()?
+    else {
+        return (None, false);
     };
-    let max_edge = cfg.ai_gpu.max_image_edge_px;
-    tokio::task::spawn_blocking(move || encode_resized_image_data_url(&img, max_edge))
+    let is_contact_sheet = images.len() > 1;
+    let img = if is_contact_sheet {
+        match casier_core::extract::video::build_keyframe_contact_sheet(&images)
+            .or_else(|| images.drain(..).next())
+        {
+            Some(i) => i,
+            None => return (None, false),
+        }
+    } else {
+        match images.drain(..).next() {
+            Some(i) => i,
+            None => return (None, false),
+        }
+    };
+    let max_edge = if is_contact_sheet && cfg.ai_gpu.effective_remote_profile().is_some() {
+        cfg.ai_gpu.max_image_edge_px.max(1280)
+    } else {
+        cfg.ai_gpu.max_image_edge_px
+    };
+    let url = tokio::task::spawn_blocking(move || encode_resized_image_data_url(&img, max_edge))
         .await
-        .ok()?
         .ok()
+        .and_then(Result::ok);
+    (url, is_contact_sheet)
 }
 
-fn split_body_text(body: &str) -> (Option<String>, Option<String>) {
+fn split_body_text(body: &str) -> (Option<String>, Option<String>, Option<String>) {
     if body.trim().is_empty() {
-        return (None, None);
+        return (None, None, None);
     }
-    if let Some((head, tail)) = body.split_once(OCR_MARKER) {
+    let (before_tr, transcript) =
+        if let Some((head, tail)) = body.split_once(crate::audio_worker::TRANSCRIPT_MARKER) {
+            let tr = (!tail.trim().is_empty()).then(|| tail.trim().to_owned());
+            (head, tr)
+        } else if let Some(rest) = body.trim_start().strip_prefix("[TRANSCRIPT]\n") {
+            let tr = (!rest.trim().is_empty()).then(|| rest.trim().to_owned());
+            ("", tr)
+        } else {
+            (body, None)
+        };
+    if before_tr.trim().is_empty() {
+        return (None, None, transcript);
+    }
+    if let Some((head, tail)) = before_tr.split_once(OCR_MARKER) {
         let extracted = (!head.trim().is_empty()).then(|| head.trim().to_owned());
         let ocr = (!tail.trim().is_empty()).then(|| tail.trim().to_owned());
-        (extracted, ocr)
+        (extracted, ocr, transcript)
     } else {
-        (Some(body.trim().to_owned()), None)
+        (Some(before_tr.trim().to_owned()), None, transcript)
     }
 }
 
@@ -1332,4 +1395,24 @@ async fn query_queue_split(state: &AppState) -> (u64, u64) {
     })
     .await
     .unwrap_or((0, 0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::split_body_text;
+
+    #[test]
+    fn split_body_text_separates_extracted_ocr_and_transcript() {
+        let combined = "PDF intro\n\n[OCR]\nButton label\n\n[TRANSCRIPT]\nHello viewers";
+        let (ext, ocr, tr) = split_body_text(combined);
+        assert_eq!(ext.as_deref(), Some("PDF intro"));
+        assert_eq!(ocr.as_deref(), Some("Button label"));
+        assert_eq!(tr.as_deref(), Some("Hello viewers"));
+
+        let only_tr = "[TRANSCRIPT]\nSpeech only";
+        let (ext2, ocr2, tr2) = split_body_text(only_tr);
+        assert!(ext2.is_none());
+        assert!(ocr2.is_none());
+        assert_eq!(tr2.as_deref(), Some("Speech only"));
+    }
 }

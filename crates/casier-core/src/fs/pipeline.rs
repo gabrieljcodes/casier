@@ -352,6 +352,62 @@ impl OrganizerService {
         confidence: f32,
         now_secs: i64,
     ) -> CoreResult<ItemDetail> {
+        Self::persist_vlm_triage_inner(
+            db,
+            config,
+            item_id,
+            category_slug,
+            suggested_filename,
+            summary,
+            vlm_tags,
+            confidence,
+            false,
+            now_secs,
+        )
+    }
+
+    /// Persists VLM enrichment (`summary`, `tags`, `ai_confidence`) while preserving the item's
+    /// deterministic category folder (and keeping already-`archived` items archived) — used for
+    /// video/audio enrichment where folder routing stays extension-based.
+    #[allow(clippy::too_many_arguments)]
+    pub fn persist_vlm_enrichment_preserving_route(
+        db: &mut Database,
+        config: &CasierConfig,
+        item_id: Uuid,
+        category_slug: &str,
+        suggested_filename: Option<&str>,
+        summary: &str,
+        vlm_tags: &[String],
+        confidence: f32,
+        now_secs: i64,
+    ) -> CoreResult<ItemDetail> {
+        Self::persist_vlm_triage_inner(
+            db,
+            config,
+            item_id,
+            category_slug,
+            suggested_filename,
+            summary,
+            vlm_tags,
+            confidence,
+            true,
+            now_secs,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn persist_vlm_triage_inner(
+        db: &mut Database,
+        config: &CasierConfig,
+        item_id: Uuid,
+        category_slug: &str,
+        suggested_filename: Option<&str>,
+        summary: &str,
+        vlm_tags: &[String],
+        confidence: f32,
+        preserve_route: bool,
+        now_secs: i64,
+    ) -> CoreResult<ItemDetail> {
         if find_category(config, category_slug).is_none() {
             return Err(CoreError::Validation(format!(
                 "unknown category slug: {category_slug}"
@@ -371,15 +427,20 @@ impl OrganizerService {
                 .ok_or_else(|| CoreError::NotFound(format!("file_entry {item_id}")))?;
 
             summary.clone_into(&mut item.summary);
-            item.category_slug = Some(category_slug.to_owned());
+            if !preserve_route || item.category_slug.is_none() {
+                item.category_slug = Some(category_slug.to_owned());
+            }
             item.ai_confidence = Some(clamped_confidence);
             item.updated_at = now_secs;
 
-            if let Some(suggested) = suggested_filename {
+            let keep_archived = preserve_route && item.status == ItemStatus::Archived;
+            if let Some(suggested) = suggested_filename
+                && !keep_archived
+            {
                 file.suggested_filename = Some(suggested.to_owned());
             }
 
-            if !item.pinned {
+            if !item.pinned && !keep_archived {
                 if clamped_confidence >= config.organizer.min_confidence_to_move {
                     item.status = ItemStatus::Cooling;
                     let delay =
@@ -416,11 +477,46 @@ impl OrganizerService {
         limit: usize,
         now_secs: i64,
     ) -> CoreResult<RetriageResponse> {
+        Self::enqueue_retriage_filtered(db, category_slug, None, false, limit, now_secs)
+    }
+
+    /// Re-enqueues `gpu_vlm` jobs with optional `kind` (`"image"`, `"video"`, `"audio"`, `"all"`)
+    /// and `missing_summary` filters while strictly skipping `pinned = 1` items.
+    pub fn enqueue_retriage_filtered(
+        db: &mut Database,
+        category_slug: Option<&str>,
+        kind: Option<&str>,
+        missing_summary: bool,
+        limit: usize,
+        now_secs: i64,
+    ) -> CoreResult<RetriageResponse> {
         let effective_limit = limit.clamp(1, 500);
         let category_filter = category_slug
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
+        let kind_clause = match kind
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase)
+            .as_deref()
+        {
+            None | Some("image" | "images") => {
+                " AND (LOWER(COALESCE(f.mime_type, '')) LIKE 'image/%' OR LOWER(COALESCE(f.ext, '')) IN ('png','jpg','jpeg','webp','gif','bmp','tif','tiff','avif'))"
+            }
+            Some("video" | "videos") => {
+                " AND (LOWER(COALESCE(f.mime_type, '')) LIKE 'video/%' OR LOWER(COALESCE(f.ext, '')) IN ('mp4','mkv','webm','mov','avi','m4v','flv','wmv','ogv','ts'))"
+            }
+            Some("audio" | "audios") => {
+                " AND (LOWER(COALESCE(f.mime_type, '')) LIKE 'audio/%' OR LOWER(COALESCE(f.ext, '')) IN ('mp3','wav','ogg','opus','m4a','flac','aac','wma'))"
+            }
+            Some("all") => "",
+            Some(other) => {
+                return Err(CoreError::Validation(format!(
+                    "invalid retriage kind `{other}`; expected image, video, audio, or all"
+                )));
+            }
+        };
 
         let (item_ids, skipped_pinned) = db.with_transaction(|tx| {
             let mut sql = String::from(
@@ -429,12 +525,12 @@ impl OrganizerService {
                  JOIN file_entries f ON f.item_id = i.id
                  WHERE i.kind = 'file'
                    AND f.is_sidecar_of IS NULL
-                   AND i.status NOT IN ('duplicate', 'missing', 'ignored')
-                   AND (
-                       LOWER(COALESCE(f.mime_type, '')) LIKE 'image/%'
-                       OR LOWER(COALESCE(f.ext, '')) IN ('png','jpg','jpeg','webp','gif','bmp','tif','tiff','avif')
-                   )",
+                   AND i.status NOT IN ('duplicate', 'missing', 'ignored')",
             );
+            sql.push_str(kind_clause);
+            if missing_summary {
+                sql.push_str(" AND TRIM(COALESCE(i.summary, '')) = ''");
+            }
             let mut params_vec: Vec<rusqlite::types::Value> = Vec::new();
             if let Some(ref cat) = category_filter {
                 sql.push_str(" AND i.category_slug = ?1");

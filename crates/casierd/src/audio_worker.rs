@@ -240,6 +240,7 @@ async fn run_audio_tick(state: &AppState, shutdown: &mut watch::Receiver<bool>) 
     match res {
         Some(Ok(Ok(output))) => {
             let transcript_text = output.text.trim().to_owned();
+            let had_new_transcript = !transcript_text.is_empty();
             let lang = output.language.clone();
             let item_id = job.item_id;
             let now_secs = now_unix_secs();
@@ -278,6 +279,18 @@ async fn run_audio_tick(state: &AppState, shutdown: &mut watch::Receiver<bool>) 
                         tracing::warn!(item_id = %item_id, error = %err, "post-transcript E5 re-embed failed");
                     }
                     complete_audio_job(state, &job, Some(it.status)).await;
+                    let ext = file.ext.as_deref().unwrap_or("");
+                    let is_video = casier_core::extract::subtitles::is_video_ext(ext);
+                    let is_audio = casier_core::extract::subtitles::is_audio_only_ext(ext);
+                    let has_transcript = had_new_transcript || it.transcript_source.is_some();
+                    crate::worker::enqueue_gpu_vlm_for_media(
+                        state,
+                        item_id,
+                        is_video,
+                        is_audio,
+                        has_transcript,
+                    )
+                    .await;
                 }
                 Ok(Ok(None)) => complete_audio_job(state, &job, None).await,
                 Ok(Err(err)) => fail_audio_job(state, &job, &err.to_string()).await,

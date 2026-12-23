@@ -1808,10 +1808,19 @@ async fn retriage_items(
     let Json(req) = payload.map_err(|err| HttpApiError::bad_request(err.body_text()))?;
     let limit = req.limit.unwrap_or(50).clamp(1, 500);
     let category = req.category.clone();
+    let kind = req.kind.clone();
+    let missing_summary = req.missing_summary;
     let now_secs = now_unix_secs();
 
     let resp = run_db(&state, move |db| {
-        OrganizerService::enqueue_retriage(db, category.as_deref(), limit, now_secs)
+        OrganizerService::enqueue_retriage_filtered(
+            db,
+            category.as_deref(),
+            kind.as_deref(),
+            missing_summary,
+            limit,
+            now_secs,
+        )
     })
     .await?;
 

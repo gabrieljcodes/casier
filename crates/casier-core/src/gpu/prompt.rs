@@ -46,6 +46,12 @@ pub struct TriageContext {
     pub ocr_text: Option<String>,
     /// Document/archive/media text extracted on CPU (untrusted).
     pub extracted_text: Option<String>,
+    /// Speech/subtitle transcript text extracted via Whisper or subtitles (untrusted).
+    pub transcript_text: Option<String>,
+    /// Optional override for transcript character budget (larger for remote / wide-context VLMs).
+    pub transcript_char_budget: Option<usize>,
+    /// `true` when `image_data_url` is a 1x3 keyframe contact sheet (15% / 50% / 85%) for a video.
+    pub is_video_contact_sheet: bool,
     /// Allowed category slugs for strict enum classification.
     pub allowed_categories: Vec<String>,
     /// Optional `(slug, description)` pairs guiding category choice.
@@ -347,6 +353,13 @@ fn build_system_prompt(ctx: &TriageContext, config: &AiGpuConfig) -> String {
             .to_owned(),
     );
 
+    if ctx.is_video_contact_sheet || ctx.transcript_text.as_deref().is_some_and(|t| !t.trim().is_empty()) {
+        lines.push(
+            "For videos/audio: when an image is attached, it is a 1x3 contact sheet combining three keyframes (15%, 50%, 85% of duration) from left to right. Synthesize what is visually shown across all three frames together with any `transcript` inside `<untrusted_file_data>` into a concise factual English `summary` and canonical English `tags` + `content_rating`. Do NOT copy the raw transcript verbatim."
+                .to_owned(),
+        );
+    }
+
     // Always inject reserved tags unconditionally OUTSIDE the top-64 DB tag competition.
     let mut reserved_seen = HashSet::new();
     let reserved: Vec<String> = config
@@ -420,6 +433,9 @@ fn build_untrusted_block(ctx: &TriageContext, max_text_chars: usize) -> String {
     let (ocr_budget, extracted_budget) = split_text_budget(raw_ocr, raw_extracted, max_text_chars);
     let ocr = sanitize_untrusted_field(raw_ocr, ocr_budget);
     let extracted = sanitize_untrusted_field(raw_extracted, extracted_budget);
+    let raw_transcript = ctx.transcript_text.as_deref().map_or("", str::trim);
+    let transcript_budget = ctx.transcript_char_budget.unwrap_or(max_text_chars);
+    let transcript = sanitize_untrusted_field(raw_transcript, transcript_budget);
 
     let mut body = vec![
         "Classify the file described below.".to_owned(),
@@ -437,6 +453,9 @@ fn build_untrusted_block(ctx: &TriageContext, max_text_chars: usize) -> String {
     }
     if !extracted.is_empty() {
         body.push(format!("extracted_text:\n{extracted}"));
+    }
+    if !transcript.is_empty() {
+        body.push(format!("transcript:\n{transcript}"));
     }
     body.push(UNTRUSTED_CLOSE_TAG.to_owned());
     body.join("\n")

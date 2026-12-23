@@ -1116,6 +1116,14 @@ pub struct AiGpuConfig {
     pub preemption_backoff_secs: u64,
     /// Grace period in seconds between `SIGTERM` and `SIGKILL` when stopping `llama-server`.
     pub shutdown_grace_secs: u64,
+    /// When `true`, video files also pass through `gpu_vlm` (3-frame contact sheet + transcript)
+    /// to generate AI `summary`, `tags`, and `content_rating` while preserving deterministic folders.
+    #[serde(default = "default_true")]
+    pub enrich_videos_with_vlm: bool,
+    /// When `true`, audio files with extracted/transcribed text also pass through `gpu_vlm`
+    /// to generate AI `summary`, `tags`, and `content_rating` while preserving deterministic folders.
+    #[serde(default = "default_true")]
+    pub enrich_audio_with_vlm: bool,
     /// Named VLM profiles ready for selection (accepts both `[[ai_gpu.profiles]]` and legacy
     /// `[ai_gpu.profiles.<id>]` TOML forms).
     #[serde(
@@ -1159,6 +1167,8 @@ impl Default for AiGpuConfig {
             poll_interval_ms: 2000,
             preemption_backoff_secs: 15,
             shutdown_grace_secs: 5,
+            enrich_videos_with_vlm: true,
+            enrich_audio_with_vlm: true,
             profiles: default_vlm_profiles(),
         }
     }

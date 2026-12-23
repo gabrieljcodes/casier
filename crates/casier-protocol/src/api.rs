@@ -1401,10 +1401,16 @@ pub struct TestProfileResponse {
 /// Request payload for `POST /v1/retriage` (`casier retriage`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RetriageRequest {
-    /// Optional category slug filter (e.g. `"references-visual"`).
+    /// Optional category slug filter (e.g. `"references-visual"` or `"videos-clips"`).
     #[serde(default)]
     pub category: Option<String>,
-    /// Maximum number of non-pinned images to re-enqueue for `gpu_vlm` (default 50, max 500).
+    /// Optional media kind filter (`"image"`, `"video"`, `"audio"`, or `"all"`; defaults to `"image"`).
+    #[serde(default)]
+    pub kind: Option<String>,
+    /// When `true`, only re-enqueue items whose `summary` is empty/whitespace.
+    #[serde(default)]
+    pub missing_summary: bool,
+    /// Maximum number of non-pinned items to re-enqueue for `gpu_vlm` (default 50, max 500).
     #[serde(default)]
     pub limit: Option<usize>,
 }

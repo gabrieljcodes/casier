@@ -2279,6 +2279,8 @@ async fn config_api_redacts_api_keys_hotswaps_local_remote_and_retriages_safely(
     let retriage = client
         .retriage(&RetriageRequest {
             category: Some("references-visual".to_owned()),
+            kind: None,
+            missing_summary: false,
             limit: Some(10),
         })
         .await
