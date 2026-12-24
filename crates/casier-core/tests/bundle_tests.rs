@@ -316,3 +316,66 @@ fn retriage_supports_bundle_missing_summary_and_exposes_vlm_job_status() {
     .unwrap();
     assert_eq!(resp_after.enqueued, 0);
 }
+
+#[test]
+fn retriage_on_archived_file_keeps_archived_and_clears_cooling_until() {
+    let dir = tempdir().unwrap();
+    let cfg = test_config(dir.path());
+    let guard = SelfWriteGuard::new(Duration::from_secs(60));
+    let mut db = Database::open(&cfg.paths.db_path).unwrap();
+
+    let img_path = cfg.paths.downloads_dir.join("mirror-selfie.png");
+    std::fs::write(&img_path, b"fake-png-bytes").unwrap();
+    let ingested = OrganizerService::ingest_path(&mut db, &cfg, &guard, &img_path, false, false)
+        .unwrap();
+    let id = ingested.item.item.id;
+
+    // Move into library so item is archived (status = Archived, archived_at = Some).
+    let archived = OrganizerService::move_item(
+        &mut db,
+        &cfg,
+        &guard,
+        id,
+        "art-packs-collections",
+        None,
+        false,
+    )
+    .unwrap();
+    assert_eq!(archived.item.item.status, ItemStatus::Archived);
+    assert!(archived.item.file.as_ref().unwrap().archived_at.is_some());
+
+    // Simulate a VLM retriage on the already-archived image (both high and low confidence).
+    let high = OrganizerService::persist_vlm_triage(
+        &mut db,
+        &cfg,
+        id,
+        "projects",
+        Some("should-not-overwrite"),
+        "Updated AI description.",
+        &["portrait".to_owned(), "selfie".to_owned()],
+        0.99,
+        1_700_000_100,
+    )
+    .unwrap();
+    assert_eq!(high.item.status, ItemStatus::Archived);
+    assert_eq!(high.item.category_slug.as_deref(), Some("projects"));
+    assert_eq!(high.item.summary, "Updated AI description.");
+    assert_eq!(high.file.as_ref().unwrap().cooling_until, None);
+    assert_eq!(high.file.as_ref().unwrap().suggested_filename, None);
+
+    let low = OrganizerService::persist_vlm_triage(
+        &mut db,
+        &cfg,
+        id,
+        "apps-games",
+        Some("still-no-rename"),
+        "Low confidence retriage.",
+        &["selfie".to_owned()],
+        0.42,
+        1_700_000_200,
+    )
+    .unwrap();
+    assert_eq!(low.item.status, ItemStatus::Archived);
+    assert_eq!(low.file.as_ref().unwrap().cooling_until, None);
+    assert_eq!(low.file.as_ref().unwrap().suggested_filename, None);
+}

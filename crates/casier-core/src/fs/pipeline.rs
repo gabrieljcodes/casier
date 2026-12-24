@@ -642,8 +642,7 @@ impl OrganizerService {
             item.ai_confidence = Some(clamped_confidence);
             item.updated_at = now_secs;
 
-            let keep_archived = (preserve_route || item.kind == ItemKind::Bundle)
-                && item.status == ItemStatus::Archived;
+            let keep_archived = item.status == ItemStatus::Archived || file.archived_at.is_some();
             if let Some(suggested) = suggested_filename
                 && !keep_archived
                 && item.kind != ItemKind::Bundle
@@ -661,6 +660,9 @@ impl OrganizerService {
                     item.status = ItemStatus::NeedsReview;
                     file.cooling_until = None;
                 }
+            } else if keep_archived {
+                item.status = ItemStatus::Archived;
+                file.cooling_until = None;
             }
 
             items::update(tx, &item)?;
