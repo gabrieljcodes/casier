@@ -7,7 +7,8 @@ use casier_protocol::api::{
 };
 use casier_protocol::config::{CasierConfig, CategoryConfig};
 use casier_protocol::domain::{
-    FileEntry, Item, ItemKind, ItemStatus, JobKind, LedgerOp, LedgerOpKind, TagSource, VectorSpace,
+    FileEntry, Item, ItemKind, ItemStatus, JobKind, LedgerOp, LedgerOpKind, TagSource,
+    VectorSpace, bundle_meta_from_json,
 };
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use rusqlite::Connection;
@@ -22,6 +23,13 @@ use crate::db::repos::jobs::EnqueueJob;
 use crate::db::repos::ledger::NewLedgerOp;
 use crate::db::repos::{events, feedback, files, items, jobs, ledger, relations, tags, vectors};
 use crate::error::{CoreError, CoreResult};
+use crate::extract::bundle::{
+    build_bundle_manifest_text, default_category_for_archetype, is_bundle_manifest_hash,
+    scan_bundle_metadata,
+};
+use crate::fs::bundle_ops::{
+    atomic_move_dir_no_replace, find_processes_using_dir, resolve_non_colliding_dir_path,
+};
 use crate::fs::guard::SelfWriteGuard;
 use crate::fs::inspect::{
     FileInspection, extract_origin_domain, hash_file_blake3, inspect_file, redact_url,
@@ -94,6 +102,11 @@ impl OrganizerService {
     ) -> CoreResult<IngestResponse> {
         let effective_dry_run = dry_run || config.general.dry_run;
         let now_secs = now_unix_secs();
+        if let Ok(meta) = std::fs::symlink_metadata(path)
+            && meta.file_type().is_dir()
+        {
+            return Self::ingest_bundle_with_opts(db, config, guard, path, now, dry_run, opts);
+        }
         let path_str = path.to_string_lossy().into_owned();
 
         if let Some(existing) = files::find_by_current_path(db.conn(), &path_str)? {
@@ -123,6 +136,9 @@ impl OrganizerService {
             let detail = ItemDetail {
                 transcript_source: prepared.item.transcript_source,
                 transcript_lang: prepared.item.transcript_lang.clone(),
+                bundle_file_count: None,
+                bundle_total_bytes: None,
+                bundle_archetype: None,
                 item: prepared.item,
                 file: Some(prepared.file_entry),
                 event: None,
@@ -175,6 +191,197 @@ impl OrganizerService {
         Ok(IngestResponse {
             item: detail,
             duplicate_of: prepared.duplicate_of,
+            dry_run: false,
+        })
+    }
+
+    /// Inspects and ingests a top-level directory as an atomic [`ItemKind::Bundle`].
+    ///
+    /// Never hashes payload gigabytes — computes a deterministic manifest digest
+    /// (`bundle:<hex>`), detects archetype, queues `CpuExtract` (2x2 collage + README/tree),
+    /// `CpuEmbed`, and single-shot `GpuVlm`. When `now == true` and the bundle has a
+    /// deterministic archetype category, moves the whole folder immediately (unless in use
+    /// according to `/proc` or `dry_run == true`).
+    #[allow(clippy::too_many_lines)]
+    pub fn ingest_bundle_with_opts(
+        db: &mut Database,
+        config: &CasierConfig,
+        guard: &SelfWriteGuard,
+        dir_path: &Path,
+        now: bool,
+        dry_run: bool,
+        opts: &IngestOptions,
+    ) -> CoreResult<IngestResponse> {
+        let effective_dry_run = dry_run || config.general.dry_run;
+        let now_secs = now_unix_secs();
+        let meta = std::fs::symlink_metadata(dir_path)?;
+        if !meta.file_type().is_dir() {
+            return Err(CoreError::Validation(format!(
+                "bundle path is not a real directory (symlinks rejected): {}",
+                dir_path.display()
+            )));
+        }
+        let path_str = dir_path.to_string_lossy().into_owned();
+
+        if let Some(existing) = files::find_by_current_path(db.conn(), &path_str)? {
+            if now && !effective_dry_run {
+                let _ = Self::process_single_cooling_item(
+                    db,
+                    config,
+                    guard,
+                    existing.item_id,
+                    now_secs,
+                )?;
+            }
+            let detail = build_item_detail(db.conn(), existing.item_id)?
+                .ok_or_else(|| CoreError::NotFound(format!("item {}", existing.item_id)))?;
+            return Ok(IngestResponse {
+                item: detail,
+                duplicate_of: None,
+                dry_run: effective_dry_run,
+            });
+        }
+
+        let scan = scan_bundle_metadata(dir_path)?;
+        let folder_name = dir_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("bundle")
+            .to_owned();
+        let (dev_id, inode) = crate::fs::inspect::file_dev_inode(&meta);
+        let manifest_text = build_bundle_manifest_text(&scan);
+
+        let category_slug = opts
+            .category_slug
+            .clone()
+            .filter(|s| find_category(config, s).is_some())
+            .or_else(|| default_category_for_archetype(scan.archetype, config));
+
+        let status = if category_slug.is_some() {
+            ItemStatus::Cooling
+        } else {
+            ItemStatus::QueuedVlm
+        };
+        let cooling_until = if status == ItemStatus::Cooling {
+            if now {
+                Some(now_secs)
+            } else {
+                let delay =
+                    i64::try_from(config.organizer.cooling_period_secs).unwrap_or(i64::MAX);
+                Some(now_secs.saturating_add(delay))
+            }
+        } else {
+            None
+        };
+
+        let item_id = Uuid::now_v7();
+        let item = Item {
+            id: item_id,
+            kind: ItemKind::Bundle,
+            status,
+            title: folder_name.clone(),
+            summary: String::new(),
+            body_text: manifest_text,
+            origin_url: opts.origin_url.as_deref().and_then(redact_url),
+            referrer_url: opts.referrer_url.as_deref().and_then(redact_url),
+            origin_domain: None,
+            category_slug: category_slug.clone(),
+            ai_confidence: category_slug.as_ref().map(|_| 0.90),
+            pinned: false,
+            mirror_md_path: None,
+            transcript_source: None,
+            transcript_lang: None,
+            metadata_json: json!({
+                "bundle_file_count": scan.file_count,
+                "bundle_total_bytes": scan.total_bytes,
+                "bundle_archetype": scan.archetype.as_str(),
+                "bundle_truncated": scan.truncated,
+            }),
+            created_at: now_secs,
+            updated_at: now_secs,
+        };
+        let file_entry = FileEntry {
+            item_id,
+            group_id: None,
+            is_sidecar_of: None,
+            original_filename: folder_name,
+            suggested_filename: None,
+            current_path: path_str,
+            recent_symlink_path: None,
+            mirror_md_path: None,
+            mime_type: Some("inode/directory".to_owned()),
+            ext: None,
+            size_bytes: i64::try_from(scan.total_bytes).unwrap_or(i64::MAX),
+            blake3: Some(scan.manifest_hash),
+            phash: None,
+            dev_id: i64::try_from(dev_id).ok(),
+            inode: i64::try_from(inode).ok(),
+            thumb_key: None,
+            cooling_until,
+            archived_at: None,
+        };
+
+        if effective_dry_run {
+            let detail = ItemDetail {
+                transcript_source: None,
+                transcript_lang: None,
+                bundle_file_count: Some(scan.file_count),
+                bundle_total_bytes: Some(scan.total_bytes),
+                bundle_archetype: Some(scan.archetype),
+                item,
+                file: Some(file_entry),
+                event: None,
+                tags: Vec::new(),
+                vectors: Vec::new(),
+                relations: Vec::new(),
+                ledger_ops: Vec::new(),
+                sidecars: Vec::new(),
+            };
+            return Ok(IngestResponse {
+                item: detail,
+                duplicate_of: None,
+                dry_run: true,
+            });
+        }
+
+        let should_move_now = now && status == ItemStatus::Cooling;
+        db.with_transaction(|tx| {
+            items::insert(tx, &item)?;
+            files::upsert(tx, &file_entry)?;
+            for raw_tag in &opts.tags {
+                tags::attach(tx, item_id, raw_tag, TagSource::User)?;
+            }
+            let enqueue = |kind: JobKind, priority: i64| -> CoreResult<()> {
+                jobs::enqueue(
+                    tx,
+                    &EnqueueJob {
+                        item_id,
+                        kind,
+                        priority,
+                        max_attempts: 5,
+                        run_after: now_secs,
+                    },
+                    now_secs,
+                )?;
+                Ok(())
+            };
+            enqueue(JobKind::CpuExtract, 10)?;
+            enqueue(JobKind::CpuEmbed, 2)?;
+            if config.ai_gpu.enabled {
+                enqueue(JobKind::GpuVlm, 0)?;
+            }
+            Ok(())
+        })?;
+
+        if should_move_now {
+            let _ = Self::process_single_cooling_item(db, config, guard, item_id, now_secs)?;
+        }
+
+        let detail = build_item_detail(db.conn(), item_id)?
+            .ok_or_else(|| CoreError::NotFound(format!("item {item_id}")))?;
+        Ok(IngestResponse {
+            item: detail,
+            duplicate_of: None,
             dry_run: false,
         })
     }
@@ -433,9 +640,11 @@ impl OrganizerService {
             item.ai_confidence = Some(clamped_confidence);
             item.updated_at = now_secs;
 
-            let keep_archived = preserve_route && item.status == ItemStatus::Archived;
+            let keep_archived = (preserve_route || item.kind == ItemKind::Bundle)
+                && item.status == ItemStatus::Archived;
             if let Some(suggested) = suggested_filename
                 && !keep_archived
+                && item.kind != ItemKind::Bundle
             {
                 file.suggested_filename = Some(suggested.to_owned());
             }
@@ -599,6 +808,7 @@ impl OrganizerService {
     }
 
     /// Reverts a ledger batch (`batch_id`, latest active batch for `item_id`, or global `"last"`).
+    #[allow(clippy::too_many_lines)]
     pub fn undo(
         db: &mut Database,
         config: &CasierConfig,
@@ -651,7 +861,15 @@ impl OrganizerService {
                             current.display()
                         )));
                     }
-                    if let Some(ref expected) = op.blake3_verified {
+                    let is_bundle_op = op
+                        .blake3_verified
+                        .as_deref()
+                        .is_some_and(is_bundle_manifest_hash)
+                        || items::get(db.conn(), op.item_id)?
+                            .is_some_and(|it| it.kind == ItemKind::Bundle);
+                    if !is_bundle_op
+                        && let Some(ref expected) = op.blake3_verified
+                    {
                         let actual = hash_file_blake3(current)?;
                         if !actual.eq_ignore_ascii_case(expected) {
                             return Err(CoreError::Validation(format!(
@@ -666,13 +884,23 @@ impl OrganizerService {
                             restore_to.display()
                         ))
                     })?;
-                    let moved = atomic_move_no_replace(
-                        current,
-                        restore_to,
-                        allowed_root,
-                        op.blake3_verified.as_deref(),
-                        guard,
-                    )?;
+                    let moved = if is_bundle_op {
+                        atomic_move_dir_no_replace(
+                            current,
+                            restore_to,
+                            allowed_root,
+                            op.blake3_verified.as_deref().unwrap_or(""),
+                            guard,
+                        )?
+                    } else {
+                        atomic_move_no_replace(
+                            current,
+                            restore_to,
+                            allowed_root,
+                            op.blake3_verified.as_deref(),
+                            guard,
+                        )?
+                    };
                     db.with_transaction(|tx| {
                         if let Some(mut entry) = files::get(tx, op.item_id)? {
                             entry.current_path = moved.dst_path.to_string_lossy().into_owned();
@@ -721,16 +949,41 @@ impl OrganizerService {
             return Ok(None);
         };
         let blake3 = file.blake3.as_deref().unwrap_or_default();
-        let canonical_id = duplicate_of_from_metadata(&item).or_else(|| {
-            if blake3.is_empty() {
-                None
-            } else {
-                files::find_canonical_by_blake3(db.conn(), blake3, Some(item.id))
-                    .ok()
-                    .flatten()
-                    .map(|f| f.item_id)
+        let is_bundle = item.kind == ItemKind::Bundle || is_bundle_manifest_hash(blake3);
+        if is_bundle {
+            // Trava 2 (/proc): defer move cleanly if any process of the current UID holds cwd/fd inside.
+            let src_path = Path::new(&file.current_path);
+            let holders = find_processes_using_dir(src_path);
+            if !holders.is_empty() {
+                tracing::info!(
+                    item_id = %item.id,
+                    path = %src_path.display(),
+                    holders = ?holders,
+                    "deferring bundle move because directory is currently in use"
+                );
+                let retry_at = now_secs.saturating_add(30);
+                let _ = db.with_transaction(|tx| {
+                    let mut updated = file.clone();
+                    updated.cooling_until = Some(retry_at);
+                    files::upsert(tx, &updated)
+                });
+                return Ok(None);
             }
-        });
+        }
+        let canonical_id = if is_bundle {
+            None
+        } else {
+            duplicate_of_from_metadata(&item).or_else(|| {
+                if blake3.is_empty() {
+                    None
+                } else {
+                    files::find_canonical_by_blake3(db.conn(), blake3, Some(item.id))
+                        .ok()
+                        .flatten()
+                        .map(|f| f.item_id)
+                }
+            })
+        };
 
         if let Some(canon_id) = canonical_id {
             let moved = Self::quarantine_item(db, config, guard, item_id, canon_id, now_secs)?;
@@ -880,37 +1133,57 @@ impl OrganizerService {
         };
 
         let src_path = PathBuf::from(&file.current_path);
+        let is_bundle = item.kind == ItemKind::Bundle;
         let blake3 = match file.blake3 {
             Some(ref h) => h.clone(),
+            None if is_bundle => scan_bundle_metadata(&src_path)?.manifest_hash,
             None => hash_file_blake3(&src_path)?,
         };
-        let stem = chosen_stem(&file, new_stem, config.organizer.rename_generic_only);
-        let dst_path = resolve_non_colliding_path(&dest_dir, &stem, file.ext.as_deref(), &blake3);
-        let primary_stem_final = dst_path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or(&stem)
-            .to_owned();
-        let primary_name_final = dst_path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("unnamed")
-            .to_owned();
-
-        let sidecar_entries = collect_sidecar_entries(db.conn(), &file, &src_path)?;
-        let primary_move =
-            atomic_move_no_replace(&src_path, &dst_path, allowed_root, Some(&blake3), guard)?;
-        let sidecar_moves = move_sidecars_or_rollback(
-            sidecar_entries,
-            &primary_move,
-            &dest_dir,
-            &src_path,
-            allowed_root,
-            &primary_stem_final,
-            &primary_name_final,
-            &blake3,
-            guard,
-        )?;
+        let (dst_path, primary_name_final, primary_move, sidecar_moves) = if is_bundle {
+            let orig_folder = src_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(&file.original_filename)
+                .to_owned();
+            let dst = resolve_non_colliding_dir_path(&dest_dir, &orig_folder, &blake3);
+            let final_name = dst
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(&orig_folder)
+                .to_owned();
+            let mv =
+                atomic_move_dir_no_replace(&src_path, &dst, allowed_root, &blake3, guard)?;
+            (dst, final_name, mv, Vec::new())
+        } else {
+            let stem = chosen_stem(&file, new_stem, config.organizer.rename_generic_only);
+            let dst = resolve_non_colliding_path(&dest_dir, &stem, file.ext.as_deref(), &blake3);
+            let primary_stem_final = dst
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or(&stem)
+                .to_owned();
+            let final_name = dst
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("unnamed")
+                .to_owned();
+            let sidecar_entries = collect_sidecar_entries(db.conn(), &file, &src_path)?;
+            let mv =
+                atomic_move_no_replace(&src_path, &dst, allowed_root, Some(&blake3), guard)?;
+            let sc_moves = move_sidecars_or_rollback(
+                sidecar_entries,
+                &mv,
+                &dest_dir,
+                &src_path,
+                allowed_root,
+                &primary_stem_final,
+                &final_name,
+                &blake3,
+                guard,
+            )?;
+            (dst, final_name, mv, sc_moves)
+        };
+        let _ = &dst_path;
 
         let sym_outcome = create_or_retarget_recent_symlink(
             &config.paths.recent_symlinks_dir,
@@ -1002,9 +1275,13 @@ pub fn build_item_detail(conn: &Connection, item_id: Uuid) -> CoreResult<Option<
         Vec::new()
     };
 
+    let bmeta = bundle_meta_from_json(&item.metadata_json);
     Ok(Some(ItemDetail {
         transcript_source: item.transcript_source,
         transcript_lang: item.transcript_lang.clone(),
+        bundle_file_count: bmeta.file_count,
+        bundle_total_bytes: bmeta.total_bytes,
+        bundle_archetype: bmeta.archetype,
         item,
         file,
         event,

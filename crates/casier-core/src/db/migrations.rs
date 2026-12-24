@@ -41,10 +41,65 @@ CREATE INDEX IF NOT EXISTS idx_jobs_poll
     ON jobs (status, run_after, priority DESC, id ASC);
 ";
 
+const MIGRATION_V4_SQL: &str = "
+ALTER TABLE items RENAME TO items_old;
+CREATE TABLE items (
+    id TEXT PRIMARY KEY NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('file', 'link', 'note', 'event', 'bundle')),
+    status TEXT NOT NULL CHECK (
+        status IN (
+            'stabilizing',
+            'queued_vlm',
+            'cooling',
+            'needs_review',
+            'archived',
+            'duplicate',
+            'ignored',
+            'missing'
+        )
+    ),
+    title TEXT NOT NULL,
+    summary TEXT NOT NULL DEFAULT '',
+    body_text TEXT NOT NULL DEFAULT '',
+    origin_url TEXT,
+    referrer_url TEXT,
+    origin_domain TEXT,
+    category_slug TEXT,
+    ai_confidence REAL,
+    pinned INTEGER NOT NULL DEFAULT 0 CHECK (pinned IN (0, 1)),
+    metadata_json TEXT NOT NULL DEFAULT '{}',
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    mirror_md_path TEXT,
+    transcript_source TEXT,
+    transcript_lang TEXT
+);
+INSERT INTO items (
+    id, kind, status, title, summary, body_text, origin_url, referrer_url,
+    origin_domain, category_slug, ai_confidence, pinned, metadata_json,
+    created_at, updated_at, mirror_md_path, transcript_source, transcript_lang
+)
+SELECT
+    id, kind, status, title, summary, body_text, origin_url, referrer_url,
+    origin_domain, category_slug, ai_confidence, pinned, metadata_json,
+    created_at, updated_at, mirror_md_path, transcript_source, transcript_lang
+FROM items_old;
+DROP TABLE items_old;
+CREATE INDEX IF NOT EXISTS idx_items_kind_status
+    ON items (kind, status);
+CREATE INDEX IF NOT EXISTS idx_items_category_slug
+    ON items (category_slug);
+CREATE INDEX IF NOT EXISTS idx_items_origin_domain
+    ON items (origin_domain);
+CREATE INDEX IF NOT EXISTS idx_items_created_at
+    ON items (created_at DESC);
+";
+
 struct Migration {
     version: i64,
     name: &'static str,
     sql: &'static str,
+    disable_foreign_keys: bool,
 }
 
 const MIGRATIONS: &[Migration] = &[
@@ -52,16 +107,25 @@ const MIGRATIONS: &[Migration] = &[
         version: 1,
         name: "v1_initial_schema",
         sql: SCHEMA_V1_SQL,
+        disable_foreign_keys: false,
     },
     Migration {
         version: 2,
         name: "v2_items_mirror_md_path",
         sql: MIGRATION_V2_SQL,
+        disable_foreign_keys: false,
     },
     Migration {
         version: 3,
         name: "v3_audio_transcribe_and_transcript_meta",
         sql: MIGRATION_V3_SQL,
+        disable_foreign_keys: true,
+    },
+    Migration {
+        version: 4,
+        name: "v4_items_bundle_kind",
+        sql: MIGRATION_V4_SQL,
+        disable_foreign_keys: true,
     },
 ];
 
@@ -96,13 +160,38 @@ pub fn run_migrations(conn: &mut Connection) -> CoreResult<i64> {
         if migration.version <= current_version {
             continue;
         }
-        let tx = conn.transaction()?;
-        tx.execute_batch(migration.sql)?;
-        tx.execute(
-            "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?1, ?2, ?3)",
-            params![migration.version, migration.name, now_unix_secs()],
-        )?;
-        tx.commit()?;
+        // SQLite ignores `PRAGMA foreign_keys = OFF` inside a transaction; toggle it
+        // (along with `legacy_alter_table = ON` so `RENAME TO *_old` does NOT rewrite child
+        // table FK clauses to `items_old` / `jobs_old`!) outside the transaction.
+        let prev_fk: i64 = if migration.disable_foreign_keys {
+            conn.query_row("PRAGMA foreign_keys", [], |row| row.get(0))
+                .unwrap_or(1)
+        } else {
+            1
+        };
+        if migration.disable_foreign_keys {
+            conn.execute_batch("PRAGMA legacy_alter_table = ON;")?;
+            if prev_fk != 0 {
+                conn.execute_batch("PRAGMA foreign_keys = OFF;")?;
+            }
+        }
+        let apply_res = (|| -> CoreResult<()> {
+            let tx = conn.transaction()?;
+            tx.execute_batch(migration.sql)?;
+            tx.execute(
+                "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?1, ?2, ?3)",
+                params![migration.version, migration.name, now_unix_secs()],
+            )?;
+            tx.commit()?;
+            Ok(())
+        })();
+        if migration.disable_foreign_keys {
+            let _ = conn.execute_batch("PRAGMA legacy_alter_table = OFF;");
+            if prev_fk != 0 {
+                let _ = conn.execute_batch("PRAGMA foreign_keys = ON;");
+            }
+        }
+        apply_res?;
         current_version = migration.version;
     }
 

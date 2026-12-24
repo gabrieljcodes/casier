@@ -14,6 +14,9 @@ pub use reconciler::{LibraryReconciler, ReconcileEvent, ReconcileOutcome};
 /// Default quiet window before a download is considered stabilized.
 pub const DEFAULT_QUIET_WINDOW: Duration = Duration::from_secs(3);
 
+/// Default recursive quiet window before a directory bundle is considered stabilized (anti-unzip).
+pub const DEFAULT_DIR_QUIET_WINDOW: Duration = Duration::from_secs(25);
+
 /// Default grace window before an external removal marks an item as `Missing`.
 pub const DEFAULT_REMOVAL_GRACE: Duration = Duration::from_millis(500);
 
@@ -35,6 +38,8 @@ pub struct WatchConfig {
     pub ignore_globs: Vec<String>,
     /// Quiet period with unchanged `(size, mtime)` before emitting a [`StabilizedFile`].
     pub quiet_window: Duration,
+    /// Recursive quiet period before emitting a stabilized top-level directory bundle.
+    pub dir_quiet_window: Duration,
     /// Grace window before an external removal marks an item as `Missing`.
     pub removal_grace: Duration,
 }
@@ -58,6 +63,7 @@ impl WatchConfig {
             ],
             ignore_globs: config.organizer.ignore_globs.clone(),
             quiet_window: DEFAULT_QUIET_WINDOW,
+            dir_quiet_window: DEFAULT_DIR_QUIET_WINDOW,
             removal_grace: DEFAULT_REMOVAL_GRACE,
         }
     }
@@ -73,6 +79,13 @@ impl WatchConfig {
     #[must_use]
     pub fn with_quiet_window(mut self, quiet_window: Duration) -> Self {
         self.quiet_window = quiet_window;
+        self
+    }
+
+    /// Overrides the recursive directory bundle quiet window.
+    #[must_use]
+    pub fn with_dir_quiet_window(mut self, dir_quiet_window: Duration) -> Self {
+        self.dir_quiet_window = dir_quiet_window;
         self
     }
 

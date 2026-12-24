@@ -54,6 +54,7 @@ fn watch_config(dirs: &TestDirs, quiet_window: Duration, removal_grace: Duration
             "*.download".to_owned(),
         ],
         quiet_window,
+        dir_quiet_window: Duration::from_secs(25),
         removal_grace,
     }
 }
@@ -210,22 +211,19 @@ fn subdirectories_recentes_symlinks_and_temp_files_are_strictly_ignored() {
     let valid_file = dirs.downloads.join("valid.pdf");
     std::fs::write(&valid_file, b"valid").expect("write valid file");
 
+    // Both `valid.pdf` and top-level directory bundle `nested/` are tracked,
+    // while `nested/secret.pdf`, `Recentes/`, hidden files, temp files, and symlinks are ignored.
     let count = watcher.initial_scan(t0).expect("initial scan");
-    assert_eq!(count, 1);
+    assert_eq!(count, 2);
 
-    // Direct notify events for nested/recent/symlink paths must still be ignored.
-    for ignored in [
-        &nested_file,
-        &recent_file,
-        &link_in_downloads,
-        &subdir,
-        &dotfile,
-    ] {
+    // Direct notify events for nested files, recent, symlink, and dotfiles must still be ignored.
+    for ignored in [&nested_file, &recent_file, &link_in_downloads, &dotfile] {
         let ev = Event::new(notify::EventKind::Create(CreateKind::Any)).add_path(ignored.clone());
         watcher.handle_notify_event(&ev, t0);
     }
-    assert_eq!(watcher.pending_count(), 1);
+    assert_eq!(watcher.pending_count(), 2);
 
+    // At t0+5s, only the regular file stabilizes; the bundle waits for its 25s dir_quiet_window.
     let emitted = watcher.poll_stabilized(t0 + Duration::from_secs(5));
     assert_eq!(emitted.len(), 1);
     assert_eq!(emitted[0].path, valid_file);

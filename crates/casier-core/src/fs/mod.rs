@@ -1,6 +1,7 @@
 //! Safe filesystem inspection, naming, sidecar grouping, atomic moves,
 //! symlink collision/GC, self-write suppression, and organizer pipeline.
 
+pub mod bundle_ops;
 pub mod guard;
 pub mod inspect;
 pub mod mover;
@@ -9,6 +10,10 @@ pub mod pipeline;
 pub mod sidecar;
 pub mod symlinks;
 
+pub use bundle_ops::{
+    atomic_move_dir_no_replace, copy_dir_cross_fs_no_replace, find_processes_using_dir,
+    path_is_inside_dir, resolve_non_colliding_dir_path,
+};
 pub use guard::{DEFAULT_GUARD_TTL, SelfWriteGuard, SelfWriteOp};
 pub use inspect::{
     FileInspection, detect_mime, extract_origin_domain, hash_file_blake3, inspect_file, redact_url,

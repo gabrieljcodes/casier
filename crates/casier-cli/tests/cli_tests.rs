@@ -77,6 +77,9 @@ fn sample_detail(id: Uuid) -> ItemDetail {
     ItemDetail {
         transcript_source: None,
         transcript_lang: None,
+        bundle_file_count: None,
+        bundle_total_bytes: None,
+        bundle_archetype: None,
         item: sample_item(id, "Lighting Reference", ItemStatus::Archived),
         file: Some(sample_file(id)),
         event: None,
@@ -518,6 +521,9 @@ fn formatters_core_views_produce_clean_output_and_valid_json() {
             tags: vec!["lighting".to_owned()],
             sidecar_exts: Vec::new(),
             summary_snippet: None,
+            bundle_file_count: None,
+            bundle_total_bytes: None,
+            bundle_archetype: None,
         }],
         next_cursor: Some("cur1".to_owned()),
     };

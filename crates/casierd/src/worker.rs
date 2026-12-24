@@ -573,6 +573,7 @@ async fn load_item_and_file(
     .map_err(|err| casier_core::CoreError::Io(std::io::Error::other(err.to_string())))?
 }
 
+#[allow(clippy::too_many_lines)]
 async fn execute_cpu_extract(
     state: &AppState,
     item_id: Uuid,
@@ -581,6 +582,60 @@ async fn execute_cpu_extract(
         return Ok(None);
     };
     let path = PathBuf::from(&file.current_path);
+    if item.kind == casier_protocol::domain::ItemKind::Bundle {
+        if !path.is_dir() {
+            return Ok(Some(item.status));
+        }
+        let cfg = state.config();
+        let extracted = casier_core::extract::bundle::extract_bundle(&path, &cfg).await?;
+        let thumb_key = extracted.thumb_key;
+        let phash = extracted.phash;
+        let manifest_text = extracted.manifest_text;
+        let scan_meta = extracted.scan.map(|s| {
+            (s.file_count, s.total_bytes, s.archetype, s.truncated, s.manifest_hash)
+        });
+        let db = state.db.clone();
+        let now_secs = now_unix_secs();
+        tokio::task::spawn_blocking(move || {
+            let db_guard = db.lock().unwrap_or_else(PoisonError::into_inner);
+            files::update_extraction_metadata(
+                db_guard.conn(),
+                item_id,
+                thumb_key.as_deref(),
+                phash.as_deref(),
+            )?;
+            if let Some(mut current) = items::get(db_guard.conn(), item_id)? {
+                current.body_text = manifest_text;
+                if let Some((fc, tb, arch, trunc, _)) = scan_meta {
+                    let mut obj = current
+                        .metadata_json
+                        .as_object()
+                        .cloned()
+                        .unwrap_or_default();
+                    obj.insert("bundle_file_count".to_owned(), serde_json::json!(fc));
+                    obj.insert("bundle_total_bytes".to_owned(), serde_json::json!(tb));
+                    obj.insert(
+                        "bundle_archetype".to_owned(),
+                        serde_json::json!(arch.as_str()),
+                    );
+                    obj.insert("bundle_truncated".to_owned(), serde_json::json!(trunc));
+                    current.metadata_json = serde_json::Value::Object(obj);
+                }
+                current.updated_at = now_secs;
+                items::update(db_guard.conn(), &current)?;
+            }
+            Ok::<_, casier_core::CoreError>(())
+        })
+        .await
+        .map_err(|err| casier_core::CoreError::Io(std::io::Error::other(err.to_string())))??;
+
+        if state.cpu_ai.visual_available()
+            && let Some(collage) = extracted.collage_image
+        {
+            embed_single_visual_image(state, item_id, 0, collage).await?;
+        }
+        return Ok(Some(item.status));
+    }
     if !path.is_file() {
         return Ok(Some(item.status));
     }
@@ -905,7 +960,26 @@ async fn execute_cpu_embed(
         embed_text_for_item(state, &item, file_opt.as_ref(), &tag_slugs).await?;
     }
     if visual_available && let Some(ref file) = file_opt {
-        embed_visuals_for_item(state, item_id, file).await?;
+        if item.kind == casier_protocol::domain::ItemKind::Bundle {
+            if let Some(ref tk) = file.thumb_key
+                && !tk.trim().is_empty()
+            {
+                let cfg = state.config();
+                let cache_dir = casier_protocol::expand_path(&cfg.paths.cache_dir)
+                    .unwrap_or_else(|_| cfg.paths.cache_dir.clone());
+                let thumb_path = cache_dir.join("thumbs").join(tk);
+                if thumb_path.is_file()
+                    && let Ok(Ok(img)) = tokio::task::spawn_blocking(move || {
+                        casier_core::extract::thumb::load_bounded_image(&thumb_path)
+                    })
+                    .await
+                {
+                    embed_single_visual_image(state, item_id, 0, img).await?;
+                }
+            }
+        } else {
+            embed_visuals_for_item(state, item_id, file).await?;
+        }
     }
 
     Ok(Some(item.status))
@@ -971,37 +1045,44 @@ async fn embed_visuals_for_item(
 
     for (idx, img) in images.into_iter().enumerate() {
         let sub_index = u32::try_from(idx).unwrap_or(0);
-        let permit = state
-            .cpu_ai
-            .inference_semaphore()
-            .acquire_owned()
-            .await
-            .map_err(|_| {
-                casier_core::CoreError::Conflict("inference semaphore closed".to_owned())
-            })?;
-        let cpu_ai = state.cpu_ai.clone();
-        let (model_id, dims, norm_f16) = tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            let embedder = cpu_ai.visual_embedder()?;
-            let vec = embedder.embed_image(&img)?;
-            let dims = u32::try_from(vec.len()).unwrap_or(0);
-            let bytes = f32_to_f16_le_bytes(&vec);
-            Ok::<_, casier_core::CoreError>((embedder.model_id().to_owned(), dims, bytes))
-        })
-        .await
-        .map_err(|err| casier_core::CoreError::Io(std::io::Error::other(err.to_string())))??;
-
-        let record = VectorRecord {
-            item_id,
-            space: VectorSpace::VisualSiglip2,
-            sub_index,
-            dims,
-            norm_f16,
-            model_id,
-        };
-        persist_and_index_vector(state, record).await?;
+        embed_single_visual_image(state, item_id, sub_index, img).await?;
     }
     Ok(())
+}
+
+async fn embed_single_visual_image(
+    state: &AppState,
+    item_id: Uuid,
+    sub_index: u32,
+    img: image::DynamicImage,
+) -> casier_core::CoreResult<()> {
+    let permit = state
+        .cpu_ai
+        .inference_semaphore()
+        .acquire_owned()
+        .await
+        .map_err(|_| casier_core::CoreError::Conflict("inference semaphore closed".to_owned()))?;
+    let cpu_ai = state.cpu_ai.clone();
+    let (model_id, dims, norm_f16) = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let embedder = cpu_ai.visual_embedder()?;
+        let vec = embedder.embed_image(&img)?;
+        let dims = u32::try_from(vec.len()).unwrap_or(0);
+        let bytes = f32_to_f16_le_bytes(&vec);
+        Ok::<_, casier_core::CoreError>((embedder.model_id().to_owned(), dims, bytes))
+    })
+    .await
+    .map_err(|err| casier_core::CoreError::Io(std::io::Error::other(err.to_string())))??;
+
+    let record = VectorRecord {
+        item_id,
+        space: VectorSpace::VisualSiglip2,
+        sub_index,
+        dims,
+        norm_f16,
+        model_id,
+    };
+    persist_and_index_vector(state, record).await
 }
 
 async fn persist_and_index_vector(

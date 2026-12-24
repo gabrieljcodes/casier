@@ -5,7 +5,8 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 use casier_protocol::{
-    ApiError, CasierConfig, CpuRuntimeStatus, DoctorCheck, DoctorReport, DoctorStatus,
+    ApiError, BundleArchetype, CasierConfig, CpuRuntimeStatus, DoctorCheck, DoctorReport,
+    DoctorStatus,
     DryRunAction, DryRunResponse, ErrorCode, EventEntry, EventInput, FileEntry, GpuActionResponse,
     GpuState, GpuTelemetry, InboxRequest, InboxResponse, IngestRequest, IngestResponse, Item,
     ItemDetail, ItemKind, ItemRelation, ItemStatus, ItemSummary, ItemTag, ItemVectorMeta, Job,
@@ -50,7 +51,18 @@ where
 
 #[test]
 fn domain_enum_strings_match_sqlite_checks() {
-    assert_enum_roundtrip(ItemKind::ALL, &["file", "link", "note", "event"]);
+    assert_enum_roundtrip(ItemKind::ALL, &["file", "link", "note", "event", "bundle"]);
+    assert_enum_roundtrip(
+        BundleArchetype::ALL,
+        &[
+            "media_pack",
+            "app_game",
+            "project",
+            "doc_batch",
+            "audio_batch",
+            "mixed",
+        ],
+    );
     assert_enum_roundtrip(
         ItemStatus::ALL,
         &[
@@ -557,6 +569,9 @@ fn status_search_and_detail_roundtrip_json() {
     assert_json_roundtrip(&ItemDetail {
         transcript_source: None,
         transcript_lang: None,
+        bundle_file_count: None,
+        bundle_total_bytes: None,
+        bundle_archetype: None,
         item,
         file: Some(file),
         event: Some(EventEntry {
@@ -658,6 +673,9 @@ fn marco1_dtos_roundtrip_json() {
             tags: vec!["video-code".to_owned()],
             sidecar_exts: vec!["srt".to_owned()],
             summary_snippet: Some("Code-driven video clip".to_owned()),
+            bundle_file_count: None,
+            bundle_total_bytes: None,
+            bundle_archetype: None,
         }],
         next_cursor: Some("cursor_1".to_owned()),
     });
@@ -684,6 +702,9 @@ fn marco1_dtos_roundtrip_json() {
         sidecars: vec![],
         transcript_source: None,
         transcript_lang: None,
+        bundle_file_count: None,
+        bundle_total_bytes: None,
+        bundle_archetype: None,
     };
     let op = LedgerOp {
         id: 1,
@@ -982,6 +1003,9 @@ dry_run = false
         sidecars: vec![],
         transcript_source: None,
         transcript_lang: None,
+        bundle_file_count: None,
+        bundle_total_bytes: None,
+        bundle_archetype: None,
     };
     let related = RelatedItemSummary {
         item_id: related_id,

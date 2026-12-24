@@ -9,9 +9,9 @@ use uuid::Uuid;
 
 use crate::config::{UiLocale, VlmProfileKind};
 use crate::domain::{
-    EventEntry, FileEntry, GpuState, Item, ItemKind, ItemRelation, ItemStatus, ItemVectorMeta,
-    JobKind, JobStatus, LedgerOp, LedgerOpKind, RelationKind, SearchMode, TagAssignment,
-    TranscriptSource,
+    BundleArchetype, EventEntry, FileEntry, GpuState, Item, ItemKind, ItemRelation, ItemStatus,
+    ItemVectorMeta, JobKind, JobStatus, LedgerOp, LedgerOpKind, RelationKind, SearchMode,
+    TagAssignment, TranscriptSource,
 };
 use crate::error::ProtocolError;
 
@@ -639,6 +639,15 @@ pub struct ItemSummary {
     /// Optional concise AI summary excerpt (`<= 160` chars) for grid/list card display.
     #[serde(default)]
     pub summary_snippet: Option<String>,
+    /// Number of regular files inside an atomic bundle (`item.kind == ItemKind::Bundle`).
+    #[serde(default)]
+    pub bundle_file_count: Option<u64>,
+    /// Total bytes inside an atomic bundle (`item.kind == ItemKind::Bundle`).
+    #[serde(default)]
+    pub bundle_total_bytes: Option<u64>,
+    /// Detected bundle archetype (`media_pack`, `app_game`, `project`, etc.).
+    #[serde(default)]
+    pub bundle_archetype: Option<BundleArchetype>,
 }
 
 /// Response payload for `GET /v1/items`.
@@ -700,6 +709,15 @@ pub struct ItemDetail {
     /// Optional detected/configured language code of the transcript (e.g. `"pt"`, `"en"`).
     #[serde(default)]
     pub transcript_lang: Option<String>,
+    /// Number of regular files inside an atomic bundle (`item.kind == ItemKind::Bundle`).
+    #[serde(default)]
+    pub bundle_file_count: Option<u64>,
+    /// Total bytes inside an atomic bundle (`item.kind == ItemKind::Bundle`).
+    #[serde(default)]
+    pub bundle_total_bytes: Option<u64>,
+    /// Detected bundle archetype (`media_pack`, `app_game`, `project`, etc.).
+    #[serde(default)]
+    pub bundle_archetype: Option<BundleArchetype>,
 }
 
 /// Optional calendar event metadata supplied via [`InboxRequest`].

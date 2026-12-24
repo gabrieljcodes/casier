@@ -74,6 +74,53 @@ string_enum! {
         Note => "note",
         /// A calendar event tracked via `event_entries` and `.ics` vdir mirror.
         Event => "event",
+        /// An atomic directory bundle (media pack, app/game, project, or file batch).
+        Bundle => "bundle",
+    }
+}
+
+string_enum! {
+    /// Deterministic structural archetype detected for an atomic [`ItemKind::Bundle`] directory.
+    pub enum BundleArchetype {
+        /// Collection dominated by images and/or videos (`>= 75%`).
+        MediaPack => "media_pack",
+        /// Extracted game, launcher, mod, or portable desktop binary package.
+        AppGame => "app_game",
+        /// Source code, creative, Godot, Blender, or video editing project directory.
+        Project => "project",
+        /// Batch dominated by PDFs and office/text documents (`>= 75%`).
+        DocBatch => "doc_batch",
+        /// Batch dominated by audio tracks/recordings (`>= 75%`).
+        AudioBatch => "audio_batch",
+        /// Mixed or unclassified directory bundle.
+        Mixed => "mixed",
+    }
+}
+
+/// Extracted lightweight bundle metadata read from `items.metadata_json`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BundleMeta {
+    /// Number of regular files discovered during the bounded scan.
+    pub file_count: Option<u64>,
+    /// Total byte size discovered during the bounded scan.
+    pub total_bytes: Option<u64>,
+    /// Detected deterministic archetype.
+    pub archetype: Option<BundleArchetype>,
+}
+
+/// Extracts optional bundle summary fields stored inside `items.metadata_json`.
+#[must_use]
+pub fn bundle_meta_from_json(metadata: &serde_json::Value) -> BundleMeta {
+    let file_count = metadata.get("bundle_file_count").and_then(serde_json::Value::as_u64);
+    let total_bytes = metadata.get("bundle_total_bytes").and_then(serde_json::Value::as_u64);
+    let archetype = metadata
+        .get("bundle_archetype")
+        .and_then(serde_json::Value::as_str)
+        .and_then(|s| s.parse::<BundleArchetype>().ok());
+    BundleMeta {
+        file_count,
+        total_bytes,
+        archetype,
     }
 }
 

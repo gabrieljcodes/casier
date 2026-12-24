@@ -450,6 +450,7 @@ async fn run_remote_gpu_tick(
         &job,
         &prepared.file,
         &prepared.allowed_categories,
+        prepared.item_kind,
         &raw_json,
         started_instant,
     )
@@ -755,19 +756,21 @@ async fn run_claimed_gpu_job(
         job,
         &prepared.file,
         &prepared.allowed_categories,
+        prepared.item_kind,
         &raw_json,
         started_instant,
     )
     .await;
 }
 
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 async fn finish_claimed_gpu_job(
     state: &AppState,
     loop_state: &mut GpuLoopState,
     job: &Job,
     file: &FileEntry,
     allowed_categories: &[String],
+    item_kind: casier_protocol::domain::ItemKind,
     raw_json: &str,
     started_instant: Instant,
 ) {
@@ -791,10 +794,9 @@ async fn finish_claimed_gpu_job(
     let config = cfg;
     let item_id = job.item_id;
     let now_secs = now_unix_secs();
-    let is_deterministic_ext = file
-        .ext
-        .as_deref()
-        .is_some_and(|e| {
+    let is_bundle_item = item_kind == casier_protocol::domain::ItemKind::Bundle;
+    let is_deterministic_ext = !is_bundle_item
+        && file.ext.as_deref().is_some_and(|e| {
             let lower = e.trim().trim_start_matches('.').to_ascii_lowercase();
             config
                 .categories
@@ -888,6 +890,7 @@ struct PreparedVlmRequest {
     request: VlmRequest,
     file: FileEntry,
     allowed_categories: Vec<String>,
+    item_kind: casier_protocol::domain::ItemKind,
 }
 
 async fn prepare_vlm_request(
@@ -929,7 +932,12 @@ async fn prepare_vlm_request(
         return Ok(None);
     };
 
-    let (image_data_url, is_video_contact_sheet) = build_image_data_url_for_file(state, &file).await;
+    let (image_data_url, is_video_contact_sheet) = if item.kind == casier_protocol::domain::ItemKind::Bundle {
+        let thumb_url = load_bundle_collage_data_url(state, &file).await;
+        (thumb_url, false)
+    } else {
+        build_image_data_url_for_file(state, &file).await
+    };
     let (extracted_text, ocr_text, transcript_text) = split_body_text(&item.body_text);
     let profile = cfg.ai_gpu.active_vlm_profile().ok();
     let is_wide_context = cfg.ai_gpu.effective_remote_profile().is_some()
@@ -988,7 +996,30 @@ async fn prepare_vlm_request(
         request,
         file,
         allowed_categories,
+        item_kind: item.kind,
     }))
+}
+
+async fn load_bundle_collage_data_url(state: &AppState, file: &FileEntry) -> Option<String> {
+    let cfg = state.config();
+    let max_edge = cfg.ai_gpu.max_image_edge_px;
+    if let Some(ref tk) = file.thumb_key
+        && !tk.trim().is_empty()
+    {
+        let cache_dir = casier_protocol::expand_path(&cfg.paths.cache_dir)
+            .unwrap_or_else(|_| cfg.paths.cache_dir.clone());
+        let thumb_path = cache_dir.join("thumbs").join(tk);
+        if thumb_path.is_file() {
+            return tokio::task::spawn_blocking(move || {
+                let img = casier_core::extract::thumb::load_bounded_image(&thumb_path).ok()?;
+                encode_resized_image_data_url(&img, max_edge).ok()
+            })
+            .await
+            .ok()
+            .flatten();
+        }
+    }
+    None
 }
 
 async fn build_image_data_url_for_file(state: &AppState, file: &FileEntry) -> (Option<String>, bool) {

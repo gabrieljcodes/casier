@@ -24,7 +24,7 @@ use crate::gpu::probe::{GpuProbe, NvmlProbe};
 use crate::models::list_model_status;
 
 /// Expected `SQLite` schema version for this `casier` build.
-pub const EXPECTED_SCHEMA_VERSION: i64 = 3;
+pub const EXPECTED_SCHEMA_VERSION: i64 = 4;
 
 /// Required `tesseract` traineddata languages for EN + PT-BR OCR.
 pub const REQUIRED_TESSERACT_LANGS: &[&str] = &["eng", "por"];

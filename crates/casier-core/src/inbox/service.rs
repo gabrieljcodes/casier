@@ -369,6 +369,7 @@ fn compose_item_fields(
                 .clone()
                 .unwrap_or_else(|| "Untitled link".to_owned()),
             ItemKind::Event => "Untitled event".to_owned(),
+            ItemKind::Bundle => "Untitled bundle".to_owned(),
             ItemKind::Note | ItemKind::File => "Untitled note".to_owned(),
         }
     };

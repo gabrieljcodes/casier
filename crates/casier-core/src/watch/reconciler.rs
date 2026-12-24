@@ -436,6 +436,14 @@ impl LibraryReconciler {
             }
         };
 
+        // Never reconcile individual files living inside a tracked bundle directory.
+        if is_inside_tracked_bundle(db.conn(), path) {
+            return Ok(ReconcileOutcome::Ignored {
+                path: path.to_path_buf(),
+                reason: "inside_bundle",
+            });
+        }
+
         self.pending_removals.remove(path);
 
         let path_str = path.to_string_lossy().into_owned();
@@ -460,8 +468,10 @@ impl LibraryReconciler {
             None
         };
 
+        let is_dir = std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_dir());
         let matched = match matched {
             Some(found) => Some(found),
+            None if is_dir => None,
             None => self.find_relocation_candidate_by_blake3(db, path, &path_str)?,
         };
 
@@ -525,8 +535,8 @@ impl LibraryReconciler {
         }
 
         let meta = std::fs::symlink_metadata(path).map_err(|_| "not_found")?;
-        if !meta.file_type().is_file() {
-            return Err("not_regular_file");
+        if !meta.file_type().is_file() && !meta.file_type().is_dir() {
+            return Err("not_regular_file_or_dir");
         }
 
         let (dev, ino) = file_dev_inode(&meta);
@@ -637,6 +647,28 @@ impl LibraryReconciler {
         }
         Ok(())
     }
+}
+
+fn is_inside_tracked_bundle(conn: &rusqlite::Connection, path: &Path) -> bool {
+    let mut ancestor = path.parent();
+    while let Some(dir) = ancestor {
+        let dir_str = dir.to_string_lossy();
+        let found: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM items i
+                 JOIN file_entries f ON f.item_id = i.id
+                 WHERE i.kind = 'bundle' AND f.current_path = ?1
+                 LIMIT 1",
+                [dir_str.as_ref()],
+                |row| row.get(0),
+            )
+            .ok();
+        if found.is_some() {
+            return true;
+        }
+        ancestor = dir.parent();
+    }
+    false
 }
 
 fn expand_ignored_subdirs(dirs: &[PathBuf]) -> Vec<PathBuf> {

@@ -25,19 +25,23 @@ const TEMP_EXTENSIONS: &[&str] = &[
 /// Soft cap before stale (deleted) entries are pruned from the emitted signature cache.
 const MAX_EMITTED_CACHE: usize = 4096;
 
-/// A top-level regular file in `downloads_dir` whose size and mtime stayed unchanged
-/// for the configured `quiet_window`.
+/// A top-level regular file or directory bundle in `downloads_dir` whose signature
+/// remained unchanged for its stabilization quiet window.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StabilizedFile {
-    /// Path to the stabilized regular file.
+    /// Path to the stabilized regular file or top-level directory bundle.
     pub path: PathBuf,
+    /// `true` when `path` is a top-level directory bundle (`ItemKind::Bundle`).
+    pub is_dir: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct FileSignature {
+    entry_count: u64,
     size_bytes: u64,
     mtime_secs: i64,
     mtime_nanos: u32,
+    is_dir: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,6 +62,7 @@ pub struct DownloadsWatcher {
     canonical_recent_dir: Option<PathBuf>,
     ignore_globs: GlobSet,
     quiet_window: Duration,
+    dir_quiet_window: Duration,
     pending: BTreeMap<PathBuf, PendingEntry>,
     emitted: HashMap<PathBuf, FileSignature>,
 }
@@ -82,6 +87,7 @@ impl DownloadsWatcher {
             canonical_recent_dir,
             ignore_globs,
             quiet_window: config.quiet_window,
+            dir_quiet_window: config.dir_quiet_window,
             pending: BTreeMap::new(),
             emitted: HashMap::new(),
         })
@@ -170,8 +176,8 @@ impl DownloadsWatcher {
         }
     }
 
-    /// Checks all pending entries as of `now` and returns files whose `(size, mtime)`
-    /// remained unchanged for at least `quiet_window` and that still exist as regular files.
+    /// Checks all pending entries as of `now` and returns files/directories whose signature
+    /// remained unchanged for at least their quiet window (`dir_quiet_window` for bundles).
     pub fn poll_stabilized(&mut self, now: Instant) -> Vec<StabilizedFile> {
         let mut ready = Vec::new();
         let mut drop_paths = Vec::new();
@@ -187,18 +193,33 @@ impl DownloadsWatcher {
                 drop_paths.push(path.clone());
                 continue;
             };
-            if !meta.file_type().is_file() {
+            let ft = meta.file_type();
+            let current_sig = if ft.is_file() {
+                signature_from_metadata(&meta)
+            } else if ft.is_dir() {
+                if let Some(sig) = compute_dir_signature(path) {
+                    sig
+                } else {
+                    // Contains active temp/lock file (e.g. `.part`, `.git/index.lock`) -> reset clock.
+                    refresh_updates.push((path.clone(), entry.signature));
+                    continue;
+                }
+            } else {
                 drop_paths.push(path.clone());
                 continue;
-            }
+            };
 
-            let current_sig = signature_from_metadata(&meta);
             if current_sig != entry.signature {
                 refresh_updates.push((path.clone(), current_sig));
                 continue;
             }
 
-            if now.saturating_duration_since(entry.last_change_at) >= self.quiet_window {
+            let required_wait = if current_sig.is_dir {
+                self.dir_quiet_window
+            } else {
+                self.quiet_window
+            };
+            if now.saturating_duration_since(entry.last_change_at) >= required_wait {
                 ready.push((path.clone(), current_sig));
             }
         }
@@ -221,7 +242,10 @@ impl DownloadsWatcher {
         for (path, sig) in ready {
             self.pending.remove(&path);
             self.emitted.insert(path.clone(), sig);
-            emitted_now.push(StabilizedFile { path });
+            emitted_now.push(StabilizedFile {
+                path,
+                is_dir: sig.is_dir,
+            });
         }
 
         if self.emitted.len() > MAX_EMITTED_CACHE {
@@ -236,11 +260,18 @@ impl DownloadsWatcher {
         self.pending.len()
     }
 
-    /// Returns the earliest deadline at which a pending file may stabilize.
+    /// Returns the earliest deadline at which a pending entry may stabilize.
     pub fn next_deadline(&self) -> Option<Instant> {
         self.pending
             .values()
-            .filter_map(|entry| entry.last_change_at.checked_add(self.quiet_window))
+            .filter_map(|entry| {
+                let wait = if entry.signature.is_dir {
+                    self.dir_quiet_window
+                } else {
+                    self.quiet_window
+                };
+                entry.last_change_at.checked_add(wait)
+            })
             .min()
     }
 
@@ -265,12 +296,19 @@ impl DownloadsWatcher {
             self.forget_path(path);
             return false;
         };
-        if !meta.file_type().is_file() {
+        let ft = meta.file_type();
+        let sig = if ft.is_file() {
+            signature_from_metadata(&meta)
+        } else if ft.is_dir() {
+            let Some(s) = compute_dir_signature(path) else {
+                // Active temp/lock file inside directory — track placeholder or defer.
+                return false;
+            };
+            s
+        } else {
             self.forget_path(path);
             return false;
-        }
-
-        let sig = signature_from_metadata(&meta);
+        };
         if self.emitted.get(path) == Some(&sig) {
             return false;
         }
@@ -317,7 +355,7 @@ impl DownloadsWatcher {
         let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
             return false;
         };
-        if file_name.is_empty() || self.ignore_globs.is_match(file_name) {
+        if file_name.is_empty() || file_name.starts_with('.') || self.ignore_globs.is_match(file_name) {
             return false;
         }
         if has_temp_extension(path) {
@@ -380,8 +418,79 @@ fn signature_from_metadata(meta: &std::fs::Metadata) -> FileSignature {
     };
 
     FileSignature {
+        entry_count: 1,
         size_bytes: meta.len(),
         mtime_secs,
         mtime_nanos,
+        is_dir: false,
     }
+}
+
+/// Computes a bounded recursive quiescence signature for a top-level directory bundle.
+///
+/// Returns `None` if an active partial-download or lock file (`.part`, `.crdownload`,
+/// `.tmp`, `.partial`, `.git/index.lock`) is detected anywhere inside the bounded scan.
+fn compute_dir_signature(root: &Path) -> Option<FileSignature> {
+    use crate::extract::bundle::{MAX_BUNDLE_DEPTH, MAX_BUNDLE_ENTRIES};
+
+    let mut entry_count = 0_u64;
+    let mut size_bytes = 0_u64;
+    let mut max_mtime = (0_i64, 0_u32);
+    let mut stack = vec![(root.to_path_buf(), 0_usize)];
+
+    while let Some((dir, depth)) = stack.pop() {
+        let Ok(iter) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in iter.filter_map(Result::ok) {
+            let p = entry.path();
+            let Ok(meta) = std::fs::symlink_metadata(&p) else {
+                continue;
+            };
+            let ft = meta.file_type();
+            if ft.is_symlink() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name == "index.lock" && dir.file_name().is_some_and(|n| n == ".git") {
+                return None;
+            }
+            if ft.is_file() && has_temp_extension(&p) {
+                return None;
+            }
+
+            let sig = signature_from_metadata(&meta);
+            let m = (sig.mtime_secs, sig.mtime_nanos);
+            if m > max_mtime {
+                max_mtime = m;
+            }
+
+            if ft.is_file() {
+                entry_count = entry_count.saturating_add(1);
+                size_bytes = size_bytes.saturating_add(sig.size_bytes);
+                if entry_count >= MAX_BUNDLE_ENTRIES as u64 {
+                    break;
+                }
+            } else if ft.is_dir() && depth < MAX_BUNDLE_DEPTH {
+                if name == ".git" {
+                    if p.join("index.lock").exists() {
+                        return None;
+                    }
+                    continue;
+                }
+                stack.push((p, depth + 1));
+            }
+        }
+        if entry_count >= MAX_BUNDLE_ENTRIES as u64 {
+            break;
+        }
+    }
+
+    Some(FileSignature {
+        entry_count,
+        size_bytes,
+        mtime_secs: max_mtime.0,
+        mtime_nanos: max_mtime.1,
+        is_dir: true,
+    })
 }

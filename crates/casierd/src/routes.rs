@@ -858,6 +858,7 @@ fn resolve_path_candidates(raw: &str) -> Option<Vec<String>> {
     Some(candidates)
 }
 
+#[allow(clippy::too_many_lines)]
 async fn list_items(
     State(state): State<AppState>,
     query_res: Result<Query<ListItemsQuery>, QueryRejection>,
@@ -934,7 +935,7 @@ async fn list_items(
         let all_ids: Vec<Uuid> = rows.iter().map(|item| item.id).collect();
         let file_ids: Vec<Uuid> = rows
             .iter()
-            .filter(|item| item.kind == ItemKind::File)
+            .filter(|item| matches!(item.kind, ItemKind::File | ItemKind::Bundle))
             .map(|item| item.id)
             .collect();
         let mut sidecar_map = files::list_sidecar_exts_for_items(conn, &file_ids)?;
@@ -942,7 +943,7 @@ async fn list_items(
 
         let mut summaries = Vec::with_capacity(rows.len());
         for item in rows {
-            let file = if item.kind == ItemKind::File {
+            let file = if matches!(item.kind, ItemKind::File | ItemKind::Bundle) {
                 files::get(conn, item.id)?
             } else {
                 None
@@ -950,12 +951,16 @@ async fn list_items(
             let item_tags = tags_map.remove(&item.id).unwrap_or_default();
             let sidecar_exts = sidecar_map.remove(&item.id).unwrap_or_default();
             let summary_snippet = build_summary_snippet(&item.summary);
+            let bmeta = casier_protocol::bundle_meta_from_json(&item.metadata_json);
             summaries.push(ItemSummary {
                 item,
                 file,
                 tags: item_tags,
                 sidecar_exts,
                 summary_snippet,
+                bundle_file_count: bmeta.file_count,
+                bundle_total_bytes: bmeta.total_bytes,
+                bundle_archetype: bmeta.archetype,
             });
         }
         Ok((summaries, next))

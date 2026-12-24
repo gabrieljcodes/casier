@@ -3,6 +3,7 @@
 //! optional `tesseract` OCR under a shared concurrency semaphore.
 
 pub mod archive;
+pub mod bundle;
 pub mod ocr;
 pub mod pdf;
 pub mod subprocess;
@@ -23,6 +24,11 @@ use tokio::sync::Semaphore;
 use crate::error::{CoreError, CoreResult};
 
 pub use archive::{MAX_ARCHIVE_ENTRY_NAME_LEN, list_archive_entries};
+pub use bundle::{
+    BUNDLE_HASH_PREFIX, BundleExtracted, BundleScanResult, MAX_BUNDLE_DEPTH, MAX_BUNDLE_ENTRIES,
+    build_bundle_collage_2x2, build_bundle_manifest_text, default_category_for_archetype,
+    extract_bundle, is_bundle_manifest_hash, scan_bundle_metadata, strip_bundle_hash_prefix,
+};
 pub use ocr::run_tesseract_ocr;
 pub use pdf::{extract_pdf_text, render_pdf_cover};
 pub use subprocess::{

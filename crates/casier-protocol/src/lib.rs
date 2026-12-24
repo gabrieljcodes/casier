@@ -25,8 +25,9 @@ pub use config::{
     default_uds_path_with_lookup, default_vlm_profiles, expand_path, expand_path_with_lookup,
 };
 pub use domain::{
-    EventEntry, FileEntry, GpuState, Item, ItemKind, ItemRelation, ItemStatus, ItemTag,
-    ItemVectorMeta, Job, JobKind, JobStatus, LedgerOp, LedgerOpKind, RelationKind, RoutingFeedback,
-    SearchMode, Tag, TagAssignment, TagSource, TranscriptSource, VectorRecord, VectorSpace,
+    BundleArchetype, BundleMeta, EventEntry, FileEntry, GpuState, Item, ItemKind, ItemRelation,
+    ItemStatus, ItemTag, ItemVectorMeta, Job, JobKind, JobStatus, LedgerOp, LedgerOpKind,
+    RelationKind, RoutingFeedback, SearchMode, Tag, TagAssignment, TagSource, TranscriptSource,
+    VectorRecord, VectorSpace, bundle_meta_from_json,
 };
 pub use error::ProtocolError;
