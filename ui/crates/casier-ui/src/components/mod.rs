@@ -83,9 +83,146 @@ pub fn is_audio_or_video(detail: &casier_protocol::ItemDetail) -> bool {
     })
 }
 
+/// Formats the compact header metadata line for [`InspectorView`] and [`QuickLookModal`].
+///
+/// Bundles render as `FOLDER · <N> files · <size>` (localized via `i18n`); regular files render
+/// as `<EXT> · <size>`. When `category_label` is provided it is appended with ` · `.
+#[must_use]
+pub fn format_item_header_meta(
+    detail: &casier_protocol::ItemDetail,
+    category_label: Option<&str>,
+    strings: &crate::i18n::Strings,
+) -> String {
+    let base = match detail.item.kind {
+        casier_protocol::ItemKind::Bundle => {
+            let count = detail.bundle_file_count.unwrap_or(0);
+            let bytes = detail
+                .bundle_total_bytes
+                .or_else(|| detail.file.as_ref().map(|f| f.size_bytes.max(0).cast_unsigned()))
+                .unwrap_or(0);
+            format!(
+                "{} · {count} {} · {}",
+                strings.bundle_badge_prefix,
+                strings.bundle_files_unit,
+                format_bytes(i64::try_from(bytes).unwrap_or(i64::MAX))
+            )
+        }
+        casier_protocol::ItemKind::File => detail.file.as_ref().map_or_else(
+            || detail.item.kind.as_str().to_ascii_uppercase(),
+            |f| {
+                format!(
+                    "{} · {}",
+                    f.ext.as_deref().unwrap_or("file").to_ascii_uppercase(),
+                    format_bytes(f.size_bytes)
+                )
+            },
+        ),
+        _ => detail.item.kind.as_str().to_ascii_uppercase(),
+    };
+    match category_label.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(cat) => format!("{base} · {cat}"),
+        None => base,
+    }
+}
+
+/// Returns `(placeholder_text, highlight_pending)` for an empty AI summary based on `vlm_job_status`.
+#[must_use]
+pub fn ai_description_placeholder(
+    detail: &casier_protocol::ItemDetail,
+    strings: &crate::i18n::Strings,
+) -> (&'static str, bool) {
+    match detail.vlm_job_status {
+        Some(casier_protocol::JobStatus::Running) => (strings.insp_ai_desc_running, true),
+        Some(casier_protocol::JobStatus::Queued) => (strings.insp_ai_desc_queued, true),
+        _ => (strings.insp_no_ai_desc, false),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn formats_bundle_header_and_vlm_pending_placeholders() {
+        use casier_protocol::{
+            BundleArchetype, FileEntry, Item, ItemDetail, ItemKind, ItemStatus, JobStatus,
+            UiLocale,
+        };
+        use uuid::Uuid;
+
+        let id = Uuid::now_v7();
+        let mut detail = ItemDetail {
+            item: Item {
+                id,
+                kind: ItemKind::Bundle,
+                status: ItemStatus::Archived,
+                title: "Kittew".to_owned(),
+                summary: String::new(),
+                body_text: String::new(),
+                origin_url: None,
+                referrer_url: None,
+                origin_domain: None,
+                category_slug: Some("art-packs-collections".to_owned()),
+                ai_confidence: Some(0.9),
+                pinned: false,
+                mirror_md_path: None,
+                transcript_source: None,
+                transcript_lang: None,
+                metadata_json: serde_json::json!({}),
+                created_at: 1,
+                updated_at: 1,
+            },
+            file: Some(FileEntry {
+                item_id: id,
+                group_id: None,
+                is_sidecar_of: None,
+                original_filename: "Kittew".to_owned(),
+                suggested_filename: None,
+                current_path: "/tmp/Kittew".to_owned(),
+                recent_symlink_path: None,
+                mirror_md_path: None,
+                mime_type: Some("inode/directory".to_owned()),
+                ext: None,
+                size_bytes: 2048,
+                blake3: Some("bundle:abc".to_owned()),
+                phash: None,
+                dev_id: None,
+                inode: None,
+                thumb_key: None,
+                cooling_until: None,
+                archived_at: None,
+            }),
+            event: None,
+            tags: Vec::new(),
+            vectors: Vec::new(),
+            relations: Vec::new(),
+            ledger_ops: Vec::new(),
+            sidecars: Vec::new(),
+            transcript_source: None,
+            transcript_lang: None,
+            bundle_file_count: Some(500),
+            bundle_total_bytes: Some(2048),
+            bundle_archetype: Some(BundleArchetype::MediaPack),
+            vlm_job_status: None,
+        };
+
+        let en = crate::i18n::strings(UiLocale::En);
+        let pt = crate::i18n::strings(UiLocale::PtBr);
+        assert_eq!(
+            format_item_header_meta(&detail, Some("Art Packs"), en),
+            "FOLDER · 500 files · 2 KB · Art Packs"
+        );
+        assert_eq!(
+            format_item_header_meta(&detail, Some("Coleções"), pt),
+            "PASTA · 500 arquivos · 2 KB · Coleções"
+        );
+
+        assert_eq!(ai_description_placeholder(&detail, en), (en.insp_no_ai_desc, false));
+        detail.vlm_job_status = Some(JobStatus::Queued);
+        assert_eq!(ai_description_placeholder(&detail, en), (en.insp_ai_desc_queued, true));
+        detail.vlm_job_status = Some(JobStatus::Running);
+        assert_eq!(ai_description_placeholder(&detail, pt), (pt.insp_ai_desc_running, true));
+    }
 
     #[test]
     fn splits_body_and_transcript_cleanly() {

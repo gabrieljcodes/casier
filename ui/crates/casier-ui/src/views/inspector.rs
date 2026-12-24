@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use casier_protocol::{ItemDetail, ItemStatus, TagSource};
+use casier_protocol::{ItemDetail, ItemStatus, JobStatus, TagSource};
 use gpui::{
     Context, Entity, EventEmitter, ObjectFit, SharedString, Subscription, Window, div, img,
     prelude::*, px,
@@ -17,7 +17,10 @@ use gpui::{
 use uuid::Uuid;
 
 use crate::bridge::DaemonBridge;
-use crate::components::{format_bytes, is_audio_or_video, split_body_and_transcript};
+use crate::components::{
+    ai_description_placeholder, format_bytes, format_item_header_meta, is_audio_or_video,
+    split_body_and_transcript,
+};
 use crate::desktop::{select_open_target, select_reveal_path};
 use crate::i18n;
 use crate::state::{CatalogEntity, InspectorAction, InspectorEntity, NavEntity};
@@ -442,22 +445,8 @@ impl InspectorView {
         }
 
         // Title + kind/category line
-        let meta_line = match (&detail.file, &category_folder) {
-            (Some(f), Some(folder)) => format!(
-                "{} · {} · {folder}",
-                f.ext.as_deref().unwrap_or("file").to_ascii_uppercase(),
-                format_bytes(f.size_bytes)
-            ),
-            (Some(f), None) => format!(
-                "{} · {}",
-                f.ext.as_deref().unwrap_or("file").to_ascii_uppercase(),
-                format_bytes(f.size_bytes)
-            ),
-            (None, Some(folder)) => {
-                format!("{} · {folder}", detail.item.kind.as_str().to_ascii_uppercase())
-            }
-            (None, None) => detail.item.kind.as_str().to_ascii_uppercase(),
-        };
+        let strings = i18n::strings(self.nav.read(cx).locale);
+        let meta_line = format_item_header_meta(detail, category_folder.as_deref(), strings);
 
         content = content
             .child(
@@ -489,13 +478,19 @@ impl InspectorView {
         }
 
         // 1) Descrição da IA + Confiança
-        let mut ai_desc = section_card(i18n::strings(self.nav.read(cx).locale).insp_sec_ai_desc, &t);
-        if detail.item.summary.trim().is_empty() {
+        let mut ai_desc = section_card(strings.insp_sec_ai_desc, &t);
+        let summary_empty = detail.item.summary.trim().is_empty();
+        let vlm_pending = matches!(
+            detail.vlm_job_status,
+            Some(JobStatus::Queued | JobStatus::Running)
+        );
+        if summary_empty {
+            let (msg, highlight) = ai_description_placeholder(detail, strings);
             ai_desc = ai_desc.child(
                 div()
                     .text_size(px(font_size::XS))
-                    .text_color(t.text_muted)
-                    .child(i18n::strings(self.nav.read(cx).locale).insp_no_ai_desc),
+                    .text_color(if highlight { t.brass } else { t.text_muted })
+                    .child(msg),
             );
         } else {
             ai_desc = ai_desc.child(
@@ -506,7 +501,9 @@ impl InspectorView {
                     .child(detail.item.summary.clone()),
             );
         }
-        if let Some(conf) = detail.item.ai_confidence {
+        if let Some(conf) = detail.item.ai_confidence
+            && !(summary_empty && vlm_pending)
+        {
             let pct = (conf * 100.0).clamp(0.0, 100.0);
             ai_desc = ai_desc.child(
                 div()

@@ -2295,6 +2295,7 @@ mod tests {
                 bundle_file_count: None,
                 bundle_total_bytes: None,
                 bundle_archetype: None,
+                vlm_job_status: None,
             });
             cx.notify();
         });
@@ -2791,6 +2792,7 @@ mod tests {
             bundle_file_count: None,
             bundle_total_bytes: None,
             bundle_archetype: None,
+            vlm_job_status: None,
         };
         let detail1 = ItemDetail {
             item: entries[1].item.clone(),
@@ -2806,6 +2808,7 @@ mod tests {
             bundle_file_count: None,
             bundle_total_bytes: None,
             bundle_archetype: None,
+            vlm_job_status: None,
         };
 
         catalog.update(&mut cx, |cat, cx| {

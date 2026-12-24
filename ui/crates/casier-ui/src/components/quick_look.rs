@@ -13,7 +13,10 @@ use gpui::{
 use uuid::Uuid;
 
 use crate::bridge::{CancellableOp, DaemonBridge, ThumbFetchError};
-use crate::components::{format_bytes, is_audio_or_video, split_body_and_transcript};
+use crate::components::{
+    ai_description_placeholder, format_item_header_meta, is_audio_or_video,
+    split_body_and_transcript,
+};
 use crate::desktop::{select_open_target, select_reveal_path};
 use crate::i18n;
 use crate::state::NavEntity;
@@ -745,14 +748,7 @@ impl QuickLookModal {
             .gap(px(12.0));
 
         // Filename & category header
-        let file_meta = detail.file.as_ref().map(|f| {
-            format!(
-                "{} · {} · {}",
-                f.ext.as_deref().unwrap_or("file").to_ascii_uppercase(),
-                format_bytes(f.size_bytes),
-                category_label
-            )
-        });
+        let file_meta = format_item_header_meta(detail, Some(category_label.as_str()), strings);
         pane = pane.child(
             div()
                 .flex()
@@ -772,7 +768,7 @@ impl QuickLookModal {
                         .text_size(px(font_size::XS))
                         .text_color(t.text_secondary)
                         .font_features(tabular_nums())
-                        .child(file_meta.unwrap_or_else(|| category_label.clone())),
+                        .child(file_meta),
                 ),
         );
 
@@ -852,18 +848,24 @@ impl QuickLookModal {
         pane = pane.child(actions);
 
         // Full AI Description
+        let summary_empty = detail.item.summary.trim().is_empty();
+        let (empty_desc, highlight_pending) = ai_description_placeholder(detail, strings);
         pane = pane.child(
             ql_card(strings.ql_sec_ai_desc, &t).child(
                 div()
                     .font_family(FONT_SANS)
                     .text_size(px(font_size::SM))
-                    .text_color(if detail.item.summary.trim().is_empty() {
-                        t.text_muted
+                    .text_color(if summary_empty {
+                        if highlight_pending {
+                            t.brass
+                        } else {
+                            t.text_muted
+                        }
                     } else {
                         t.text_primary
                     })
-                    .child(if detail.item.summary.trim().is_empty() {
-                        strings.insp_no_ai_desc.to_owned()
+                    .child(if summary_empty {
+                        empty_desc.to_owned()
                     } else {
                         detail.item.summary.clone()
                     }),
