@@ -724,7 +724,9 @@ async fn get_item_preview(
     let ext = file.ext.as_deref().unwrap_or("").to_ascii_lowercase();
     let timeout = Duration::from_secs(state.config().ai_cpu.subprocess_timeout_secs.max(1));
 
-    let encoded: Result<Vec<u8>, CoreError> = if mime.starts_with("video/")
+    let encoded: Result<Vec<u8>, CoreError> = if mime == "inode/directory" || contained.is_dir() {
+        read_cached_thumb_fallback(&state, file.thumb_key.as_deref()).await
+    } else if mime.starts_with("video/")
         || matches!(ext.as_str(), "mp4" | "mkv" | "webm" | "mov" | "avi" | "m4v" | "mpg")
     {
         match extract_video_keyframes(&contained, timeout).await {
@@ -774,7 +776,10 @@ async fn read_cached_thumb_fallback(
         .filter(|k| is_safe_thumb_key(k))
         .ok_or_else(|| CoreError::NotFound("preview unavailable".to_owned()))?
         .to_owned();
-    let thumbs_root = state.config().paths.cache_dir.join("thumbs");
+    let cfg = state.config();
+    let cache_dir = casier_protocol::expand_path(&cfg.paths.cache_dir)
+        .unwrap_or_else(|_| cfg.paths.cache_dir.clone());
+    let thumbs_root = cache_dir.join("thumbs");
     let candidate = thumbs_root.join(&key);
     tokio::task::spawn_blocking(move || {
         let contained = validate_within_root(&candidate, &thumbs_root)?;

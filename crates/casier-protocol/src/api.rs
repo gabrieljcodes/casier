@@ -718,6 +718,9 @@ pub struct ItemDetail {
     /// Detected bundle archetype (`media_pack`, `app_game`, `project`, etc.).
     #[serde(default)]
     pub bundle_archetype: Option<BundleArchetype>,
+    /// Current lifecycle status of this item's `gpu_vlm` background job, if any.
+    #[serde(default)]
+    pub vlm_job_status: Option<JobStatus>,
 }
 
 /// Optional calendar event metadata supplied via [`InboxRequest`].

@@ -80,6 +80,7 @@ fn sample_detail(id: Uuid) -> ItemDetail {
         bundle_file_count: None,
         bundle_total_bytes: None,
         bundle_archetype: None,
+        vlm_job_status: None,
         item: sample_item(id, "Lighting Reference", ItemStatus::Archived),
         file: Some(sample_file(id)),
         event: None,

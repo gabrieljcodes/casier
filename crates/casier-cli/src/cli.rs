@@ -165,7 +165,7 @@ pub struct RetriageArgs {
     #[arg(long, value_name = "SLUG")]
     pub category: Option<String>,
 
-    /// Media kind to re-enqueue (`image`, `video`, `audio`, or `all`; defaults to `image`).
+    /// Media kind to re-enqueue (`image`, `video`, `audio`, `bundle`, or `all`; defaults to `image`).
     #[arg(long, value_name = "KIND")]
     pub kind: Option<String>,
 

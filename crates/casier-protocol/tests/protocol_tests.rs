@@ -572,6 +572,7 @@ fn status_search_and_detail_roundtrip_json() {
         bundle_file_count: None,
         bundle_total_bytes: None,
         bundle_archetype: None,
+        vlm_job_status: None,
         item,
         file: Some(file),
         event: Some(EventEntry {
@@ -705,6 +706,7 @@ fn marco1_dtos_roundtrip_json() {
         bundle_file_count: None,
         bundle_total_bytes: None,
         bundle_archetype: None,
+        vlm_job_status: None,
     };
     let op = LedgerOp {
         id: 1,
@@ -1006,6 +1008,7 @@ dry_run = false
         bundle_file_count: None,
         bundle_total_bytes: None,
         bundle_archetype: None,
+        vlm_job_status: None,
     };
     let related = RelatedItemSummary {
         item_id: related_id,

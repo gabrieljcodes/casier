@@ -7,7 +7,7 @@ use casier_protocol::api::{
 };
 use casier_protocol::config::{CasierConfig, CategoryConfig};
 use casier_protocol::domain::{
-    FileEntry, Item, ItemKind, ItemStatus, JobKind, LedgerOp, LedgerOpKind, TagSource,
+    FileEntry, Item, ItemKind, ItemStatus, JobKind, JobStatus, LedgerOp, LedgerOpKind, TagSource,
     VectorSpace, bundle_meta_from_json,
 };
 use globset::{Glob, GlobSet, GlobSetBuilder};
@@ -139,6 +139,7 @@ impl OrganizerService {
                 bundle_file_count: None,
                 bundle_total_bytes: None,
                 bundle_archetype: None,
+                vlm_job_status: None,
                 item: prepared.item,
                 file: Some(prepared.file_entry),
                 event: None,
@@ -328,6 +329,7 @@ impl OrganizerService {
                 bundle_file_count: Some(scan.file_count),
                 bundle_total_bytes: Some(scan.total_bytes),
                 bundle_archetype: Some(scan.archetype),
+                vlm_job_status: None,
                 item,
                 file: Some(file_entry),
                 event: None,
@@ -689,8 +691,9 @@ impl OrganizerService {
         Self::enqueue_retriage_filtered(db, category_slug, None, false, limit, now_secs)
     }
 
-    /// Re-enqueues `gpu_vlm` jobs with optional `kind` (`"image"`, `"video"`, `"audio"`, `"all"`)
-    /// and `missing_summary` filters while strictly skipping `pinned = 1` items.
+    /// Re-enqueues `gpu_vlm` jobs with optional `kind` (`"image"`, `"video"`, `"audio"`,
+    /// `"bundle"`, or `"all"`) and `missing_summary` filters while strictly skipping `pinned = 1`
+    /// items.
     pub fn enqueue_retriage_filtered(
         db: &mut Database,
         category_slug: Option<&str>,
@@ -711,18 +714,19 @@ impl OrganizerService {
             .as_deref()
         {
             None | Some("image" | "images") => {
-                " AND (LOWER(COALESCE(f.mime_type, '')) LIKE 'image/%' OR LOWER(COALESCE(f.ext, '')) IN ('png','jpg','jpeg','webp','gif','bmp','tif','tiff','avif'))"
+                " AND i.kind = 'file' AND f.is_sidecar_of IS NULL AND (LOWER(COALESCE(f.mime_type, '')) LIKE 'image/%' OR LOWER(COALESCE(f.ext, '')) IN ('png','jpg','jpeg','webp','gif','bmp','tif','tiff','avif'))"
             }
             Some("video" | "videos") => {
-                " AND (LOWER(COALESCE(f.mime_type, '')) LIKE 'video/%' OR LOWER(COALESCE(f.ext, '')) IN ('mp4','mkv','webm','mov','avi','m4v','flv','wmv','ogv','ts'))"
+                " AND i.kind = 'file' AND f.is_sidecar_of IS NULL AND (LOWER(COALESCE(f.mime_type, '')) LIKE 'video/%' OR LOWER(COALESCE(f.ext, '')) IN ('mp4','mkv','webm','mov','avi','m4v','flv','wmv','ogv','ts'))"
             }
             Some("audio" | "audios") => {
-                " AND (LOWER(COALESCE(f.mime_type, '')) LIKE 'audio/%' OR LOWER(COALESCE(f.ext, '')) IN ('mp3','wav','ogg','opus','m4a','flac','aac','wma'))"
+                " AND i.kind = 'file' AND f.is_sidecar_of IS NULL AND (LOWER(COALESCE(f.mime_type, '')) LIKE 'audio/%' OR LOWER(COALESCE(f.ext, '')) IN ('mp3','wav','ogg','opus','m4a','flac','aac','wma'))"
             }
-            Some("all") => "",
+            Some("bundle" | "bundles") => " AND i.kind = 'bundle'",
+            Some("all") => " AND i.kind IN ('file', 'bundle') AND f.is_sidecar_of IS NULL",
             Some(other) => {
                 return Err(CoreError::Validation(format!(
-                    "invalid retriage kind `{other}`; expected image, video, audio, or all"
+                    "invalid retriage kind `{other}`; expected image, video, audio, bundle, or all"
                 )));
             }
         };
@@ -732,9 +736,7 @@ impl OrganizerService {
                 "SELECT i.id, i.pinned
                  FROM items i
                  JOIN file_entries f ON f.item_id = i.id
-                 WHERE i.kind = 'file'
-                   AND f.is_sidecar_of IS NULL
-                   AND i.status NOT IN ('duplicate', 'missing', 'ignored')",
+                 WHERE i.status NOT IN ('duplicate', 'missing', 'ignored')",
             );
             sql.push_str(kind_clause);
             if missing_summary {
@@ -1276,12 +1278,15 @@ pub fn build_item_detail(conn: &Connection, item_id: Uuid) -> CoreResult<Option<
     };
 
     let bmeta = bundle_meta_from_json(&item.metadata_json);
+    let vlm_job_status: Option<JobStatus> =
+        jobs::get_by_item_and_kind(conn, item_id, JobKind::GpuVlm)?.map(|j| j.status);
     Ok(Some(ItemDetail {
         transcript_source: item.transcript_source,
         transcript_lang: item.transcript_lang.clone(),
         bundle_file_count: bmeta.file_count,
         bundle_total_bytes: bmeta.total_bytes,
         bundle_archetype: bmeta.archetype,
+        vlm_job_status,
         item,
         file,
         event,

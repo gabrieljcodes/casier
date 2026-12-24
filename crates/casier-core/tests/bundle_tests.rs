@@ -244,3 +244,75 @@ fn bundle_ingest_move_proc_defer_undo_and_reconciler_isolation() {
     let f = files::get(db.conn(), moved.item.item.id).unwrap().unwrap();
     assert_eq!(f.current_path, app_dir.to_string_lossy());
 }
+
+#[test]
+fn retriage_supports_bundle_missing_summary_and_exposes_vlm_job_status() {
+    use casier_protocol::domain::JobStatus;
+
+    let dir = tempdir().unwrap();
+    let mut cfg = test_config(dir.path());
+    cfg.ai_gpu.enabled = false;
+    let guard = SelfWriteGuard::new(Duration::from_secs(60));
+    let mut db = Database::open(&cfg.paths.db_path).unwrap();
+
+    let pack_dir = cfg.paths.downloads_dir.join("KittewTest");
+    std::fs::create_dir_all(&pack_dir).unwrap();
+    std::fs::write(pack_dir.join("a.png"), b"not-a-real-png").unwrap();
+    std::fs::write(pack_dir.join("b.jpg"), b"not-a-real-jpg").unwrap();
+
+    let ingested = OrganizerService::ingest_path(&mut db, &cfg, &guard, &pack_dir, true, false)
+        .unwrap();
+    let id = ingested.item.item.id;
+    assert_eq!(ingested.item.item.kind, ItemKind::Bundle);
+    assert_eq!(ingested.item.item.status, ItemStatus::Archived);
+    assert_eq!(ingested.item.vlm_job_status, None);
+
+    // Enqueue retriage restricted to bundles missing summary.
+    let resp = OrganizerService::enqueue_retriage_filtered(
+        &mut db,
+        None,
+        Some("bundle"),
+        true,
+        50,
+        1_700_000_000,
+    )
+    .unwrap();
+    assert_eq!(resp.enqueued, 1);
+    assert_eq!(resp.item_ids, vec![id]);
+
+    let detail_queued =
+        casier_core::fs::pipeline::build_item_detail(db.conn(), id)
+            .unwrap()
+            .unwrap();
+    assert_eq!(detail_queued.vlm_job_status, Some(JobStatus::Queued));
+
+    // Persisting VLM triage keeps bundle archived and preserves original folder name.
+    let triaged = OrganizerService::persist_vlm_triage(
+        &mut db,
+        &cfg,
+        id,
+        "art-packs-collections",
+        Some("should-not-rename-bundle"),
+        "Anime illustration pack with two images.",
+        &["anime".to_owned(), "illustration".to_owned()],
+        0.96,
+        1_700_000_050,
+    )
+    .unwrap();
+    assert_eq!(triaged.item.status, ItemStatus::Archived);
+    assert_eq!(triaged.file.as_ref().unwrap().suggested_filename, None);
+    assert_eq!(triaged.item.summary, "Anime illustration pack with two images.");
+    assert_eq!(triaged.tags.len(), 2);
+
+    // Once summary exists, `--kind bundle --missing-summary` skips it.
+    let resp_after = OrganizerService::enqueue_retriage_filtered(
+        &mut db,
+        None,
+        Some("bundle"),
+        true,
+        50,
+        1_700_000_060,
+    )
+    .unwrap();
+    assert_eq!(resp_after.enqueued, 0);
+}
