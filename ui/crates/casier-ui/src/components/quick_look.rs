@@ -535,6 +535,7 @@ impl QuickLookModal {
             ItemKind::Link => strings.ql_kind_link,
             ItemKind::Note => strings.ql_kind_note,
             ItemKind::Event => strings.ql_kind_event,
+            ItemKind::Bundle => strings.ql_kind_bundle,
             ItemKind::File if is_pdf => strings.ql_kind_pdf,
             ItemKind::File => strings.ql_kind_file,
         };
@@ -778,9 +779,14 @@ impl QuickLookModal {
         // Quick actions
         let mut actions = div().flex().flex_row().flex_wrap().gap(px(6.0));
         if let Some(target) = open_target {
+            let is_bundle = detail.item.kind == ItemKind::Bundle;
             actions = actions.child(ql_button(
                 "ql-act-open",
-                strings.ql_btn_open_default,
+                if is_bundle {
+                    strings.ql_open_folder
+                } else {
+                    strings.ql_btn_open_default
+                },
                 true,
                 &t,
                 cx.listener(move |_, _, _, cx| {

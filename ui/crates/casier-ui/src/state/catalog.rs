@@ -41,6 +41,12 @@ pub struct CatalogEntry {
     pub match_sources: Vec<SearchMatchSource>,
     /// Optional highlighted excerpt snippet from FTS5.
     pub snippet: Option<String>,
+    /// Number of regular files inside an atomic bundle (`item.kind == ItemKind::Bundle`).
+    pub bundle_file_count: Option<u64>,
+    /// Total bytes inside an atomic bundle (`item.kind == ItemKind::Bundle`).
+    pub bundle_total_bytes: Option<u64>,
+    /// Detected bundle archetype (`media_pack`, `app_game`, `project`, etc.).
+    pub bundle_archetype: Option<casier_protocol::BundleArchetype>,
 }
 
 /// Converts a raw hybrid RRF (`~0.015..0.06`) or direct cosine (`0.15..1.0`) score into a
@@ -75,6 +81,9 @@ impl From<ItemSummary> for CatalogEntry {
             calibrated_pct: None,
             match_sources: Vec::new(),
             snippet: None,
+            bundle_file_count: summary.bundle_file_count,
+            bundle_total_bytes: summary.bundle_total_bytes,
+            bundle_archetype: summary.bundle_archetype,
         }
     }
 }
@@ -86,6 +95,7 @@ impl From<SearchHit> for CatalogEntry {
         } else {
             Some(hit.item.summary.trim().to_owned())
         };
+        let bmeta = casier_protocol::bundle_meta_from_json(&hit.item.metadata_json);
         Self {
             item: hit.item,
             file: hit.file,
@@ -96,6 +106,9 @@ impl From<SearchHit> for CatalogEntry {
             calibrated_pct: None,
             match_sources: hit.sources,
             snippet: hit.snippet,
+            bundle_file_count: bmeta.file_count,
+            bundle_total_bytes: bmeta.total_bytes,
+            bundle_archetype: bmeta.archetype,
         }
     }
 }
@@ -104,6 +117,13 @@ impl CatalogEntry {
     /// Returns whether this entry should render as a visual media card.
     #[must_use]
     pub fn is_media_card(&self) -> bool {
+        if self.item.kind == ItemKind::Bundle {
+            return self
+                .file
+                .as_ref()
+                .and_then(|f| f.thumb_key.as_deref())
+                .is_some_and(|k| !k.trim().is_empty());
+        }
         if self.item.kind != ItemKind::File {
             return false;
         }
@@ -719,6 +739,9 @@ mod tests {
             tags: vec!["video".to_owned()],
             sidecar_exts: vec!["srt".to_owned()],
             summary_snippet: Some("Night street reference".to_owned()),
+            bundle_file_count: None,
+            bundle_total_bytes: None,
+            bundle_archetype: None,
         }
     }
 

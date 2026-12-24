@@ -144,6 +144,7 @@ where
             UiLocale::PtBr => "NOTA".to_owned(),
         },
         ItemKind::Event => "ICS".to_owned(),
+        ItemKind::Bundle => s.bundle_badge_prefix.to_owned(),
         ItemKind::File => entry
             .file
             .as_ref()
@@ -538,20 +539,34 @@ fn render_typographic_stage(
 ) -> impl IntoElement {
     let s = i18n::strings(locale);
     let kind_label = match entry.item.kind {
-        ItemKind::Link => "LINK",
+        ItemKind::Link => "LINK".to_owned(),
         ItemKind::Note => match locale {
-            UiLocale::En => "NOTE",
-            UiLocale::PtBr => "NOTA",
+            UiLocale::En => "NOTE".to_owned(),
+            UiLocale::PtBr => "NOTA".to_owned(),
         },
         ItemKind::Event => match locale {
-            UiLocale::En => "EVENT .ICS",
-            UiLocale::PtBr => "EVENTO .ICS",
+            UiLocale::En => "EVENT .ICS".to_owned(),
+            UiLocale::PtBr => "EVENTO .ICS".to_owned(),
         },
+        ItemKind::Bundle => {
+            let count = entry.bundle_file_count.unwrap_or(0);
+            let bytes = entry
+                .bundle_total_bytes
+                .or_else(|| entry.file.as_ref().map(|f| f.size_bytes.max(0).cast_unsigned()))
+                .unwrap_or(0);
+            format!(
+                "{} · {count} {} · {}",
+                s.bundle_badge_prefix,
+                s.bundle_files_unit,
+                format_bytes(i64::try_from(bytes).unwrap_or(i64::MAX))
+            )
+        }
         ItemKind::File => entry
             .file
             .as_ref()
             .and_then(|f| f.ext.as_deref())
-            .unwrap_or("FILE"),
+            .unwrap_or("FILE")
+            .to_owned(),
     }
     .to_ascii_uppercase();
 

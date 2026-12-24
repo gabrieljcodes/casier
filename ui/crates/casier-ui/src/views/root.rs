@@ -2192,6 +2192,9 @@ mod tests {
                 tags: vec!["video".to_owned()],
                 sidecar_exts: vec!["srt".to_owned()],
                 summary_snippet: Some("Night street reference".to_owned()),
+                bundle_file_count: None,
+                bundle_total_bytes: None,
+                bundle_archetype: None,
             },
             ItemSummary {
                 item: Item {
@@ -2218,6 +2221,9 @@ mod tests {
                 tags: vec!["dev".to_owned(), "video-code".to_owned()],
                 sidecar_exts: Vec::new(),
                 summary_snippet: Some("Lib de edição de vídeo por código".to_owned()),
+                bundle_file_count: None,
+                bundle_total_bytes: None,
+                bundle_archetype: None,
             },
         ]
     }
@@ -2286,6 +2292,9 @@ mod tests {
                 sidecars: Vec::new(),
                 transcript_source: None,
                 transcript_lang: None,
+                bundle_file_count: None,
+                bundle_total_bytes: None,
+                bundle_archetype: None,
             });
             cx.notify();
         });
@@ -2779,6 +2788,9 @@ mod tests {
             sidecars: Vec::new(),
             transcript_source: None,
             transcript_lang: None,
+            bundle_file_count: None,
+            bundle_total_bytes: None,
+            bundle_archetype: None,
         };
         let detail1 = ItemDetail {
             item: entries[1].item.clone(),
@@ -2791,6 +2803,9 @@ mod tests {
             sidecars: Vec::new(),
             transcript_source: None,
             transcript_lang: None,
+            bundle_file_count: None,
+            bundle_total_bytes: None,
+            bundle_archetype: None,
         };
 
         catalog.update(&mut cx, |cat, cx| {

@@ -175,9 +175,11 @@ impl InspectorView {
         let strings = i18n::strings(locale);
 
         let open_label = if in_flight == Some(InspectorAction::OpenExternal) {
-            i18n::strings(self.nav.read(cx).locale).insp_act_opening
+            strings.insp_act_opening
+        } else if detail.item.kind == casier_protocol::ItemKind::Bundle {
+            strings.ql_open_folder
         } else {
-            i18n::strings(self.nav.read(cx).locale).insp_act_open
+            strings.insp_act_open
         };
         let pin_label = if in_flight == Some(InspectorAction::Pin) {
             i18n::strings(self.nav.read(cx).locale).insp_act_saving

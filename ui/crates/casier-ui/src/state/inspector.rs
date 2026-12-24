@@ -220,6 +220,9 @@ mod tests {
             sidecars: Vec::new(),
             transcript_source: None,
             transcript_lang: None,
+            bundle_file_count: None,
+            bundle_total_bytes: None,
+            bundle_archetype: None,
         }
     }
 
