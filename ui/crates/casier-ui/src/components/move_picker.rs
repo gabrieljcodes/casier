@@ -130,11 +130,18 @@ impl MovePicker {
         cx: &mut Context<Self>,
     ) -> Self {
         let rename_input = cx.new(|cx| {
-            TextInput::new("Novo nome opcional (mantém extensão real)", cx)
+            TextInput::new(
+                i18n::strings(nav.read(cx).locale).move_rename_placeholder,
+                cx,
+            )
         });
 
         let mut subs = Vec::new();
-        subs.push(cx.observe(&nav, |_this, _nav, cx| cx.notify()));
+        subs.push(cx.observe(&nav, |this, nav, cx| {
+            let ph = i18n::strings(nav.read(cx).locale).move_rename_placeholder;
+            this.rename_input.update(cx, |inp, cx| inp.set_placeholder(ph, cx));
+            cx.notify();
+        }));
         subs.push(cx.subscribe(
             &rename_input,
             |this, _input, event: &TextInputEvent, cx| match event {
@@ -297,6 +304,7 @@ impl MovePicker {
         div()
             .id(gpui::SharedString::from(format!("move-cat-{slug}")))
             .w_full()
+            .flex_shrink_0()
             .px(px(10.0))
             .py(px(7.0))
             .bg(if is_selected { t.brass_subtle } else { t.card })
@@ -312,6 +320,7 @@ impl MovePicker {
             .items_center()
             .justify_between()
             .gap(px(8.0))
+            .overflow_hidden()
             .hover(|s| s.bg(t.hover))
             .on_click(cx.listener(move |this, _, _, cx| {
                 if !this.in_flight {
@@ -322,6 +331,9 @@ impl MovePicker {
             }))
             .child(
                 div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
                     .flex()
                     .flex_col()
                     .gap(px(2.0))
@@ -362,6 +374,10 @@ impl MovePicker {
                     .when(!cat.description.trim().is_empty(), |el| {
                         el.child(
                             div()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .whitespace_nowrap()
                                 .text_size(px(font_size::XS))
                                 .text_color(t.text_muted)
                                 .child(cat.description.clone()),
@@ -370,6 +386,7 @@ impl MovePicker {
             )
             .child(
                 div()
+                    .flex_shrink_0()
                     .font_family(FONT_MONO)
                     .text_size(px(font_size::XS))
                     .text_color(t.text_muted)
@@ -397,9 +414,12 @@ impl Render for MovePicker {
         });
 
         let mut cat_list = div()
+            .id("move-picker-cat-scroll")
             .w_full()
-            .max_h(px(230.0))
-            .overflow_hidden()
+            .when(categories.len() > 5, |el| el.h(px(300.0)))
+            .max_h(px(300.0))
+            .overflow_y_scroll()
+            .pr(px(2.0))
             .flex()
             .flex_col()
             .gap(px(4.0));
@@ -432,10 +452,12 @@ impl Render for MovePicker {
             .id("move-picker-backdrop")
             .absolute()
             .inset_0()
+            .occlude()
             .bg(gpui::rgba(0x0909_0bcc))
             .flex()
             .items_center()
             .justify_center()
+            .on_scroll(|_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(|this, _, _, cx| {
                 if !this.in_flight {
                     cx.emit(MovePickerEvent::Cancelled);
@@ -528,12 +550,13 @@ impl Render for MovePicker {
                             .as_ref()
                             .is_some_and(|tgt| tgt.original_filename.is_some()),
                         |el| {
+                            let s = i18n::strings(self.nav.read(cx).locale);
                             let ext_hint = target
                                 .as_ref()
                                 .and_then(|tgt| tgt.original_ext.as_deref())
                                 .map_or_else(
-                                    || "RENOMEAR ARQUIVO (OPCIONAL)".to_owned(),
-                                    |ext| format!("RENOMEAR ARQUIVO (OPCIONAL · PRESERVA .{ext})"),
+                                    || s.move_rename_label.to_owned(),
+                                    |ext| format!("{} (.{ext})", s.move_rename_label),
                                 );
                             el.child(
                                 div()

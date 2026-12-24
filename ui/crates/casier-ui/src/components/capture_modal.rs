@@ -464,10 +464,12 @@ impl Render for CaptureModal {
             .id("capture-modal-backdrop")
             .absolute()
             .inset_0()
+            .occlude()
             .bg(gpui::rgba(0x0909_0bcc))
             .flex()
             .items_center()
             .justify_center()
+            .on_scroll(|_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(|this, _, _, cx| {
                 if !this.in_flight {
                     cx.emit(CaptureModalEvent::Cancelled);

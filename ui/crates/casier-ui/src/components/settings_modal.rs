@@ -1674,11 +1674,13 @@ impl Render for SettingsModal {
             .id("casier-settings-backdrop")
             .absolute()
             .inset_0()
+            .occlude()
             .p(px(28.0))
             .bg(gpui::rgba(0x0909_0BE0))
             .flex()
             .items_center()
             .justify_center()
+            .on_scroll(|_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(|_, _, _, cx| {
                 cx.emit(SettingsModalEvent::Close);
             }))
