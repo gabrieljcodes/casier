@@ -171,6 +171,7 @@
           install -Dm644 assets/desktop/casier.desktop "$out/share/applications/casier.desktop"
           install -Dm644 assets/brand/casier-icon.svg "$out/share/icons/hicolor/scalable/apps/casier.svg"
           wrapProgram "$out/bin/casier-ui" \
+            --prefix PATH : "${pkgs.lib.makeBinPath [ pkgs.wl-clipboard ]}" \
             --prefix LD_LIBRARY_PATH : "/run/opengl-driver/lib:${pkgs.lib.makeLibraryPath uiRuntimeLibs}" \
             --set-default CASIER_UI_FONTS_DIR "${uiFontsDir}/share/fonts"
         '';
