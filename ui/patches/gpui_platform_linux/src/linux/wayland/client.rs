@@ -519,10 +519,188 @@ pub(crate) enum DataSourceKind {
     Drag,
 }
 
+struct DragIcon {
+    surface: wl_surface::WlSurface,
+    buffer: wl_buffer::WlBuffer,
+    pool: wl_shm_pool::WlShmPool,
+}
+
+impl Drop for DragIcon {
+    fn drop(&mut self) {
+        self.surface.destroy();
+        self.buffer.destroy();
+        self.pool.destroy();
+    }
+}
+
 pub(crate) struct ExternalDrag {
     source: wl_data_source::WlDataSource,
     bytes: Vec<u8>,
     window: WaylandWindowStatePtr,
+    _icon: Option<DragIcon>,
+}
+
+thread_local! {
+    static ACTIVE_WAYLAND_CLIENT: RefCell<Option<Weak<RefCell<WaylandClientState>>>> =
+        const { RefCell::new(None) };
+}
+
+/// Starts a native Wayland `Copy`-only outbound file drag immediately on the active Wayland
+/// client using the most recent `wl_pointer::Button` press serial and a lightweight `wl_shm`
+/// icon surface so tiling compositors (Hyprland) carry the drag across workspace switches.
+pub fn start_wayland_copy_file_drag(entries: Vec<(std::path::PathBuf, bool)>) -> bool {
+    if entries.is_empty() {
+        return false;
+    }
+    let Some(weak) = ACTIVE_WAYLAND_CLIENT.with(|slot| slot.borrow().clone()) else {
+        return false;
+    };
+    let Some(client_rc) = weak.upgrade() else {
+        return false;
+    };
+    let origin_surface = {
+        let state = client_rc.borrow();
+        if state.external_drag.is_some() {
+            return true;
+        }
+        let target_win = state
+            .mouse_focused_window
+            .clone()
+            .or_else(|| state.keyboard_focused_window.clone())
+            .or_else(|| state.windows.values().next().cloned());
+        target_win.map(|w| w.surface())
+    };
+    let Some(surface) = origin_surface else {
+        return false;
+    };
+    let ptr = WaylandClientStatePtr(weak);
+    let payload = ExternalDragPayload::Files(FileDragPaths::new(entries));
+    ptr.start_external_drag(&surface, &payload)
+}
+
+/// Builds a lightweight `56x44` ARGB8888 Swiss Brutalism drag badge (`#16161A` fill, `1px #F59E0B`
+/// border, crisp file/stack glyph + `#10B981` copy indicator) attached to `start_drag` so a
+/// clean visual indicator follows the cursor across workspaces in Hyprland.
+fn create_drag_icon_surface(
+    compositor: &wl_compositor::WlCompositor,
+    shm: &wl_shm::WlShm,
+    qh: &QueueHandle<WaylandClientStatePtr>,
+    file_count: usize,
+) -> Option<DragIcon> {
+    use std::io::Write;
+    use std::os::fd::FromRawFd;
+
+    const W: usize = 56;
+    const H: usize = 44;
+    const STRIDE: usize = W * 4;
+    const BYTE_LEN: usize = STRIDE * H;
+
+    // Premultiplied ARGB8888 little-endian (B, G, R, A)
+    let premul = |r: u8, g: u8, b: u8, a: u8| -> [u8; 4] {
+        let af = u16::from(a);
+        let pr = ((u16::from(r) * af + 127) / 255) as u8;
+        let pg = ((u16::from(g) * af + 127) / 255) as u8;
+        let pb = ((u16::from(b) * af + 127) / 255) as u8;
+        [pb, pg, pr, a]
+    };
+
+    let bg = premul(0x16, 0x16, 0x1A, 0xEC);
+    let border = premul(0xF5, 0x9E, 0x0B, 0xFF);
+    let glyph = premul(0xF4, 0xF4, 0xF5, 0xF0);
+    let muted = premul(0x71, 0x71, 0x7A, 0xE0);
+    let copy_ok = premul(0x10, 0xB9, 0x81, 0xFF);
+    let transparent = [0_u8, 0, 0, 0];
+
+    let mut pixels = vec![0_u8; BYTE_LEN];
+    let set_px = |buf: &mut [u8], x: usize, y: usize, col: [u8; 4]| {
+        if x < W && y < H {
+            let off = y * STRIDE + x * 4;
+            buf[off..off + 4].copy_from_slice(&col);
+        }
+    };
+
+    for y in 0..H {
+        for x in 0..W {
+            // Crisp 2px corner cut for dry Swiss geometry (radius ~3px)
+            let corner = (x == 0 || x == W - 1) && (y == 0 || y == H - 1);
+            if corner {
+                set_px(&mut pixels, x, y, transparent);
+                continue;
+            }
+            let is_border = x == 0 || x == W - 1 || y == 0 || y == H - 1 || y == 1;
+            set_px(&mut pixels, x, y, if is_border { border } else { bg });
+        }
+    }
+
+    // Minimalist document / stack outline on the left
+    let draw_rect_outline = |buf: &mut [u8], x0: usize, y0: usize, rw: usize, rh: usize, c: [u8; 4]| {
+        for x in x0..x0 + rw {
+            set_px(buf, x, y0, c);
+            set_px(buf, x, y0 + rh - 1, c);
+        }
+        for y in y0..y0 + rh {
+            set_px(buf, x0, y, c);
+            set_px(buf, x0 + rw - 1, y, c);
+        }
+    };
+    if file_count > 1 {
+        draw_rect_outline(&mut pixels, 13, 10, 16, 20, muted);
+    }
+    draw_rect_outline(&mut pixels, 9, 14, 16, 20, glyph);
+    for x in 12..22 {
+        set_px(&mut pixels, x, 20, muted);
+        set_px(&mut pixels, x, 24, muted);
+        set_px(&mut pixels, x, 28, muted);
+    }
+
+    // Crisp '+' Copy badge on the right (#10B981)
+    for d in 0..9 {
+        set_px(&mut pixels, 35 + d, 23, copy_ok);
+        set_px(&mut pixels, 35 + d, 24, copy_ok);
+        set_px(&mut pixels, 39, 19 + d, copy_ok);
+        set_px(&mut pixels, 40, 19 + d, copy_ok);
+    }
+
+    // Allocate an anonymous close-on-exec memfd for wl_shm_pool.
+    let raw_fd = unsafe {
+        libc::memfd_create(
+            b"casier-dnd-icon\0".as_ptr().cast::<libc::c_char>(),
+            libc::MFD_CLOEXEC,
+        )
+    };
+    if raw_fd < 0 {
+        return None;
+    }
+    let mut file = unsafe { std::fs::File::from_raw_fd(raw_fd) };
+    if file.write_all(&pixels).is_err() {
+        return None;
+    }
+
+    let pool = shm.create_pool(
+        unsafe { BorrowedFd::borrow_raw(file.as_raw_fd()) },
+        BYTE_LEN as i32,
+        qh,
+        (),
+    );
+    let buffer = pool.create_buffer(
+        0,
+        W as i32,
+        H as i32,
+        STRIDE as i32,
+        wl_shm::Format::Argb8888,
+        qh,
+        (),
+    );
+    let surface = compositor.create_surface(qh, ());
+    surface.attach(Some(&buffer), 0, 0);
+    surface.damage_buffer(0, 0, W as i32, H as i32);
+    surface.commit();
+
+    Some(DragIcon {
+        surface,
+        buffer,
+        pool,
+    })
 }
 
 fn file_uri_list(paths: &FileDragPaths) -> String {
@@ -702,12 +880,27 @@ impl WaylandClientStatePtr {
         source.offer(FILE_LIST_MIME_TYPE.to_string());
         // casier patch: strictly Copy-only outbound DnD so targets never Move files out of ~/Biblioteca.
         source.set_actions(DndAction::Copy);
-        data_device.start_drag(Some(&source), surface, None, serial.as_raw());
+        let icon = create_drag_icon_surface(
+            &state.globals.compositor,
+            &state.globals.shm,
+            &state.globals.qh,
+            paths.entries().len(),
+        );
+        data_device.start_drag(
+            Some(&source),
+            surface,
+            icon.as_ref().map(|i| &i.surface),
+            serial.as_raw(),
+        );
+        if let Some(backend) = surface.backend().upgrade() {
+            let _ = backend.flush();
+        }
 
         state.external_drag = Some(ExternalDrag {
             source,
             bytes: uri_list.into_bytes(),
             window,
+            _icon: icon,
         });
         true
     }
@@ -1149,6 +1342,9 @@ impl WaylandConnection {
         // From here on, `Drop` removes whatever was registered if a later step fails.
         let client = Self(state);
         let pointer = WaylandClientStatePtr(Rc::downgrade(&client.0));
+        ACTIVE_WAYLAND_CLIENT.with(|slot| {
+            *slot.borrow_mut() = Some(Rc::downgrade(&client.0));
+        });
 
         client.register_source(
             handle.insert_source(frame_ping_source, {
@@ -2929,6 +3125,16 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandClientStatePtr {
                 id: data_offer,
             } => {
                 state.serial_tracker.update(SerialKind::DataDevice, serial);
+                // Ignore self-drop offers while we are the active outbound drag source so
+                // releasing over casier-ui cancels cleanly without re-ingesting our own files.
+                if state.external_drag.is_some() {
+                    if let Some(offer) = data_offer {
+                        offer.accept(serial, None);
+                        offer.set_actions(DndAction::None, DndAction::None);
+                        offer.destroy();
+                    }
+                    return;
+                }
                 if let Some(data_offer) = data_offer {
                     let Some(drag_window) = get_window(&mut state, &surface.id()) else {
                         return;
@@ -3105,10 +3311,14 @@ impl Dispatch<wl_data_source::WlDataSource, DataSourceKind> for WaylandClientSta
                     return;
                 };
                 external_drag.source.destroy();
+                drop(external_drag._icon);
 
-                let input = PlatformInput::FileDrop(FileDropEvent::Ended);
+                let win = external_drag.window;
                 drop(state);
-                external_drag.window.handle_input(input);
+                // Dispatch Exited + Ended so both GPUI's `active_drag` (if early-promoted) and
+                // `platform_drag` are always cleared cleanly without firing a synthetic click.
+                win.handle_input(PlatformInput::FileDrop(FileDropEvent::Exited));
+                win.handle_input(PlatformInput::FileDrop(FileDropEvent::Ended));
             }
             _ => {}
         }

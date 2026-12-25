@@ -825,6 +825,7 @@ dependencies = [
  "clap",
  "gpui",
  "gpui_platform",
+ "gpui_platform_linux",
  "image",
  "jiff",
  "serde",

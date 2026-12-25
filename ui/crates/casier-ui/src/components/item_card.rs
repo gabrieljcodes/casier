@@ -5,7 +5,8 @@
 //! live in Detailed List mode, `InspectorView`, and `QuickLookModal`.
 
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use casier_protocol::{
     BundleArchetype, BundleChildEntry, BundleChildKind, ItemKind, ItemStatus, SearchMatchSource,
@@ -29,41 +30,231 @@ pub const CARD_HEIGHT: f32 = 236.0;
 /// Fixed uniform outer height of every row in `GridView` Detailed List mode (pixels, incl. gap).
 pub const LIST_ROW_HEIGHT: f32 = 108.0;
 
+/// Pixel distance threshold after drag initiation before starting native Wayland `start_drag`
+/// so Hyprland workspace switches carry the drag without needing to leave the window border.
+pub const WAYLAND_DRAG_PROMOTE_THRESHOLD_PX: f32 = 6.0;
+
 /// Outbound drag payload carrying real on-disk paths (`Copy`-only on Wayland via patched `gpui_platform_linux`).
 #[derive(Debug, Clone)]
 pub struct DragPathsPayload {
     /// `(path, is_dir)` pairs offered to external applications via `text/uri-list`.
     pub entries: Vec<(PathBuf, bool)>,
-    /// Compact label displayed on the in-window drag ghost before pointer exits the viewport.
+    /// Compact label displayed on the in-window drag chip.
     pub label: String,
+    /// Optional ready `32×32` thumbnail preview for the compact drag chip.
+    pub thumb: Option<Arc<RenderImage>>,
+    /// Active UI locale for `"N files"` / `"N arquivos"` multi-select badge.
+    pub locale: UiLocale,
+    /// Pointer position captured when GPUI initiated the drag (populated inside `on_drag`).
+    pub start_position: Arc<Mutex<Option<Point<Pixels>>>>,
+    /// `true` once `gpui_platform_linux::start_wayland_copy_file_drag` has taken over the drag.
+    pub native_started: Arc<AtomicBool>,
 }
 
+impl DragPathsPayload {
+    /// Constructs a fresh drag payload ready to track its 6px Wayland promotion threshold.
+    #[must_use]
+    pub fn new(
+        entries: Vec<(PathBuf, bool)>,
+        label: String,
+        thumb: Option<Arc<RenderImage>>,
+        locale: UiLocale,
+    ) -> Self {
+        Self {
+            entries,
+            label,
+            thumb,
+            locale,
+            start_position: Arc::new(Mutex::new(None)),
+            native_started: Arc::new(AtomicBool::new(false)),
+        }
+    }
+}
+
+/// Returns `true` when `current_pos` has moved at least `threshold_px` away from `start_pos`.
+#[must_use]
+pub fn exceeds_drag_threshold(
+    start_pos: Point<Pixels>,
+    current_pos: Point<Pixels>,
+    threshold_px: f32,
+) -> bool {
+    let dx: f32 = (current_pos.x - start_pos.x).into();
+    let dy: f32 = (current_pos.y - start_pos.y).into();
+    dx.hypot(dy) >= threshold_px
+}
+
+/// Promotes an active [`DragPathsPayload`] to native Wayland `wl_data_device.start_drag`
+/// (`DndAction::Copy` + `wl_surface` icon) as soon as the pointer crosses the 6px threshold,
+/// enabling Hyprland workspace switching mid-drag without leaving the window viewport first.
+pub fn maybe_promote_wayland_drag(payload: &DragPathsPayload, current_pos: Point<Pixels>) -> bool {
+    if payload.entries.is_empty() || payload.native_started.load(Ordering::Acquire) {
+        return false;
+    }
+    let start_pos = {
+        let mut guard = payload
+            .start_position
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *guard.get_or_insert(current_pos)
+    };
+    if !exceeds_drag_threshold(start_pos, current_pos, WAYLAND_DRAG_PROMOTE_THRESHOLD_PX) {
+        return false;
+    }
+    if payload.native_started.swap(true, Ordering::AcqRel) {
+        return false;
+    }
+    let started = gpui_platform_linux::start_wayland_copy_file_drag(payload.entries.clone());
+    if !started {
+        payload.native_started.store(false, Ordering::Release);
+    }
+    started
+}
+
+/// Fixed-dimension `220×44px` Swiss Brutalism drag chip (never stretched/squashed by
+/// `AvailableSpace::min_size()`). Automatically hides itself once native Wayland `wl_surface`
+/// drag icon takes over.
 struct DragGhostView {
     label: String,
     count: usize,
+    thumb: Option<Arc<RenderImage>>,
+    locale: UiLocale,
+    native_started: Arc<AtomicBool>,
     theme: Theme,
 }
 
 impl gpui::Render for DragGhostView {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        if self.native_started.load(Ordering::Acquire) {
+            return div().w(px(1.0)).h(px(1.0)).into_any_element();
+        }
         let t = self.theme;
-        let text = if self.count > 1 {
-            format!("{} (+{})", truncate_chars(&self.label, 24), self.count - 1)
+        let s = i18n::strings(self.locale);
+        let badge_text = if self.count > 1 {
+            Some(format!("{} {}", self.count, s.bundle_files_unit))
         } else {
-            truncate_chars(&self.label, 28)
+            None
         };
+
+        let thumb_el: AnyElement = if let Some(ref image) = self.thumb {
+            img(image.clone())
+                .size_full()
+                .object_fit(ObjectFit::Cover)
+                .into_any_element()
+        } else {
+            div()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .font_family(FONT_MONO)
+                .text_size(px(9.0))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(t.brass)
+                .child(if self.count > 1 {
+                    format!("+{}", self.count)
+                } else {
+                    "FILE".to_owned()
+                })
+                .into_any_element()
+        };
+
         div()
-            .px(px(10.0))
-            .py(px(5.0))
+            .w(px(220.0))
+            .h(px(44.0))
+            .px(px(6.0))
             .bg(t.elevated)
             .border_1()
             .border_color(t.brass)
-            .rounded(Theme::radius_control())
-            .font_family(FONT_MONO)
-            .text_size(px(font_size::XS))
-            .text_color(t.text_primary)
-            .child(text)
+            .rounded(Theme::radius_panel())
+            .overflow_hidden()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .w(px(32.0))
+                    .h(px(32.0))
+                    .flex_shrink_0()
+                    .bg(t.canvas)
+                    .border_1()
+                    .border_color(t.border_hairline)
+                    .rounded(Theme::radius_control())
+                    .overflow_hidden()
+                    .child(thumb_el),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .text_ellipsis()
+                    .whitespace_nowrap()
+                    .font_family(FONT_SANS)
+                    .text_size(px(font_size::XS))
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(t.text_primary)
+                    .child(truncate_chars(&self.label, 26)),
+            )
+            .when_some(badge_text, |el, badge| {
+                el.child(
+                    div()
+                        .flex_shrink_0()
+                        .px(px(5.0))
+                        .py(px(2.0))
+                        .bg(t.brass_subtle)
+                        .border_1()
+                        .border_color(t.brass)
+                        .rounded(Theme::radius_control())
+                        .font_family(FONT_MONO)
+                        .text_size(px(9.0))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(t.brass)
+                        .font_features(tabular_nums())
+                        .child(badge),
+                )
+            })
+            .into_any_element()
     }
+}
+
+fn attach_outbound_drag(
+    el: gpui::Stateful<gpui::Div>,
+    drag_paths: Vec<(PathBuf, bool)>,
+    drag_label: String,
+    drag_thumb: Option<Arc<RenderImage>>,
+    locale: UiLocale,
+    theme: &Theme,
+) -> gpui::Stateful<gpui::Div> {
+    if drag_paths.is_empty() {
+        return el;
+    }
+    let theme = *theme;
+    let payload = DragPathsPayload::new(drag_paths, drag_label, drag_thumb, locale);
+    el.on_drag(payload, move |p: &DragPathsPayload, _, window, cx| {
+        let mut guard = p
+            .start_position
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *guard = Some(window.mouse_position());
+        cx.new(|_| DragGhostView {
+            label: p.label.clone(),
+            count: p.entries.len(),
+            thumb: p.thumb.clone(),
+            locale: p.locale,
+            native_started: p.native_started.clone(),
+            theme,
+        })
+    })
+    .external_drag_payload(|p: &DragPathsPayload, _, _| {
+        if p.entries.is_empty() || p.native_started.load(Ordering::Acquire) {
+            None
+        } else {
+            Some(ExternalDragPayload::Files(FileDragPaths::new(
+                p.entries.iter().cloned(),
+            )))
+        }
+    })
 }
 
 /// Callbacks wired from `GridView` into catalog cards and list rows.
@@ -112,6 +303,10 @@ where
         on_tag_click: _,
     } = callbacks;
 
+    let drag_thumb = match &thumb {
+        ThumbLookup::Ready(img) => Some(img.clone()),
+        _ => None,
+    };
     let stage_h = density.stage_height();
     let card_h = density.card_height();
     let stage = if entry.is_media_card() {
@@ -125,7 +320,7 @@ where
     let footer = render_explorer_mosaic_footer(entry, &t, locale);
     let drag_label = item_display_name(entry).to_owned();
 
-    let mut card = div()
+    let card = div()
         .id(card_id)
         .flex_1()
         .min_w_0()
@@ -162,30 +357,7 @@ where
             }),
         );
 
-    if !drag_paths.is_empty() {
-        let payload = DragPathsPayload {
-            entries: drag_paths,
-            label: drag_label,
-        };
-        card = card
-            .on_drag(payload, move |p: &DragPathsPayload, _, _, cx| {
-                cx.new(|_| DragGhostView {
-                    label: p.label.clone(),
-                    count: p.entries.len(),
-                    theme: t,
-                })
-            })
-            .external_drag_payload(|p: &DragPathsPayload, _, _| {
-                if p.entries.is_empty() {
-                    None
-                } else {
-                    Some(ExternalDragPayload::Files(FileDragPaths::new(
-                        p.entries.iter().cloned(),
-                    )))
-                }
-            });
-    }
-
+    let card = attach_outbound_drag(card, drag_paths, drag_label, drag_thumb, locale, &t);
     card.child(stage).child(footer).into_any_element()
 }
 
@@ -242,6 +414,10 @@ where
             .to_ascii_uppercase(),
     };
 
+    let drag_thumb = match &thumb {
+        ThumbLookup::Ready(img) => Some(img.clone()),
+        _ => None,
+    };
     let thumb_box = if entry.is_media_card() {
         match thumb {
             ThumbLookup::Ready(render_img) => img(render_img)
@@ -299,7 +475,7 @@ where
     let tags_row = render_clickable_tag_chips(item_id, "list", &entry.tags, 5, &t, on_tag_click, cx);
 
     let drag_label = display_name.to_owned();
-    let mut row_card = div()
+    let row_card = div()
         .id(SharedString::from(format!("item-list-row-{item_id}")))
         .size_full()
         .px(px(10.0))
@@ -338,29 +514,7 @@ where
             }),
         );
 
-    if !drag_paths.is_empty() {
-        let payload = DragPathsPayload {
-            entries: drag_paths,
-            label: drag_label,
-        };
-        row_card = row_card
-            .on_drag(payload, move |p: &DragPathsPayload, _, _, cx| {
-                cx.new(|_| DragGhostView {
-                    label: p.label.clone(),
-                    count: p.entries.len(),
-                    theme: t,
-                })
-            })
-            .external_drag_payload(|p: &DragPathsPayload, _, _| {
-                if p.entries.is_empty() {
-                    None
-                } else {
-                    Some(ExternalDragPayload::Files(FileDragPaths::new(
-                        p.entries.iter().cloned(),
-                    )))
-                }
-            });
-    }
+    let row_card = attach_outbound_drag(row_card, drag_paths, drag_label, drag_thumb, locale, &t);
 
     div()
         .w_full()
@@ -1011,6 +1165,10 @@ where
             .to_ascii_uppercase()
     };
 
+    let drag_thumb = match &thumb {
+        ThumbLookup::Ready(img) => Some(img.clone()),
+        _ => None,
+    };
     let stage: AnyElement = if child.is_dir {
         div()
             .w_full()
@@ -1126,7 +1284,7 @@ where
     };
 
     let drag_label = child.name.clone();
-    let mut card = div()
+    let card = div()
         .id(card_id)
         .flex_1()
         .min_w_0()
@@ -1163,29 +1321,7 @@ where
             }),
         );
 
-    if !drag_paths.is_empty() {
-        let payload = DragPathsPayload {
-            entries: drag_paths,
-            label: drag_label,
-        };
-        card = card
-            .on_drag(payload, move |p: &DragPathsPayload, _, _, cx| {
-                cx.new(|_| DragGhostView {
-                    label: p.label.clone(),
-                    count: p.entries.len(),
-                    theme: t,
-                })
-            })
-            .external_drag_payload(|p: &DragPathsPayload, _, _| {
-                if p.entries.is_empty() {
-                    None
-                } else {
-                    Some(ExternalDragPayload::Files(FileDragPaths::new(
-                        p.entries.iter().cloned(),
-                    )))
-                }
-            });
-    }
+    let card = attach_outbound_drag(card, drag_paths, drag_label, drag_thumb, locale, &t);
 
     card.child(stage)
         .child(
@@ -1265,6 +1401,10 @@ where
             .to_ascii_uppercase()
     };
 
+    let drag_thumb = match &thumb {
+        ThumbLookup::Ready(img) => Some(img.clone()),
+        _ => None,
+    };
     let thumb_el: AnyElement =
         if matches!(child.kind, BundleChildKind::Image | BundleChildKind::Video) {
             match thumb {
@@ -1297,7 +1437,7 @@ where
         };
 
     let drag_label = child.name.clone();
-    let mut row = div()
+    let row = div()
         .id(row_id)
         .w_full()
         .h(px(64.0))
@@ -1336,29 +1476,7 @@ where
             }),
         );
 
-    if !drag_paths.is_empty() {
-        let payload = DragPathsPayload {
-            entries: drag_paths,
-            label: drag_label,
-        };
-        row = row
-            .on_drag(payload, move |p: &DragPathsPayload, _, _, cx| {
-                cx.new(|_| DragGhostView {
-                    label: p.label.clone(),
-                    count: p.entries.len(),
-                    theme: t,
-                })
-            })
-            .external_drag_payload(|p: &DragPathsPayload, _, _| {
-                if p.entries.is_empty() {
-                    None
-                } else {
-                    Some(ExternalDragPayload::Files(FileDragPaths::new(
-                        p.entries.iter().cloned(),
-                    )))
-                }
-            });
-    }
+    let row = attach_outbound_drag(row, drag_paths, drag_label, drag_thumb, locale, &t);
 
     div()
         .w_full()

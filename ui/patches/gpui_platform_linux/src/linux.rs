@@ -32,6 +32,20 @@ use std::rc::Rc;
 
 use gpui::WindowingModes;
 
+/// Starts a native Wayland `Copy`-only file drag immediately (without waiting for the pointer
+/// to leave the window viewport) so tiling compositors like Hyprland carry the drag across
+/// workspaces. Returns `false` when not running on Wayland or if no drag serial is available.
+#[cfg(feature = "wayland")]
+pub fn start_wayland_copy_file_drag(entries: Vec<(std::path::PathBuf, bool)>) -> bool {
+    wayland::start_wayland_copy_file_drag(entries)
+}
+
+/// Fallback when compiled without the `wayland` feature.
+#[cfg(not(feature = "wayland"))]
+pub fn start_wayland_copy_file_drag(_entries: Vec<(std::path::PathBuf, bool)>) -> bool {
+    false
+}
+
 /// Returns the default platform implementation for the current OS.
 ///
 /// A windowed platform connects to the display server the process environment names, or starts

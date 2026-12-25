@@ -17,6 +17,7 @@ casier-protocol = { path = "../../../crates/casier-protocol" }
 clap = { version = "4", features = ["derive"] }
 gpui = "0.3.0"
 gpui_platform = { version = "0.3.0", features = ["wayland", "x11"] }
+gpui_platform_linux = { version = "0.3.0", features = ["wayland", "x11"] }
 image = { version = "0.25", default-features = false, features = ["webp"] }
 jiff = "0.2"
 serde = { version = "1.0", features = ["derive"] }

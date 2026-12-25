@@ -14,8 +14,9 @@ pub use capture_modal::{
 pub use gpu_popover::{GpuPillEvent, GpuPillView};
 pub use item_card::{
     BundleChildCallbacks, CARD_HEIGHT, CardCallbacks, DragPathsPayload, LIST_ROW_HEIGHT,
-    format_bytes, render_bundle_child_card, render_bundle_child_list_row, render_item_card,
-    render_item_list_row,
+    WAYLAND_DRAG_PROMOTE_THRESHOLD_PX, exceeds_drag_threshold, format_bytes,
+    maybe_promote_wayland_drag, render_bundle_child_card, render_bundle_child_list_row,
+    render_item_card, render_item_list_row,
 };
 pub use move_picker::{
     MovePicker, MovePickerEvent, MovePickerTarget, infer_extension,
@@ -223,6 +224,26 @@ mod tests {
         assert_eq!(ai_description_placeholder(&detail, en), (en.insp_ai_desc_queued, true));
         detail.vlm_job_status = Some(JobStatus::Running);
         assert_eq!(ai_description_placeholder(&detail, pt), (pt.insp_ai_desc_running, true));
+    }
+
+    #[test]
+    fn drag_threshold_promotes_only_at_or_above_6px() {
+        let origin = gpui::point(gpui::px(100.0), gpui::px(100.0));
+        assert!(!exceeds_drag_threshold(
+            origin,
+            gpui::point(gpui::px(103.0), gpui::px(104.0)),
+            WAYLAND_DRAG_PROMOTE_THRESHOLD_PX,
+        ));
+        assert!(exceeds_drag_threshold(
+            origin,
+            gpui::point(gpui::px(106.0), gpui::px(100.0)),
+            WAYLAND_DRAG_PROMOTE_THRESHOLD_PX,
+        ));
+        assert!(exceeds_drag_threshold(
+            origin,
+            gpui::point(gpui::px(104.5), gpui::px(104.5)),
+            WAYLAND_DRAG_PROMOTE_THRESHOLD_PX,
+        ));
     }
 
     #[test]

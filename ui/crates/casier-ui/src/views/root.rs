@@ -20,9 +20,10 @@ use uuid::Uuid;
 
 use crate::bridge::{BridgeEvent, BridgeReceivers, DaemonBridge};
 use crate::components::{
-    CaptureModal, CaptureModalEvent, GpuPillEvent, GpuPillView, MovePicker, MovePickerEvent,
-    MovePickerTarget, QuickLookEvent, QuickLookModal, SettingsModal, SettingsModalEvent, TextInput,
-    TextInputEvent, infer_extension, register_text_input_keybindings,
+    CaptureModal, CaptureModalEvent, DragPathsPayload, GpuPillEvent, GpuPillView, MovePicker,
+    MovePickerEvent, MovePickerTarget, QuickLookEvent, QuickLookModal, SettingsModal,
+    SettingsModalEvent, TextInput, TextInputEvent, infer_extension, maybe_promote_wayland_drag,
+    register_text_input_keybindings,
 };
 use crate::desktop::{
     DropPlan, OpenOutcome, RevealOutcome, UriCopyOutcome, classify_grid_drop, classify_search_drop,
@@ -2463,6 +2464,13 @@ impl Render for CasierShell {
             .on_action(cx.listener(Self::on_grid_down))
             .on_action(cx.listener(Self::on_grid_left))
             .on_action(cx.listener(Self::on_grid_right))
+            .on_drag_move::<DragPathsPayload>(cx.listener(
+                |_this, ev: &gpui::DragMoveEvent<DragPathsPayload>, _window, cx| {
+                    if maybe_promote_wayland_drag(ev.drag(cx), ev.event.position) {
+                        cx.notify();
+                    }
+                },
+            ))
             .child(self.topbar.clone())
             // Main 3-zone body: Sidebar, GridView, and collapsible InspectorView all use
             // `.cached(StyleRefinement)` so GPUI reuses their prepaint/paint subtrees with
