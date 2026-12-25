@@ -174,6 +174,7 @@ pub fn build_list_query(nav: &NavEntity, cursor: Option<String>) -> ListItemsQue
         limit: Some(PAGE_LIMIT),
         cursor,
         tag: nav.active_tag.clone(),
+        person_id: nav.active_person.as_ref().map(|p| p.id),
         ..ListItemsQuery::default()
     };
 

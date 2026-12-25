@@ -21,9 +21,9 @@ use uuid::Uuid;
 use crate::bridge::{BridgeEvent, BridgeReceivers, DaemonBridge};
 use crate::components::{
     CaptureModal, CaptureModalEvent, DragPathsPayload, GpuPillEvent, GpuPillView, MovePicker,
-    MovePickerEvent, MovePickerTarget, QuickLookEvent, QuickLookModal, SettingsModal,
-    SettingsModalEvent, TextInput, TextInputEvent, infer_extension, maybe_promote_wayland_drag,
-    register_text_input_keybindings,
+    MovePickerEvent, MovePickerTarget, PeopleModal, PeopleModalEvent, PeopleTab, QuickLookEvent,
+    QuickLookModal, SettingsModal, SettingsModalEvent, TextInput, TextInputEvent, infer_extension,
+    maybe_promote_wayland_drag, register_text_input_keybindings,
 };
 use crate::desktop::{
     DropPlan, OpenOutcome, RevealOutcome, UriCopyOutcome, classify_grid_drop, classify_search_drop,
@@ -38,8 +38,8 @@ use crate::state::{
 use crate::theme::{FONT_MONO, FONT_SANS, Theme, font_size, layout};
 use crate::thumbs::{DEFAULT_THUMB_LRU_CAPACITY, ThumbCacheEntity};
 use crate::views::{
-    GridView, GridViewEvent, InspectorView, InspectorViewEvent, SidebarView, StatusBarView,
-    TopbarEvent, TopbarView,
+    GridView, GridViewEvent, InspectorView, InspectorViewEvent, SidebarEvent, SidebarView,
+    StatusBarView, TopbarEvent, TopbarView,
 };
 
 const SHELL_KEY_CONTEXT: &str = "CasierShell";
@@ -132,6 +132,7 @@ pub struct CasierShell {
     grid: Entity<GridView>,
     inspector_view: Entity<InspectorView>,
     quick_look: Entity<QuickLookModal>,
+    people_modal: Entity<PeopleModal>,
     settings_modal: Entity<SettingsModal>,
     move_picker: Entity<MovePicker>,
     capture_modal: Entity<CaptureModal>,
@@ -159,15 +160,18 @@ struct NavQueryKey {
     destination: NavDestination,
     review_subfilter: ReviewSubfilter,
     active_tag: Option<String>,
+    active_person_id: Option<Uuid>,
     search_mode: casier_protocol::SearchMode,
     similar_source: Option<SimilarAnchor>,
     sort_order: ItemSort,
 }
 
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Clone, PartialEq, Eq)]
 struct ShellChromeKey {
     inspector_open: bool,
     quick_look_item_id: Option<Uuid>,
+    people_modal_open: bool,
     settings_open: bool,
     capture_drawer_open: bool,
     move_picker_item_id: Option<Uuid>,
@@ -338,7 +342,7 @@ impl CasierShell {
         let topbar =
             cx.new(|cx| TopbarView::new(nav.clone(), search_input.clone(), gpu_pill.clone(), cx));
         let sidebar = cx.new(|cx| {
-            let mut sb = SidebarView::new(nav.clone(), cx);
+            let mut sb = SidebarView::new(nav.clone(), thumbs.clone(), bridge.clone(), cx);
             if let Some(ref c) = counters {
                 sb = sb.with_render_counter(c.sidebar_renders.clone());
             }
@@ -372,6 +376,8 @@ impl CasierShell {
             iv
         });
         let quick_look = cx.new(|_| QuickLookModal::new(nav.clone(), thumbs.clone(), bridge.clone()));
+        let people_modal =
+            cx.new(|cx| PeopleModal::new(bridge.clone(), nav.clone(), thumbs.clone(), cx));
         let settings_modal = cx.new(|cx| SettingsModal::new(bridge.clone(), cx));
         let move_picker = cx.new(|cx| MovePicker::new(nav.clone(), bridge.clone(), cx));
         let capture_modal = cx.new(|cx| CaptureModal::new(bridge.clone(), cx));
@@ -407,6 +413,7 @@ impl CasierShell {
         let mut last_chrome = ShellChromeKey {
             inspector_open: false,
             quick_look_item_id: None,
+            people_modal_open: false,
             settings_open: false,
             capture_drawer_open: false,
             move_picker_item_id: None,
@@ -418,6 +425,7 @@ impl CasierShell {
                 destination: st.destination.clone(),
                 review_subfilter: st.review_subfilter,
                 active_tag: st.active_tag.clone(),
+                active_person_id: st.active_person.as_ref().map(|p| p.id),
                 search_mode: st.search_mode,
                 similar_source: st.similar_source.clone(),
                 sort_order: st.sort_order,
@@ -431,6 +439,7 @@ impl CasierShell {
                     ShellChromeKey {
                         inspector_open: st.inspector_open,
                         quick_look_item_id: st.quick_look_item_id,
+                        people_modal_open: st.people_modal_open,
                         settings_open: st.settings_open,
                         capture_drawer_open: st.capture_drawer_open,
                         move_picker_item_id: st.move_picker_item_id,
@@ -440,6 +449,7 @@ impl CasierShell {
                         destination: st.destination.clone(),
                         review_subfilter: st.review_subfilter,
                         active_tag: st.active_tag.clone(),
+                        active_person_id: st.active_person.as_ref().map(|p| p.id),
                         search_mode: st.search_mode,
                         similar_source: st.similar_source.clone(),
                         sort_order: st.sort_order,
@@ -468,7 +478,8 @@ impl CasierShell {
             if next_key != last_query_key {
                 let scope_changed = next_key.destination != last_query_key.destination
                     || next_key.similar_source != last_query_key.similar_source
-                    || next_key.active_tag != last_query_key.active_tag;
+                    || next_key.active_tag != last_query_key.active_tag
+                    || next_key.active_person_id != last_query_key.active_person_id;
                 last_query_key = next_key;
                 if scope_changed {
                     // Explicit VRAM cleanup when navigating across views/categories/tags/similar mode.
@@ -684,6 +695,12 @@ impl CasierShell {
                         cx.notify();
                     });
                 }
+                InspectorViewEvent::PersonClicked { person_id, name } => {
+                    this.filter_by_person_id(*person_id, name.clone(), cx);
+                }
+                InspectorViewEvent::OpenPeopleModal => {
+                    this.open_people_modal(true, cx);
+                }
                 InspectorViewEvent::InspectItem(id) => {
                     this.inspect_specific_item(*id, cx);
                 }
@@ -737,6 +754,14 @@ impl CasierShell {
                         nav.set_tag_filter(Some(tag.clone()));
                         cx.notify();
                     });
+                }
+                QuickLookEvent::PersonClicked { person_id, name } => {
+                    this.close_quick_look(None, cx);
+                    this.filter_by_person_id(*person_id, name.clone(), cx);
+                }
+                QuickLookEvent::OpenPeopleModal => {
+                    this.close_quick_look(None, cx);
+                    this.open_people_modal(true, cx);
                 }
                 QuickLookEvent::BrowseBundle {
                     item_id,
@@ -823,7 +848,45 @@ impl CasierShell {
             },
         ));
 
-        // Wire SettingsModal events (hot-swap config sync, Esc, Drain/Evict).
+        // Wire SidebarView events (opening PeopleModal).
+        subs.push(cx.subscribe(
+            &sidebar,
+            |this, _sb, event: &SidebarEvent, cx| match event {
+                SidebarEvent::OpenPeopleModal { review_unnamed } => {
+                    this.open_people_modal(*review_unnamed, cx);
+                }
+            },
+        ));
+
+        // Wire PeopleModal events (close with drop_image, cluster mutations, filter by person).
+        subs.push(cx.subscribe(
+            &people_modal,
+            |this, _modal, event: &PeopleModalEvent, cx| match event {
+                PeopleModalEvent::Close | PeopleModalEvent::EscapePressed => {
+                    this.close_people_modal(None, cx);
+                }
+                PeopleModalEvent::PeopleMutated => {
+                    this.refresh_people_from_daemon(cx);
+                    this.trigger_catalog_reload(false, true, cx);
+                    this.sync_inspector_for_selection(true, cx);
+                    if let Some(ref bridge) = this.bridge {
+                        bridge.trigger_rehydrate();
+                    }
+                }
+                PeopleModalEvent::FilterByPerson(person) => {
+                    this.close_people_modal(None, cx);
+                    this.nav.update(cx, |nav, cx| {
+                        nav.set_person_filter(Some(person.clone()));
+                        cx.notify();
+                    });
+                }
+                PeopleModalEvent::Toast { ok, text } => {
+                    this.show_toast(*ok, text.clone(), cx);
+                }
+            },
+        ));
+
+        // Wire SettingsModal events (hot-swap config sync, Esc, Drain/Evict, Faces scan toast).
         subs.push(cx.subscribe(
             &settings_modal,
             |this, _modal, event: &SettingsModalEvent, cx| match event {
@@ -838,11 +901,17 @@ impl CasierShell {
                 }
                 SettingsModalEvent::ConfigSaved(cfg) => {
                     let next_locale = cfg.locale;
+                    let faces_enabled = cfg.faces_enabled;
                     this.telemetry.update(cx, |tel, cx| {
                         tel.apply_config(cfg);
                         cx.notify();
                     });
+                    this.nav.update(cx, |nav, cx| {
+                        nav.faces_enabled = faces_enabled;
+                        cx.notify();
+                    });
                     this.apply_locale_to_ui(next_locale, cx);
+                    this.refresh_people_from_daemon(cx);
                     if let Some(ref bridge) = this.bridge {
                         bridge.trigger_rehydrate();
                     }
@@ -850,6 +919,9 @@ impl CasierShell {
                 SettingsModalEvent::GpuAction(action) => {
                     this.gpu_pill
                         .update(cx, |pill, cx| pill.trigger_gpu_action(*action, cx));
+                }
+                SettingsModalEvent::Toast { ok, text } => {
+                    this.show_toast(*ok, text.clone(), cx);
                 }
             },
         ));
@@ -896,6 +968,7 @@ impl CasierShell {
             grid,
             inspector_view,
             quick_look,
+            people_modal,
             settings_modal,
             move_picker,
             capture_modal,
@@ -1554,7 +1627,7 @@ impl CasierShell {
     /// 9. Collapse `InspectorView`
     pub fn dismiss_top_overlay(
         &mut self,
-        window: Option<&mut Window>,
+        mut window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) -> bool {
         // Priority 1: GpuPopover
@@ -1565,7 +1638,11 @@ impl CasierShell {
         if self.grid.update(cx, GridView::dismiss_context_menu) {
             return true;
         }
-        // Priority 3: SettingsModal
+        // Priority 3: PeopleModal (explicitly drops cached face crop textures via cx.drop_image)
+        if self.close_people_modal(window.as_deref_mut(), cx) {
+            return true;
+        }
+        // Priority 4: SettingsModal
         let closed_settings = self.nav.update(cx, |nav, cx| {
             if nav.settings_open {
                 nav.settings_open = false;
@@ -1721,10 +1798,16 @@ impl CasierShell {
                             }
                             shell.sync_spinner_timer(cx);
                             if let Some(cfg) = config {
+                                let faces_enabled = cfg.faces_enabled;
+                                shell.nav.update(cx, |n, cx| {
+                                    n.faces_enabled = faces_enabled;
+                                    cx.notify();
+                                });
                                 shell
                                     .settings_modal
                                     .update(cx, |m, cx| m.apply_config(*cfg, cx));
                             }
+                            shell.refresh_people_from_daemon(cx);
                             shell.thumbs.update(cx, |cache, cx| {
                                 let _ = cache.invalidate_all_missing(cx);
                             });
@@ -2417,6 +2500,7 @@ impl Render for CasierShell {
         let (
             inspector_open,
             quick_look_open,
+            people_modal_open,
             settings_open,
             capture_open,
             move_picker_open,
@@ -2426,6 +2510,7 @@ impl Render for CasierShell {
             (
                 nav.inspector_open,
                 nav.quick_look_item_id.is_some(),
+                nav.people_modal_open,
                 nav.settings_open,
                 nav.capture_drawer_open,
                 nav.move_picker_item_id.is_some(),
@@ -2555,6 +2640,108 @@ impl Render for CasierShell {
             .when(move_picker_open, |el| el.child(self.move_picker.clone()))
             // SettingsModal overlay (Ctrl+,)
             .when(settings_open, |el| el.child(self.settings_modal.clone()))
+            // PeopleModal overlay (People & Faces management)
+            .when(people_modal_open, |el| el.child(self.people_modal.clone()))
+    }
+}
+
+impl CasierShell {
+    /// Exposes [`PeopleModal`] for headless tests.
+    #[must_use]
+    pub fn people_modal(&self) -> Entity<PeopleModal> {
+        self.people_modal.clone()
+    }
+
+    fn open_people_modal(&mut self, review_unnamed: bool, cx: &mut Context<Self>) {
+        self.people_modal.update(cx, |modal, cx| {
+            modal.set_tab(
+                if review_unnamed {
+                    PeopleTab::Unnamed
+                } else {
+                    PeopleTab::Named
+                },
+                cx,
+            );
+            modal.refresh_from_daemon(cx);
+        });
+        self.nav.update(cx, |nav, cx| {
+            nav.people_modal_open = true;
+            cx.notify();
+        });
+    }
+
+    /// Closes [`PeopleModal`] and drops all cached `"face:"` crop textures via `cx.drop_image`.
+    pub fn close_people_modal(
+        &mut self,
+        mut window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let was_open = self.nav.update(cx, |nav, cx| {
+            if nav.people_modal_open {
+                nav.people_modal_open = false;
+                cx.notify();
+                true
+            } else {
+                false
+            }
+        });
+        if was_open {
+            self.people_modal.update(cx, |modal, cx| {
+                modal.close_and_drop_crops(window.as_deref_mut(), cx);
+            });
+            if let Some(win) = window {
+                win.focus(&self.focus_handle, cx);
+            } else {
+                self.pending_refocus_shell = true;
+            }
+        }
+        was_open
+    }
+
+    fn filter_by_person_id(&mut self, person_id: Uuid, name: String, cx: &mut Context<Self>) {
+        let existing = self
+            .nav
+            .read(cx)
+            .people
+            .iter()
+            .find(|p| p.id == person_id)
+            .cloned()
+            .unwrap_or(casier_protocol::PersonSummary {
+                id: person_id,
+                name: Some(name),
+                tag_slug: None,
+                cover_face_id: None,
+                face_count: 1,
+                ignored: false,
+                created_at: 0,
+                updated_at: 0,
+            });
+        self.nav.update(cx, |nav, cx| {
+            nav.set_person_filter(Some(existing));
+            cx.notify();
+        });
+    }
+
+    fn refresh_people_from_daemon(&self, cx: &mut Context<Self>) {
+        let Some(ref bridge) = self.bridge else {
+            return;
+        };
+        let rx = bridge.fetch_people(casier_protocol::ListPeopleQuery {
+            include_unnamed: Some(false),
+            include_ignored: Some(false),
+            min_faces: Some(2),
+            limit: Some(50),
+        });
+        let nav_ent = self.nav.clone();
+        cx.spawn(async move |_, cx| {
+            if let Ok(Ok(resp)) = rx.recv().await {
+                nav_ent.update(cx, |nav, cx| {
+                    nav.apply_people(resp);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
     }
 }
 
@@ -2750,6 +2937,7 @@ mod tests {
                 bundle_total_bytes: None,
                 bundle_archetype: None,
                 vlm_job_status: None,
+                faces: Vec::new(),
             });
             cx.notify();
         });
@@ -3247,6 +3435,7 @@ mod tests {
             bundle_total_bytes: None,
             bundle_archetype: None,
             vlm_job_status: None,
+            faces: Vec::new(),
         };
         let detail1 = ItemDetail {
             item: entries[1].item.clone(),
@@ -3263,6 +3452,7 @@ mod tests {
             bundle_total_bytes: None,
             bundle_archetype: None,
             vlm_job_status: None,
+            faces: Vec::new(),
         };
 
         catalog.update(&mut cx, |cat, cx| {
@@ -3514,6 +3704,14 @@ mod tests {
             audio_model_profile: "whisper-turbo".to_owned(),
             audio_max_transcribe_secs: 900,
             audio_language: "auto".to_owned(),
+            faces_enabled: false,
+            faces_skip_illustrated: true,
+            faces_include_video_keyframes: true,
+            faces_similarity_threshold: 0.50,
+            faces_min_det_score: 0.65,
+            faces_min_face_px: 40,
+            faces_tag_prefix: String::new(),
+            faces_models_ready: false,
         };
         settings.update(&mut cx, |m, cx| {
             m.apply_config(sample_cfg.clone(), cx);
@@ -3749,6 +3947,7 @@ mod tests {
             bundle_total_bytes: Some(2048),
             bundle_archetype: Some(casier_protocol::BundleArchetype::MediaPack),
             vlm_job_status: None,
+            faces: Vec::new(),
         };
         let filmstrip = vec![
             BundleChildEntry {
@@ -3797,6 +3996,127 @@ mod tests {
         assert_eq!(
             uri_list,
             "file:///tmp/pack/01.png\r\nfile:///tmp/pack/foto%20%232.jpg\r\n"
+        );
+    }
+
+    #[gpui::test]
+    fn people_modal_settings_tab_esc_drop_image_and_zero_rerenders_with_sidebar_people(
+        cx: &mut TestAppContext,
+    ) {
+        use casier_protocol::{ListPeopleResponse, PersonSummary};
+        use crate::components::SettingsTab;
+
+        cx.update(register_shell_keybindings);
+        let counters = ShellCounters::default();
+        let c_clone = counters.clone();
+        let (shell, cx) = cx.add_window_view(|_window, cx| {
+            CasierShell::new_for_test(PathBuf::from("/tmp/unused.sock"), None, c_clone, cx)
+        });
+        cx.run_until_parked();
+
+        let nav = shell.read_with(cx, |s, _| s.nav());
+        let thumbs = shell.read_with(cx, |s, _| s.thumbs());
+        let telemetry = shell.read_with(cx, |s, _| s.telemetry());
+        let settings = shell.read_with(cx, |s, _| s.settings_modal());
+        let people_modal = shell.read_with(cx, |s, _| s.people_modal());
+
+        // 1) Switch SettingsModal to People & Faces tab and render cleanly.
+        settings.update(cx, |m, cx| {
+            m.set_active_tab(SettingsTab::Faces, cx);
+        });
+        nav.update(cx, |n, cx| {
+            n.settings_open = true;
+            cx.notify();
+        });
+        cx.run_until_parked();
+
+        // 2) Populate Sidebar PEOPLE + PeopleModal with cached face crop texture.
+        let person_id = Uuid::now_v7();
+        let face_id = Uuid::now_v7();
+        let person = PersonSummary {
+            id: person_id,
+            name: Some("Ana".to_owned()),
+            tag_slug: Some("ana".to_owned()),
+            cover_face_id: Some(face_id),
+            face_count: 4,
+            ignored: false,
+            created_at: 100,
+            updated_at: 100,
+        };
+        let drops = Arc::new(AtomicUsize::new(0));
+        let drops_hook = drops.clone();
+        let sample_img = Arc::new(gpui::RenderImage::new(vec![image::Frame::new(
+            image::RgbaImage::from_pixel(4, 4, image::Rgba([245, 158, 11, 255])),
+        )]));
+        thumbs.update(cx, |cache, cx| {
+            cache.set_drop_hook(Arc::new(move |_| {
+                drops_hook.fetch_add(1, Ordering::SeqCst);
+            }));
+            cache.insert_ready_for_test(
+                crate::thumbs::ThumbCacheKey::new(face_id, "face:crop".to_owned()),
+                sample_img.clone(),
+                cx,
+            );
+        });
+        people_modal.update(cx, |m, cx| {
+            m.set_people_for_test(vec![person.clone()], 1, 2, 0, cx);
+        });
+        nav.update(cx, |n, cx| {
+            n.faces_enabled = true;
+            n.apply_people(ListPeopleResponse {
+                people: vec![person],
+                named_count: 1,
+                unnamed_count: 2,
+                ignored_count: 0,
+            });
+            n.people_modal_open = true;
+            cx.notify();
+        });
+        cx.run_until_parked();
+
+        // 3) Escape precedence: closes PeopleModal FIRST (keeping SettingsModal open)
+        //    and explicitly drops cached `"face:"` crop textures via `cx.drop_image`.
+        let shell_focus = shell.read_with(cx, Focusable::focus_handle);
+        cx.update(|window, app| window.focus(&shell_focus, app));
+        cx.run_until_parked();
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+
+        assert!(!nav.read_with(cx, |n, _| n.people_modal_open));
+        assert!(nav.read_with(cx, |n, _| n.settings_open));
+        assert!(
+            drops.load(Ordering::SeqCst) >= 1,
+            "closing PeopleModal must explicitly release face crop textures via cx.drop_image"
+        );
+
+        // Close SettingsModal too, then verify 0 re-renders in Sidebar/Grid/Inspector under 100 NVML ticks.
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert!(!nav.read_with(cx, |n, _| n.settings_open));
+
+        let grid_before = counters.grid_renders.load(Ordering::SeqCst);
+        let sidebar_before = counters.sidebar_renders.load(Ordering::SeqCst);
+        let inspector_before = counters.inspector_renders.load(Ordering::SeqCst);
+        let pill_before = counters.gpu_pill_renders.load(Ordering::SeqCst);
+
+        for tick in 0..100_u32 {
+            telemetry.update(cx, |tel, cx| {
+                tel.apply_gpu_telemetry(sample_gpu(4200 + tick, GpuState::Idle));
+                cx.notify();
+            });
+            cx.run_until_parked();
+        }
+
+        assert!(counters.gpu_pill_renders.load(Ordering::SeqCst) > pill_before);
+        assert_eq!(counters.grid_renders.load(Ordering::SeqCst), grid_before);
+        assert_eq!(
+            counters.sidebar_renders.load(Ordering::SeqCst),
+            sidebar_before,
+            "SidebarView with PEOPLE enabled must have 0 re-renders on NVML telemetry ticks"
+        );
+        assert_eq!(
+            counters.inspector_renders.load(Ordering::SeqCst),
+            inspector_before
         );
     }
 }

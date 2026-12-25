@@ -36,6 +36,8 @@ pub enum SettingsTab {
     General,
     /// Local NVML `VramGate` thresholds + quick `Drain` / `Evict`.
     GpuGate,
+    /// Opt-in local CPU ONNX face detection & people clustering (`[ai_faces]`).
+    Faces,
 }
 
 impl SettingsTab {
@@ -44,6 +46,7 @@ impl SettingsTab {
         Self::Triage,
         Self::General,
         Self::GpuGate,
+        Self::Faces,
     ];
 
     const fn label(self, locale: UiLocale) -> &'static str {
@@ -53,6 +56,7 @@ impl SettingsTab {
             Self::Triage => s.set_tab_triage,
             Self::General => s.set_tab_general,
             Self::GpuGate => s.set_tab_gpu,
+            Self::Faces => s.set_tab_faces,
         }
     }
 }
@@ -68,6 +72,8 @@ pub enum SettingsModalEvent {
     ConfigSaved(Box<ConfigResponse>),
     /// User triggered `Drain` or `Evict` from the GPU Gate tab.
     GpuAction(GpuControlAction),
+    /// Transient toast notification (e.g. after triggering `POST /v1/faces/scan`).
+    Toast { ok: bool, text: String },
 }
 
 /// Broad Swiss Brutalism modal for runtime `casierd` settings and VLM profile management.
@@ -112,6 +118,13 @@ pub struct SettingsModal {
     audio_use_gpu_draft: bool,
     audio_profile_draft: String,
     audio_max_secs_input: Entity<TextInput>,
+    // People & Faces ([ai_faces]) controls
+    faces_enabled_draft: bool,
+    faces_skip_illustrated_draft: bool,
+    faces_video_kf_draft: bool,
+    faces_threshold_draft: f32,
+    faces_tag_prefix_input: Entity<TextInput>,
+    faces_scanning: bool,
     _subs: Vec<Subscription>,
 }
 
@@ -161,6 +174,8 @@ impl SettingsModal {
             cx.new(|cx| TextInput::new("Piso emergencial VRAM MiB (ex: 550)", cx));
         let audio_max_secs_input =
             cx.new(|cx| TextInput::new("Max auto transcription seconds (e.g. 900)", cx));
+        let faces_tag_prefix_input =
+            cx.new(|cx| TextInput::new("Optional prefix (e.g. person-)", cx));
 
         let mut subs = Vec::new();
         for inp in [
@@ -181,6 +196,7 @@ impl SettingsModal {
             &max_util_input,
             &emergency_floor_input,
             &audio_max_secs_input,
+            &faces_tag_prefix_input,
         ] {
             subs.push(cx.subscribe(inp, |_this, _inp, ev: &TextInputEvent, cx| {
                 if matches!(ev, TextInputEvent::Escaped) {
@@ -224,6 +240,12 @@ impl SettingsModal {
             audio_use_gpu_draft: true,
             audio_profile_draft: "whisper-turbo".to_owned(),
             audio_max_secs_input,
+            faces_enabled_draft: false,
+            faces_skip_illustrated_draft: true,
+            faces_video_kf_draft: true,
+            faces_threshold_draft: 0.50,
+            faces_tag_prefix_input,
+            faces_scanning: false,
             _subs: subs,
         }
     }
@@ -302,6 +324,13 @@ impl SettingsModal {
         self.audio_profile_draft.clone_from(&cfg.audio_model_profile);
         self.audio_max_secs_input.update(cx, |i, cx| {
             i.set_text_value(&cfg.audio_max_transcribe_secs.to_string(), cx);
+        });
+        self.faces_enabled_draft = cfg.faces_enabled;
+        self.faces_skip_illustrated_draft = cfg.faces_skip_illustrated;
+        self.faces_video_kf_draft = cfg.faces_include_video_keyframes;
+        self.faces_threshold_draft = cfg.faces_similarity_threshold;
+        self.faces_tag_prefix_input.update(cx, |i, cx| {
+            i.set_text_value(&cfg.faces_tag_prefix, cx);
         });
         self.config = Some(cfg);
         cx.notify();
@@ -770,6 +799,340 @@ impl SettingsModal {
             saved_msg,
             cx,
         );
+    }
+
+    /// Selects a tab directly (used by headless tests).
+    pub fn set_active_tab(&mut self, tab: SettingsTab, cx: &mut Context<Self>) {
+        self.active_tab = tab;
+        cx.notify();
+    }
+
+    fn save_faces_settings(&mut self, cx: &mut Context<Self>) {
+        let tag_prefix = self.faces_tag_prefix_input.read(cx).text().trim().to_owned();
+        let saved_msg = i18n::strings(self.locale_draft).set_faces_saved;
+        self.submit_patch(
+            PatchConfigRequest {
+                faces_enabled: Some(self.faces_enabled_draft),
+                faces_skip_illustrated: Some(self.faces_skip_illustrated_draft),
+                faces_include_video_keyframes: Some(self.faces_video_kf_draft),
+                faces_similarity_threshold: Some(self.faces_threshold_draft),
+                faces_tag_prefix: Some(tag_prefix),
+                ..PatchConfigRequest::default()
+            },
+            saved_msg,
+            cx,
+        );
+    }
+
+    fn trigger_faces_scan(&mut self, cx: &mut Context<Self>) {
+        if self.faces_scanning || self.busy {
+            return;
+        }
+        let Some(ref bridge) = self.bridge else {
+            self.feedback = Some(Err("casierd offline".to_owned()));
+            cx.notify();
+            return;
+        };
+        self.faces_scanning = true;
+        self.feedback = None;
+        cx.notify();
+        let rx = bridge.scan_faces(casier_protocol::FacesScanRequest { limit: Some(500) });
+        cx.spawn(async move |this, cx| {
+            let Ok(outcome) = rx.recv().await else {
+                return;
+            };
+            let _ = this.update(cx, |modal, cx| {
+                modal.faces_scanning = false;
+                match outcome {
+                    Ok(resp) => {
+                        let ok = resp.models_ready;
+                        modal.feedback = if ok {
+                            Some(Ok(resp.message.clone()))
+                        } else {
+                            Some(Err(resp.message.clone()))
+                        };
+                        cx.emit(SettingsModalEvent::Toast {
+                            ok,
+                            text: resp.message,
+                        });
+                    }
+                    Err(err) => {
+                        modal.feedback = Some(Err(err.clone()));
+                        cx.emit(SettingsModalEvent::Toast {
+                            ok: false,
+                            text: err,
+                        });
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn render_faces_tab(&self, cx: &mut Context<Self>) -> AnyElement {
+        let t = self.theme;
+        let s = i18n::strings(self.locale_draft);
+        let models_ready = self.config.as_ref().is_some_and(|c| c.faces_models_ready);
+
+        let is_strict = (self.faces_threshold_draft - 0.58).abs() < 0.03;
+        let is_balanced = (self.faces_threshold_draft - 0.50).abs() < 0.03;
+        let is_loose = (self.faces_threshold_draft - 0.42).abs() < 0.03;
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            .child(section_heading(s.set_faces_heading, &t))
+            // Models status card
+            .child(
+                div()
+                    .p(px(10.0))
+                    .bg(t.card)
+                    .border_1()
+                    .border_color(if models_ready {
+                        t.status_ok
+                    } else {
+                        t.brass
+                    })
+                    .rounded(Theme::radius_panel())
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .font_family(FONT_MONO)
+                            .text_size(px(10.0))
+                            .text_color(t.text_muted)
+                            .child(s.set_faces_models_label),
+                    )
+                    .child(
+                        div()
+                            .px(px(7.0))
+                            .py(px(2.0))
+                            .bg(t.canvas)
+                            .border_1()
+                            .border_color(if models_ready {
+                                t.status_ok
+                            } else {
+                                t.brass
+                            })
+                            .rounded(Theme::radius_control())
+                            .font_family(FONT_MONO)
+                            .text_size(px(font_size::XS))
+                            .text_color(if models_ready {
+                                t.status_ok
+                            } else {
+                                t.brass
+                            })
+                            .child(if models_ready {
+                                s.set_faces_models_ready
+                            } else {
+                                s.set_faces_models_missing
+                            }),
+                    ),
+            )
+            // Opt-in enable toggle + skip illustrated + video keyframes
+            .child(
+                div()
+                    .p(px(12.0))
+                    .bg(t.card)
+                    .border_1()
+                    .border_color(t.border_hairline)
+                    .rounded(Theme::radius_panel())
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .font_family(FONT_MONO)
+                                    .text_size(px(10.0))
+                                    .text_color(t.text_muted)
+                                    .child(s.set_faces_enabled),
+                            )
+                            .child(settings_btn(
+                                SharedString::from("set-faces-enabled-toggle"),
+                                if self.faces_enabled_draft {
+                                    s.set_faces_enabled_on
+                                } else {
+                                    s.set_faces_enabled_off
+                                },
+                                self.faces_enabled_draft,
+                                self.busy,
+                                &t,
+                                cx.listener(|this, _, _, cx| {
+                                    this.faces_enabled_draft = !this.faces_enabled_draft;
+                                    cx.notify();
+                                }),
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .font_family(FONT_MONO)
+                                    .text_size(px(10.0))
+                                    .text_color(t.text_muted)
+                                    .child(s.set_faces_skip_illustrated),
+                            )
+                            .child(settings_btn(
+                                SharedString::from("set-faces-skip-illust-toggle"),
+                                if self.faces_skip_illustrated_draft {
+                                    s.set_faces_skip_illustrated_on
+                                } else {
+                                    s.set_faces_skip_illustrated_off
+                                },
+                                self.faces_skip_illustrated_draft,
+                                self.busy,
+                                &t,
+                                cx.listener(|this, _, _, cx| {
+                                    this.faces_skip_illustrated_draft =
+                                        !this.faces_skip_illustrated_draft;
+                                    cx.notify();
+                                }),
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .font_family(FONT_MONO)
+                                    .text_size(px(10.0))
+                                    .text_color(t.text_muted)
+                                    .child(s.set_faces_video_kf),
+                            )
+                            .child(settings_btn(
+                                SharedString::from("set-faces-video-kf-toggle"),
+                                if self.faces_video_kf_draft {
+                                    s.set_faces_video_kf_on
+                                } else {
+                                    s.set_faces_video_kf_off
+                                },
+                                self.faces_video_kf_draft,
+                                self.busy,
+                                &t,
+                                cx.listener(|this, _, _, cx| {
+                                    this.faces_video_kf_draft = !this.faces_video_kf_draft;
+                                    cx.notify();
+                                }),
+                            )),
+                    )
+                    // Threshold presets: Strict | Balanced | Loose
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .font_family(FONT_MONO)
+                                    .text_size(px(10.0))
+                                    .text_color(t.text_muted)
+                                    .child(s.set_faces_threshold),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .gap(px(6.0))
+                                    .child(settings_btn(
+                                        SharedString::from("set-faces-th-strict"),
+                                        s.set_faces_strict,
+                                        is_strict,
+                                        self.busy,
+                                        &t,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.faces_threshold_draft = 0.58;
+                                            cx.notify();
+                                        }),
+                                    ))
+                                    .child(settings_btn(
+                                        SharedString::from("set-faces-th-balanced"),
+                                        s.set_faces_balanced,
+                                        is_balanced,
+                                        self.busy,
+                                        &t,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.faces_threshold_draft = 0.50;
+                                            cx.notify();
+                                        }),
+                                    ))
+                                    .child(settings_btn(
+                                        SharedString::from("set-faces-th-loose"),
+                                        s.set_faces_loose,
+                                        is_loose,
+                                        self.busy,
+                                        &t,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.faces_threshold_draft = 0.42;
+                                            cx.notify();
+                                        }),
+                                    )),
+                            ),
+                    )
+                    // Tag prefix input
+                    .child(field_box(
+                        s.set_faces_tag_prefix,
+                        self.faces_tag_prefix_input.clone(),
+                        &t,
+                    ))
+                    .child(
+                        div()
+                            .font_family(FONT_MONO)
+                            .text_size(px(10.0))
+                            .text_color(t.text_muted)
+                            .child(s.set_faces_tag_prefix_hint),
+                    )
+                    // Action row: Save + Scan existing library
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(settings_btn(
+                                SharedString::from("set-faces-save"),
+                                if self.busy {
+                                    s.set_saving
+                                } else {
+                                    s.set_faces_save
+                                },
+                                true,
+                                self.busy,
+                                &t,
+                                cx.listener(|this, _, _, cx| this.save_faces_settings(cx)),
+                            ))
+                            .child(settings_btn(
+                                SharedString::from("set-faces-scan"),
+                                if self.faces_scanning {
+                                    s.set_faces_scanning
+                                } else {
+                                    s.set_faces_scan_btn
+                                },
+                                false,
+                                self.faces_scanning || self.busy,
+                                &t,
+                                cx.listener(|this, _, _, cx| this.trigger_faces_scan(cx)),
+                            )),
+                    ),
+            )
+            .into_any_element()
     }
 
     #[allow(clippy::too_many_lines)]
@@ -1627,6 +1990,7 @@ impl Render for SettingsModal {
             SettingsTab::Triage => self.render_triage_tab(cx),
             SettingsTab::General => self.render_general_tab(cx),
             SettingsTab::GpuGate => self.render_gpu_gate_tab(cx),
+            SettingsTab::Faces => self.render_faces_tab(cx),
         };
 
         let mut tab_nav = div()

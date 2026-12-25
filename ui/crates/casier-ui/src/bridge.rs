@@ -1038,6 +1038,171 @@ impl DaemonBridge {
         rx
     }
 
+    /// Queries `GET /v1/people` for named/unnamed/ignored people clusters.
+    #[must_use]
+    pub fn fetch_people(
+        &self,
+        query: casier_protocol::ListPeopleQuery,
+    ) -> async_channel::Receiver<Result<casier_protocol::ListPeopleResponse, String>> {
+        let (tx, rx) = async_channel::bounded(1);
+        let Some(ref rt) = self.runtime else {
+            let _ = tx.try_send(Err("daemon bridge stopped".to_owned()));
+            return rx;
+        };
+        let client = self.client.clone();
+        rt.spawn(async move {
+            let res = client
+                .list_people(&query)
+                .await
+                .map_err(|err| err.to_string());
+            let _ = tx.send(res).await;
+        });
+        rx
+    }
+
+    /// Sends `PATCH /v1/people/{id}` to name, rename, or ignore a person cluster.
+    #[must_use]
+    pub fn patch_person(
+        &self,
+        person_id: Uuid,
+        req: casier_protocol::PatchPersonRequest,
+    ) -> async_channel::Receiver<Result<casier_protocol::PersonSummary, String>> {
+        let (tx, rx) = async_channel::bounded(1);
+        let Some(ref rt) = self.runtime else {
+            let _ = tx.try_send(Err("daemon bridge stopped".to_owned()));
+            return rx;
+        };
+        let client = self.client.clone();
+        rt.spawn(async move {
+            let res = client
+                .patch_person(person_id, &req)
+                .await
+                .map_err(|err| err.to_string());
+            let _ = tx.send(res).await;
+        });
+        rx
+    }
+
+    /// Sends `POST /v1/people/merge` to merge `source_id` into `target_id`.
+    #[must_use]
+    pub fn merge_people(
+        &self,
+        req: casier_protocol::MergePeopleRequest,
+    ) -> async_channel::Receiver<Result<casier_protocol::MergePeopleResponse, String>> {
+        let (tx, rx) = async_channel::bounded(1);
+        let Some(ref rt) = self.runtime else {
+            let _ = tx.try_send(Err("daemon bridge stopped".to_owned()));
+            return rx;
+        };
+        let client = self.client.clone();
+        rt.spawn(async move {
+            let res = client
+                .merge_people(&req)
+                .await
+                .map_err(|err| err.to_string());
+            let _ = tx.send(res).await;
+        });
+        rx
+    }
+
+    /// Sends `POST /v1/faces/scan` to enqueue retroactive `cpu_faces` jobs.
+    #[must_use]
+    pub fn scan_faces(
+        &self,
+        req: casier_protocol::FacesScanRequest,
+    ) -> async_channel::Receiver<Result<casier_protocol::FacesScanResponse, String>> {
+        let (tx, rx) = async_channel::bounded(1);
+        let Some(ref rt) = self.runtime else {
+            let _ = tx.try_send(Err("daemon bridge stopped".to_owned()));
+            return rx;
+        };
+        let client = self.client.clone();
+        rt.spawn(async move {
+            let res = client
+                .scan_faces(&req)
+                .await
+                .map_err(|err| err.to_string());
+            let _ = tx.send(res).await;
+        });
+        rx
+    }
+
+    /// Fetches and decodes a `96×96` `.webp` face avatar crop (`GET /v1/faces/{id}/crop`)
+    /// into a BGRA `RenderImage` off the UI thread.
+    #[must_use]
+    pub fn fetch_face_crop_decoded(
+        &self,
+        face_id: Uuid,
+    ) -> (
+        CancellableOp,
+        async_channel::Receiver<Result<Arc<RenderImage>, ThumbFetchError>>,
+    ) {
+        let (tx, rx) = async_channel::bounded(1);
+        let Some(ref rt) = self.runtime else {
+            let _ = tx.try_send(Err(ThumbFetchError::Transient(
+                "daemon bridge stopped".to_owned(),
+            )));
+            let dummy = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .expect("dummy rt")
+                .spawn(async {});
+            return (
+                CancellableOp {
+                    abort: dummy.abort_handle(),
+                },
+                rx,
+            );
+        };
+        let client = self.client.clone();
+        let sem = self.thumb_decode_sem.clone();
+        let handle = rt.spawn(async move {
+            let Ok(_permit) = sem.acquire_owned().await else {
+                let _ = tx
+                    .send(Err(ThumbFetchError::Transient(
+                        "decode semaphore closed".to_owned(),
+                    )))
+                    .await;
+                return;
+            };
+            let bytes = match client.face_crop_bytes(face_id).await {
+                Ok(b) => b,
+                Err(ClientError::Api { status, .. }) if status.as_u16() == 404 => {
+                    let _ = tx.send(Err(ThumbFetchError::NotFound)).await;
+                    return;
+                }
+                Err(err) => {
+                    let _ = tx
+                        .send(Err(ThumbFetchError::Transient(err.to_string())))
+                        .await;
+                    return;
+                }
+            };
+            let decoded = tokio::task::spawn_blocking(move || {
+                crate::thumbs::decode_webp_preview_uncropped(&bytes, 96)
+            })
+            .await;
+            match decoded {
+                Ok(Ok(img)) => {
+                    let _ = tx.send(Ok(img)).await;
+                }
+                Ok(Err(err)) => {
+                    let _ = tx.send(Err(ThumbFetchError::Transient(err))).await;
+                }
+                Err(err) => {
+                    let _ = tx
+                        .send(Err(ThumbFetchError::Transient(err.to_string())))
+                        .await;
+                }
+            }
+        });
+        (
+            CancellableOp {
+                abort: handle.abort_handle(),
+            },
+            rx,
+        )
+    }
+
     /// Explicitly signals shutdown and terminates worker threads immediately.
     pub fn shutdown(&mut self) {
         let _ = self.shutdown_tx.send(true);

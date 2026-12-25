@@ -48,6 +48,10 @@ pub enum InspectorViewEvent {
     OpenQuickLook(Uuid),
     /// Filter catalog by clicking a tag chip.
     TagClicked(String),
+    /// Filter catalog by clicking a detected named person face crop.
+    PersonClicked { person_id: Uuid, name: String },
+    /// Open `PeopleModal` to name an unnamed detected face.
+    OpenPeopleModal,
     /// Jump Inspector directly to another item (e.g. canonical duplicate or relation).
     InspectItem(Uuid),
     /// Close the Inspector pane.
@@ -545,7 +549,7 @@ impl InspectorView {
             for (idx, tag) in detail.tags.iter().enumerate() {
                 let slug = tag.slug.clone();
                 let source_color = match tag.source {
-                    TagSource::User => t.brass,
+                    TagSource::User | TagSource::Face => t.brass,
                     TagSource::Vlm => t.status_ok,
                     TagSource::Rule | TagSource::Extractor => t.text_muted,
                 };
@@ -585,6 +589,105 @@ impl InspectorView {
             tags_box = tags_box.child(tag_wrap);
         }
         content = content.child(tags_box);
+
+        // 2b) Detected Faces block (compact clickable crops when non-empty)
+        if !detail.faces.is_empty() {
+            let strings = i18n::strings(self.nav.read(cx).locale);
+            let mut faces_box = section_card(strings.insp_sec_faces, &t);
+            let mut wrap = div().flex().flex_row().flex_wrap().gap(px(6.0));
+            for (idx, face) in detail.faces.iter().enumerate() {
+                let crop_img = {
+                    let bridge_ref = self.bridge.as_ref();
+                    let lookup = self.thumbs.update(cx, |cache, cx| {
+                        cache.lookup_or_request_face_crop(face.id, bridge_ref, cx)
+                    });
+                    match lookup {
+                        ThumbLookup::Ready(im) => Some(im),
+                        ThumbLookup::Loading | ThumbLookup::Missing => None,
+                    }
+                };
+                let label = face
+                    .person_name
+                    .clone()
+                    .unwrap_or_else(|| strings.people_unnamed_label.to_owned());
+                let person_id = face.person_id;
+                let person_name = face.person_name.clone();
+                wrap = wrap.child(
+                    div()
+                        .id(SharedString::from(format!("insp-face-{idx}-{}", face.id)))
+                        .px(px(6.0))
+                        .py(px(4.0))
+                        .bg(t.rail)
+                        .border_1()
+                        .border_color(if person_name.is_some() {
+                            t.border_hairline
+                        } else {
+                            t.brass
+                        })
+                        .rounded(Theme::radius_control())
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .hover(move |st| st.bg(t.hover).border_color(t.brass))
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            if let (Some(pid), Some(name)) = (person_id, &person_name) {
+                                cx.emit(InspectorViewEvent::PersonClicked {
+                                    person_id: pid,
+                                    name: name.clone(),
+                                });
+                            } else {
+                                cx.emit(InspectorViewEvent::OpenPeopleModal);
+                            }
+                        }))
+                        .child(
+                            div()
+                                .w(px(28.0))
+                                .h(px(28.0))
+                                .flex_shrink_0()
+                                .bg(t.canvas)
+                                .border_1()
+                                .border_color(t.border_hairline)
+                                .rounded(Theme::radius_control())
+                                .overflow_hidden()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .map(|el| {
+                                    if let Some(im) = crop_img {
+                                        el.child(
+                                            img(im)
+                                                .w(px(28.0))
+                                                .h(px(28.0))
+                                                .object_fit(ObjectFit::Cover),
+                                        )
+                                    } else {
+                                        el.child(
+                                            div()
+                                                .font_family(FONT_MONO)
+                                                .text_size(px(10.0))
+                                                .text_color(t.text_muted)
+                                                .child("?"),
+                                        )
+                                    }
+                                }),
+                        )
+                        .child(
+                            div()
+                                .font_family(FONT_SANS)
+                                .text_size(px(font_size::XS))
+                                .text_color(if face.person_name.is_some() {
+                                    t.text_primary
+                                } else {
+                                    t.brass
+                                })
+                                .child(label),
+                        ),
+                );
+            }
+            faces_box = faces_box.child(wrap);
+            content = content.child(faces_box);
+        }
 
         // 3) Transcript (collapsed by default so AI Description & Tags lead) & OCR / Text
         let (ocr_prefix, maybe_transcript) = split_body_and_transcript(&detail.item.body_text);

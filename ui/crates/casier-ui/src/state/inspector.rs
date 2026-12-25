@@ -224,6 +224,7 @@ mod tests {
             bundle_total_bytes: None,
             bundle_archetype: None,
             vlm_job_status: None,
+            faces: Vec::new(),
         }
     }
 

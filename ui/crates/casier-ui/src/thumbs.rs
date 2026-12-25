@@ -330,6 +330,11 @@ impl ThumbCacheEntity {
         self
     }
 
+    /// Replaces the `drop_image` eviction callback in place (used in tests).
+    pub fn set_drop_hook(&mut self, hook: DropHook) {
+        self.drop_hook = Some(hook);
+    }
+
     /// Inserts a ready thumbnail directly into the store for headless lifecycle tests.
     #[cfg(test)]
     pub fn insert_ready_for_test(
@@ -497,6 +502,76 @@ impl ThumbCacheEntity {
         self.in_flight_ops
             .retain(|k, _| !k.thumb_key.starts_with("child:"));
         let evicted = self.store.clear_prefix("child:");
+        if !evicted.is_empty() {
+            self.drop_all(evicted, window, cx);
+            cx.notify();
+        }
+    }
+
+    /// Looks up a cached `96×96` face avatar crop (`GET /v1/faces/{id}/crop`) or starts a
+    /// deduplicated background decode off the UI thread.
+    pub fn lookup_or_request_face_crop(
+        &mut self,
+        face_id: Uuid,
+        bridge: Option<&Arc<DaemonBridge>>,
+        cx: &mut Context<Self>,
+    ) -> ThumbLookup<Arc<RenderImage>> {
+        let key = ThumbCacheKey::new(face_id, "face:crop".to_owned());
+        let (lookup, should_fetch) = self.store.lookup_or_begin(&key);
+        if !should_fetch {
+            return lookup;
+        }
+
+        let Some(bridge) = bridge else {
+            self.store.finish_transient_error(&key);
+            return ThumbLookup::Missing;
+        };
+
+        let cache_gen = self.generation;
+        let (op, rx) = bridge.fetch_face_crop_decoded(face_id);
+        self.in_flight_ops.insert(key.clone(), op);
+
+        cx.spawn(async move |this, cx| {
+            let outcome = rx.recv().await;
+            let _ = this.update(cx, |cache, cx| {
+                cache.in_flight_ops.remove(&key);
+                if cache.generation != cache_gen {
+                    if let Ok(Ok(img)) = outcome {
+                        cache.drop_single(img, None, cx);
+                    }
+                    return;
+                }
+                match outcome {
+                    Ok(Ok(img)) => {
+                        let evicted = cache.store.finish_ready(key, img);
+                        cache.drop_all(evicted, None, cx);
+                        cx.notify();
+                    }
+                    Ok(Err(ThumbFetchError::NotFound)) => {
+                        cache.store.finish_missing(key);
+                        cx.notify();
+                    }
+                    Ok(Err(ThumbFetchError::Transient(_))) | Err(_) => {
+                        cache.store.finish_transient_error(&key);
+                    }
+                }
+            });
+        })
+        .detach();
+
+        ThumbLookup::Loading
+    }
+
+    /// Explicitly drops all cached `"face:"` avatar crop textures via `cx.drop_image(...)`
+    /// (invoked when closing `PeopleModal` to keep VRAM bounded).
+    pub fn clear_face_crops(
+        &mut self,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        self.in_flight_ops
+            .retain(|k, _| !k.thumb_key.starts_with("face:"));
+        let evicted = self.store.clear_prefix("face:");
         if !evicted.is_empty() {
             self.drop_all(evicted, window, cx);
             cx.notify();

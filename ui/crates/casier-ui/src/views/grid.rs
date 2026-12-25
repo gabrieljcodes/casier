@@ -449,7 +449,11 @@ impl GridView {
 
         let mut meta_label = if let Some(ms) = took_ms {
             format!("{shown_count} {} · {ms} ms", s.grid_results_prefix)
-        } else if is_plain_view && nav.active_tag.is_none() && view_total > shown_count as u64 {
+        } else if is_plain_view
+            && nav.active_tag.is_none()
+            && nav.active_person.is_none()
+            && view_total > shown_count as u64
+        {
             format!("{shown_count} / {view_total} {}", s.grid_items_suffix)
         } else {
             format!("{shown_count} {}", s.grid_items_suffix)
@@ -460,6 +464,34 @@ impl GridView {
         }
 
         let mut right_controls = div().flex().flex_row().items_center().gap(px(6.0));
+
+        if let Some(ref active_person) = nav.active_person {
+            let person_label = active_person
+                .name
+                .as_deref()
+                .unwrap_or(s.people_unnamed_label);
+            right_controls = right_controls.child(
+                div()
+                    .id("grid-active-person-chip")
+                    .px(px(8.0))
+                    .py(px(3.0))
+                    .bg(t.brass_subtle)
+                    .border_1()
+                    .border_color(t.brass)
+                    .rounded(Theme::radius_control())
+                    .font_family(FONT_MONO)
+                    .text_size(px(font_size::XS))
+                    .text_color(t.brass)
+                    .hover(|st| st.bg(t.hover))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.nav.update(cx, |n, cx| {
+                            n.set_person_filter(None);
+                            cx.notify();
+                        });
+                    }))
+                    .child(format!("{} {person_label} ×", s.grid_person_chip_prefix)),
+            );
+        }
 
         if let Some(ref active_tag) = nav.active_tag {
             right_controls = right_controls.child(

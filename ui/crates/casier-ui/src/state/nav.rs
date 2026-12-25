@@ -3,7 +3,8 @@
 use std::path::PathBuf;
 
 use casier_protocol::{
-    CategoryMeta, ItemSort, ListView, MetaResponse, SearchMode, TagMeta, UiLocale, ViewCounts,
+    CategoryMeta, ItemSort, ListPeopleResponse, ListView, MetaResponse, PersonSummary, SearchMode,
+    TagMeta, UiLocale, ViewCounts,
 };
 use uuid::Uuid;
 
@@ -154,6 +155,7 @@ pub struct ToastMessage {
 }
 
 /// GPUI entity owning sidebar selection, search parameters, overlays, and `GET /v1/meta` counters.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone)]
 pub struct NavEntity {
     pub locale: UiLocale,
@@ -164,6 +166,12 @@ pub struct NavEntity {
     pub sort_order: ItemSort,
     pub browse_bundle: Option<BundleBrowseState>,
     pub active_tag: Option<String>,
+    pub active_person: Option<PersonSummary>,
+    pub people: Vec<PersonSummary>,
+    pub named_people_count: usize,
+    pub unnamed_people_count: usize,
+    pub faces_enabled: bool,
+    pub people_modal_open: bool,
     pub search_query: String,
     pub search_mode: SearchMode,
     pub similar_source: Option<SimilarAnchor>,
@@ -191,6 +199,12 @@ impl Default for NavEntity {
             sort_order: ItemSort::Recent,
             browse_bundle: None,
             active_tag: None,
+            active_person: None,
+            people: Vec::new(),
+            named_people_count: 0,
+            unnamed_people_count: 0,
+            faces_enabled: false,
+            people_modal_open: false,
             search_query: String::new(),
             search_mode: SearchMode::All,
             similar_source: None,
@@ -216,6 +230,40 @@ impl NavEntity {
         self.top_tags = meta.top_tags;
         self.reserved_tags = meta.reserved_tags;
         self.counts = meta.counts;
+    }
+
+    /// Applies a `GET /v1/people` snapshot updating sidebar people list and unnamed review count.
+    pub fn apply_people(&mut self, resp: ListPeopleResponse) {
+        self.named_people_count = resp.named_count;
+        self.unnamed_people_count = resp.unnamed_count;
+        self.people = resp
+            .people
+            .into_iter()
+            .filter(|p| !p.ignored && p.name.is_some())
+            .collect();
+        if let Some(ref active) = self.active_person
+            && let Some(updated) = self.people.iter().find(|p| p.id == active.id)
+        {
+            self.active_person = Some(updated.clone());
+        }
+    }
+
+    /// Sets or clears the active person filter, exiting any active Similar or bundle mode.
+    pub fn set_person_filter(&mut self, person: Option<PersonSummary>) {
+        self.active_person = person;
+        self.similar_source = None;
+        self.browse_bundle = None;
+    }
+
+    /// Toggles `person` as the active person filter.
+    pub fn toggle_person_filter(&mut self, person: PersonSummary) {
+        if self.active_person.as_ref().map(|p| p.id) == Some(person.id) {
+            self.active_person = None;
+        } else {
+            self.active_person = Some(person);
+        }
+        self.similar_source = None;
+        self.browse_bundle = None;
     }
 
     /// Returns non-zero configured `reserved_tags` that are not already in the top 18 sidebar tags.
