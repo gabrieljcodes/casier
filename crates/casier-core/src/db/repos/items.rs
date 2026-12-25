@@ -1,3 +1,4 @@
+use casier_protocol::api::ItemSort;
 use casier_protocol::domain::{Item, ItemKind, ItemStatus, TranscriptSource};
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, Row, params, params_from_iter};
@@ -8,16 +9,22 @@ use crate::db::repos::{map_sqlite_conflict, opt_f64_to_f32};
 use crate::db::{bool_to_i64, i64_to_bool, parse_enum, parse_uuid};
 use crate::error::{CoreError, CoreResult};
 
-/// Keyset pagination cursor for [`list`], ordered by `(created_at DESC, id DESC)`.
+/// Pagination cursor for [`list`]: keyset `(created_at DESC, id DESC)` for [`ItemSort::Recent`]
+/// or offset-based pagination for secondary explorer sort orders.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ItemCursor {
-    /// Timestamp (`created_at`) of the last item returned on the previous page.
-    pub created_at: i64,
-    /// UUID of the last item returned on the previous page.
-    pub id: Uuid,
+pub enum ItemCursor {
+    /// Keyset cursor for `Recent` ordering.
+    Keyset {
+        /// Timestamp (`created_at`) of the last item returned on the previous page.
+        created_at: i64,
+        /// UUID of the last item returned on the previous page.
+        id: Uuid,
+    },
+    /// Offset cursor for non-default sort orders (`name_asc`, `size_desc`, `type_asc`).
+    Offset(usize),
 }
 
-/// Filter options for listing items with stable keyset pagination.
+/// Filter options for listing items with stable pagination.
 #[derive(Debug, Clone, Default)]
 pub struct ItemListFilter {
     /// Restrict results to a specific item kind.
@@ -43,6 +50,8 @@ pub struct ItemListFilter {
     pub path_candidates: Option<Vec<String>>,
     /// When `true`, exclude sidecar file rows (`file_entries.is_sidecar_of IS NOT NULL`).
     pub exclude_sidecars: bool,
+    /// Sort ordering (`Recent` by default).
+    pub sort: ItemSort,
     /// Resume after this cursor.
     pub cursor: Option<ItemCursor>,
     /// Maximum number of items per page.
@@ -216,23 +225,46 @@ pub fn list(
         return Ok((Vec::new(), None));
     }
 
+    let needs_file_join = matches!(filter.sort, ItemSort::SizeDesc | ItemSort::TypeAsc);
     let mut sql = String::from(
         "SELECT
             i.id, i.kind, i.status, i.title, i.summary, i.body_text,
             i.origin_url, i.referrer_url, i.origin_domain, i.category_slug,
             i.ai_confidence, i.pinned, i.metadata_json, i.created_at, i.updated_at,
             i.mirror_md_path, i.transcript_source, i.transcript_lang
-         FROM items i
-         WHERE 1 = 1",
+         FROM items i",
     );
+    if needs_file_join {
+        sql.push_str(" LEFT JOIN file_entries fe_sort ON fe_sort.item_id = i.id");
+    }
+    sql.push_str(" WHERE 1 = 1");
     let mut bind: Vec<Value> = Vec::new();
     append_list_filters(&mut sql, &mut bind, filter);
 
-    sql.push_str(" ORDER BY i.created_at DESC, i.id DESC LIMIT ?");
+    let offset = match (filter.sort, filter.cursor) {
+        (ItemSort::Recent, _) => 0,
+        (_, Some(ItemCursor::Offset(off))) => off,
+        _ => 0,
+    };
+
+    let order_clause = match filter.sort {
+        ItemSort::Recent => " ORDER BY i.created_at DESC, i.id DESC LIMIT ?",
+        ItemSort::NameAsc => " ORDER BY LOWER(i.title) ASC, i.id ASC LIMIT ? OFFSET ?",
+        ItemSort::SizeDesc => {
+            " ORDER BY COALESCE(fe_sort.size_bytes, 0) DESC, i.created_at DESC, i.id DESC LIMIT ? OFFSET ?"
+        }
+        ItemSort::TypeAsc => {
+            " ORDER BY i.kind ASC, LOWER(COALESCE(fe_sort.ext, '')) ASC, LOWER(i.title) ASC, i.id ASC LIMIT ? OFFSET ?"
+        }
+    };
+    sql.push_str(order_clause);
     let fetch_limit = filter.limit.saturating_add(1);
     bind.push(Value::Integer(
         i64::try_from(fetch_limit).unwrap_or(i64::MAX),
     ));
+    if filter.sort != ItemSort::Recent {
+        bind.push(Value::Integer(i64::try_from(offset).unwrap_or(i64::MAX)));
+    }
 
     let mut stmt = conn.prepare(&sql)?;
     let rows = stmt.query_map(params_from_iter(bind), read_raw_item)?;
@@ -244,10 +276,13 @@ pub fn list(
 
     let next_cursor = if items.len() > filter.limit {
         items.truncate(filter.limit);
-        items.last().map(|last| ItemCursor {
-            created_at: last.created_at,
-            id: last.id,
-        })
+        match filter.sort {
+            ItemSort::Recent => items.last().map(|last| ItemCursor::Keyset {
+                created_at: last.created_at,
+                id: last.id,
+            }),
+            _ => Some(ItemCursor::Offset(offset.saturating_add(items.len()))),
+        }
     } else {
         None
     };
@@ -338,11 +373,13 @@ fn append_list_filters(sql: &mut String, bind: &mut Vec<Value>, filter: &ItemLis
             )",
         );
     }
-    if let Some(cursor) = filter.cursor {
-        let cursor_id = cursor.id.to_string();
+    if filter.sort == ItemSort::Recent
+        && let Some(ItemCursor::Keyset { created_at, id }) = filter.cursor
+    {
+        let cursor_id = id.to_string();
         sql.push_str(" AND (i.created_at < ? OR (i.created_at = ? AND i.id < ?))");
-        bind.push(Value::Integer(cursor.created_at));
-        bind.push(Value::Integer(cursor.created_at));
+        bind.push(Value::Integer(created_at));
+        bind.push(Value::Integer(created_at));
         bind.push(Value::Text(cursor_id));
     }
 }

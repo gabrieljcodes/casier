@@ -220,6 +220,9 @@ impl CasierClient {
         if let Some(exclude_sidecars) = query.exclude_sidecars {
             pairs.push(("exclude_sidecars", exclude_sidecars.to_string()));
         }
+        if let Some(sort) = query.sort {
+            pairs.push(("sort", sort.as_str().to_owned()));
+        }
         if let Some(limit) = query.limit {
             pairs.push(("limit", limit.to_string()));
         }
@@ -259,6 +262,43 @@ impl CasierClient {
             pairs.push(("frame", idx.to_string()));
         }
         let target = format!("/v1/items/{id}/preview{}", build_query(&pairs));
+        self.request_raw(Method::GET, &target, "image/webp", None, Bytes::new())
+            .await
+    }
+
+    /// Queries `GET /v1/items/{id}/children` to list direct children (or recursive images) of a bundle.
+    pub async fn bundle_children(
+        &self,
+        id: Uuid,
+        subpath: Option<&str>,
+        recursive_images: bool,
+    ) -> Result<casier_protocol::BundleChildrenResponse, ClientError> {
+        let mut pairs = Vec::new();
+        if let Some(sub) = subpath
+            && !sub.trim().is_empty()
+        {
+            pairs.push(("subpath", sub.to_owned()));
+        }
+        if recursive_images {
+            pairs.push(("recursive_images", "true".to_owned()));
+        }
+        let target = format!("/v1/items/{id}/children{}", build_query(&pairs));
+        self.request_json::<(), _>(Method::GET, &target, None).await
+    }
+
+    /// Fetches a `.webp` preview for a specific child file inside a bundle via
+    /// `GET /v1/items/{id}/child-preview?rel=...&max_edge=...`.
+    pub async fn bundle_child_preview_bytes(
+        &self,
+        id: Uuid,
+        rel_path: &str,
+        max_edge: Option<u32>,
+    ) -> Result<Bytes, ClientError> {
+        let mut pairs = vec![("rel", rel_path.to_owned())];
+        if let Some(edge) = max_edge {
+            pairs.push(("max_edge", edge.to_string()));
+        }
+        let target = format!("/v1/items/{id}/child-preview{}", build_query(&pairs));
         self.request_raw(Method::GET, &target, "image/webp", None, Bytes::new())
             .await
     }

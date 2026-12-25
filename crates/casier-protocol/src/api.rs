@@ -594,6 +594,143 @@ pub struct MetaResponse {
     pub reserved_tags: Vec<TagMeta>,
 }
 
+/// Sort ordering for `GET /v1/items`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ItemSort {
+    /// Newest first (`created_at DESC, id DESC`).
+    #[default]
+    Recent,
+    /// Alphabetical by title (`LOWER(title) ASC, id ASC`).
+    NameAsc,
+    /// Largest file or bundle first (`size_bytes DESC, created_at DESC, id DESC`).
+    SizeDesc,
+    /// Grouped by kind and extension (`kind ASC, ext ASC, LOWER(title) ASC, id ASC`).
+    TypeAsc,
+}
+
+impl ItemSort {
+    /// Canonical wire string used in query parameters.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Recent => "recent",
+            Self::NameAsc => "name_asc",
+            Self::SizeDesc => "size_desc",
+            Self::TypeAsc => "type_asc",
+        }
+    }
+}
+
+impl fmt::Display for ItemSort {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for ItemSort {
+    type Err = ProtocolError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "recent" => Ok(Self::Recent),
+            "name_asc" => Ok(Self::NameAsc),
+            "size_desc" => Ok(Self::SizeDesc),
+            "type_asc" => Ok(Self::TypeAsc),
+            other => Err(ProtocolError::InvalidEnumValue {
+                enum_name: "ItemSort",
+                value: other.to_owned(),
+            }),
+        }
+    }
+}
+
+/// Coarse display kind for an entry inside a bundle directory (`GET /v1/items/{id}/children`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BundleChildKind {
+    /// Nested subdirectory inside the bundle.
+    Dir,
+    /// Image file (`png`, `jpg`, `webp`, etc.).
+    Image,
+    /// Video file (`mp4`, `mkv`, `webm`, etc.).
+    Video,
+    /// Audio file (`mp3`, `flac`, `wav`, etc.).
+    Audio,
+    /// Document or text file (`pdf`, `md`, `txt`, etc.).
+    Document,
+    /// Any other file type.
+    Other,
+}
+
+impl BundleChildKind {
+    /// Canonical lowercase string label.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Dir => "dir",
+            Self::Image => "image",
+            Self::Video => "video",
+            Self::Audio => "audio",
+            Self::Document => "document",
+            Self::Other => "other",
+        }
+    }
+}
+
+/// A direct child (or recursive image entry) inside an atomic bundle directory.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BundleChildEntry {
+    /// Entry basename (file or subdirectory name).
+    pub name: String,
+    /// Forward-slash relative path from the bundle root (validated, no `..`, no leading `/`).
+    pub rel_path: String,
+    /// Absolute on-disk path for external open, reveal, clipboard, or outbound Copy-only drag-and-drop.
+    pub abs_path: PathBuf,
+    /// `true` when this entry is a subdirectory.
+    pub is_dir: bool,
+    /// File size in bytes (`0` for subdirectories).
+    pub size_bytes: u64,
+    /// Lowercase extension without leading dot, if any.
+    #[serde(default)]
+    pub ext: Option<String>,
+    /// Coarse display kind (`dir`, `image`, `video`, `audio`, `document`, `other`).
+    pub kind: BundleChildKind,
+}
+
+/// Query parameters for `GET /v1/items/{id}/children`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BundleChildrenQuery {
+    /// Optional relative subdirectory inside the bundle (forward slashes; empty = bundle root).
+    pub subpath: Option<String>,
+    /// When `true`, returns a bounded flat list of image files inside the bundle for filmstrip gallery.
+    pub recursive_images: Option<bool>,
+}
+
+/// Response payload for `GET /v1/items/{id}/children`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BundleChildrenResponse {
+    /// Parent bundle item UUID.
+    pub item_id: Uuid,
+    /// Parent bundle title/folder name.
+    pub bundle_title: String,
+    /// Normalized relative subpath listed (`""` for root).
+    pub subpath: String,
+    /// Children sorted directories-first then case-insensitively by name (or by `rel_path` when recursive).
+    pub children: Vec<BundleChildEntry>,
+}
+
+/// Query parameters for `GET /v1/items/{id}/child-preview`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BundleChildPreviewQuery {
+    /// Relative path from the bundle root to the child file.
+    pub rel: String,
+    /// Optional maximum longest edge in pixels (clamped server-side).
+    pub max_edge: Option<u32>,
+}
+
 /// Query parameters for `GET /v1/items`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -617,6 +754,8 @@ pub struct ListItemsQuery {
     pub path: Option<String>,
     /// When `true`, omits sidecar file rows (`is_sidecar_of IS NOT NULL`) from results.
     pub exclude_sidecars: Option<bool>,
+    /// Optional sort ordering (`recent`, `name_asc`, `size_desc`, `type_asc`).
+    pub sort: Option<ItemSort>,
     /// Optional maximum number of items to return.
     pub limit: Option<usize>,
     /// Optional opaque pagination cursor.

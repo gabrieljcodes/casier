@@ -17,6 +17,7 @@ use casier_core::CoreError;
 use casier_core::ai::f32_to_f16_le_bytes;
 use casier_core::db::repos::items::{ItemCursor, ItemListFilter};
 use casier_core::db::repos::{files, items, tags};
+use casier_core::extract::bundle::{list_bundle_children, resolve_contained_bundle_child};
 use casier_core::extract::pdf::render_pdf_cover;
 use casier_core::extract::thumb::{
     DEFAULT_PREVIEW_MAX_EDGE, MAX_PREVIEW_EDGE, encode_webp_preview, load_bounded_image,
@@ -31,10 +32,11 @@ use casier_core::search::rrf::{
     SimilarFilter, find_similar_to_image, find_similar_with_filters, hybrid_search,
 };
 use casier_protocol::api::{
-    ApiError, CategoryMeta, ConfigResponse, DryRunResponse, ErrorCode, GpuActionResponse,
-    InboxRequest, InboxResponse, IngestRequest, IngestResponse, ItemDetail, ItemSummary,
-    ListItemsQuery, ListItemsResponse, ListView, MetaResponse, ModelStatusResponse, MoveRequest,
-    MoveResponse, PatchConfigRequest, PinRequest, PinResponse, ProfileSummaryDto, RetriageRequest,
+    ApiError, BundleChildPreviewQuery, BundleChildrenQuery, BundleChildrenResponse, CategoryMeta,
+    ConfigResponse, DryRunResponse, ErrorCode, GpuActionResponse, InboxRequest, InboxResponse,
+    IngestRequest, IngestResponse, ItemDetail, ItemSort, ItemSummary, ListItemsQuery,
+    ListItemsResponse, ListView, MetaResponse, ModelStatusResponse, MoveRequest, MoveResponse,
+    PatchConfigRequest, PinRequest, PinResponse, ProfileSummaryDto, RetriageRequest,
     RetriageResponse, SearchQuery, SearchResponse, SimilarFileRequest, SimilarQuery, SseEvent,
     StatusResponse, TagMeta, TestProfileRequest, TestProfileResponse, UndoRequest, UndoResponse,
     UpsertProfileRequest, ViewCounts,
@@ -76,6 +78,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/models", get(get_models))
         .route("/v1/thumbs/{id}", get(get_thumb))
         .route("/v1/items/{id}/preview", get(get_item_preview))
+        .route("/v1/items/{id}/children", get(get_bundle_children))
+        .route("/v1/items/{id}/child-preview", get(get_bundle_child_preview))
         .route("/v1/inbox", post(capture_inbox))
         .route("/v1/items", get(list_items))
         .route("/v1/items/{id}", get(get_item))
@@ -239,13 +243,22 @@ fn parse_uuid_param(raw: &str) -> Result<Uuid, HttpApiError> {
 }
 
 fn encode_item_cursor(cursor: ItemCursor) -> String {
-    format!("{}:{}", cursor.created_at, cursor.id)
+    match cursor {
+        ItemCursor::Keyset { created_at, id } => format!("{created_at}:{id}"),
+        ItemCursor::Offset(off) => format!("off:{off}"),
+    }
 }
 
 fn decode_item_cursor(raw: &str) -> Result<ItemCursor, HttpApiError> {
+    if let Some(off_str) = raw.strip_prefix("off:") {
+        let off = off_str
+            .parse::<usize>()
+            .map_err(|_| HttpApiError::bad_request(format!("invalid cursor offset `{off_str}`")))?;
+        return Ok(ItemCursor::Offset(off));
+    }
     let Some((ts_str, id_str)) = raw.split_once(':') else {
         return Err(HttpApiError::bad_request(format!(
-            "invalid cursor `{raw}`: expected `<created_at>:<uuid>`"
+            "invalid cursor `{raw}`: expected `<created_at>:<uuid>` or `off:<n>`"
         )));
     };
     let created_at = ts_str
@@ -253,7 +266,7 @@ fn decode_item_cursor(raw: &str) -> Result<ItemCursor, HttpApiError> {
         .map_err(|_| HttpApiError::bad_request(format!("invalid cursor timestamp `{ts_str}`")))?;
     let id = Uuid::parse_str(id_str)
         .map_err(|_| HttpApiError::bad_request(format!("invalid cursor UUID `{id_str}`")))?;
-    Ok(ItemCursor { created_at, id })
+    Ok(ItemCursor::Keyset { created_at, id })
 }
 
 fn extract_json<T>(res: Result<Json<T>, JsonRejection>) -> Result<T, HttpApiError> {
@@ -768,6 +781,156 @@ async fn get_item_preview(
         .into_response())
 }
 
+async fn resolve_managed_bundle_root(
+    state: &AppState,
+    id: Uuid,
+) -> Result<(String, std::path::PathBuf), HttpApiError> {
+    let (item, file) = run_db(state, move |db| {
+        let Some(item) = items::get(db.conn(), id)? else {
+            return Ok(None);
+        };
+        let Some(file) = files::get(db.conn(), id)? else {
+            return Ok(None);
+        };
+        Ok(Some((item, file)))
+    })
+    .await?
+    .ok_or_else(|| HttpApiError::not_found(format!("bundle item {id} not found")))?;
+
+    if item.kind != ItemKind::Bundle {
+        return Err(HttpApiError::new(
+            StatusCode::BAD_REQUEST,
+            ErrorCode::ValidationFailed,
+            "item is not a folder bundle",
+        ));
+    }
+
+    let current_path = std::path::PathBuf::from(&file.current_path);
+    let cfg = state.config();
+    let allowed_roots = [
+        cfg.paths.library_dir.clone(),
+        cfg.paths.downloads_dir.clone(),
+        cfg.paths.quarantine_dir.clone(),
+    ];
+    let contained = allowed_roots
+        .iter()
+        .find_map(|root| validate_within_root(&current_path, root).ok())
+        .ok_or_else(|| {
+            HttpApiError::new(
+                StatusCode::BAD_REQUEST,
+                ErrorCode::ValidationFailed,
+                "bundle path is outside managed casier directories",
+            )
+        })?;
+    if !contained.is_dir() {
+        return Err(HttpApiError::not_found(format!(
+            "bundle directory for item {id} is missing on disk"
+        )));
+    }
+    Ok((item.title, contained))
+}
+
+async fn get_bundle_children(
+    State(state): State<AppState>,
+    AxumPath(raw_id): AxumPath<String>,
+    query_res: Result<Query<BundleChildrenQuery>, QueryRejection>,
+) -> Result<Json<BundleChildrenResponse>, HttpApiError> {
+    let id = parse_uuid_param(&raw_id)?;
+    let query = extract_query(query_res)?;
+    let (bundle_title, bundle_root) = resolve_managed_bundle_root(&state, id).await?;
+    let subpath_opt = query.subpath.clone();
+    let recursive = query.recursive_images.unwrap_or(false);
+
+    let (subpath, children) = tokio::task::spawn_blocking(move || {
+        list_bundle_children(&bundle_root, subpath_opt.as_deref(), recursive)
+    })
+    .await
+    .map_err(|err| HttpApiError::from(CoreError::Io(std::io::Error::other(err.to_string()))))?
+    .map_err(HttpApiError::from)?;
+
+    Ok(Json(BundleChildrenResponse {
+        item_id: id,
+        bundle_title,
+        subpath,
+        children,
+    }))
+}
+
+async fn get_bundle_child_preview(
+    State(state): State<AppState>,
+    AxumPath(raw_id): AxumPath<String>,
+    query_res: Result<Query<BundleChildPreviewQuery>, QueryRejection>,
+) -> Result<Response, HttpApiError> {
+    let id = parse_uuid_param(&raw_id)?;
+    let query = extract_query(query_res)?;
+    let max_edge = query
+        .max_edge
+        .unwrap_or(DEFAULT_PREVIEW_MAX_EDGE)
+        .clamp(64, MAX_PREVIEW_EDGE);
+    let (_title, bundle_root) = resolve_managed_bundle_root(&state, id).await?;
+    let rel = query.rel.clone();
+    let contained = tokio::task::spawn_blocking(move || {
+        resolve_contained_bundle_child(&bundle_root, &rel, false).map(|(p, _)| p)
+    })
+    .await
+    .map_err(|err| HttpApiError::from(CoreError::Io(std::io::Error::other(err.to_string()))))?
+    .map_err(HttpApiError::from)?;
+
+    if !contained.is_file() {
+        return Err(HttpApiError::not_found(
+            "bundle child preview is only available for regular files",
+        ));
+    }
+    let ext = contained
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let timeout = Duration::from_secs(state.config().ai_cpu.subprocess_timeout_secs.max(1));
+
+    let encoded: Result<Vec<u8>, CoreError> = if matches!(
+        ext.as_str(),
+        "mp4" | "mkv" | "webm" | "mov" | "avi" | "m4v" | "mpg"
+    ) {
+        let frames = extract_video_keyframes(&contained, timeout).await?;
+        let chosen = frames
+            .into_iter()
+            .next()
+            .ok_or_else(|| CoreError::NotFound("video preview unavailable".to_owned()))?;
+        tokio::task::spawn_blocking(move || encode_webp_preview(&chosen, max_edge))
+            .await
+            .map_err(|err| CoreError::Io(std::io::Error::other(err.to_string())))?
+    } else if ext == "pdf" {
+        let cover = render_pdf_cover(&contained, timeout).await?;
+        tokio::task::spawn_blocking(move || encode_webp_preview(&cover, max_edge))
+            .await
+            .map_err(|err| CoreError::Io(std::io::Error::other(err.to_string())))?
+    } else if matches!(
+        ext.as_str(),
+        "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "tif" | "tiff" | "avif"
+    ) {
+        tokio::task::spawn_blocking(move || {
+            let img = load_bounded_image(&contained)?;
+            encode_webp_preview(&img, max_edge)
+        })
+        .await
+        .map_err(|err| CoreError::Io(std::io::Error::other(err.to_string())))?
+    } else {
+        Err(CoreError::NotFound("preview unavailable".to_owned()))
+    };
+
+    let bytes = encoded.map_err(HttpApiError::from)?;
+    Ok((
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "image/webp"),
+            (header::CACHE_CONTROL, "private, max-age=300"),
+        ],
+        bytes,
+    )
+        .into_response())
+}
+
 async fn read_cached_thumb_fallback(
     state: &AppState,
     thumb_key: Option<&str>,
@@ -930,6 +1093,7 @@ async fn list_items(
         blake3,
         path_candidates,
         exclude_sidecars: query.exclude_sidecars.unwrap_or(false),
+        sort: query.sort.unwrap_or(ItemSort::Recent),
         cursor,
         limit,
     };

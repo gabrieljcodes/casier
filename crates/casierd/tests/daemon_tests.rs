@@ -2330,3 +2330,214 @@ async fn config_api_redacts_api_keys_hotswaps_local_remote_and_retriages_safely(
     let _ = shutdown_tx.send(true);
     let _ = server.await;
 }
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn explorer_sort_and_bundle_children_preview_enforce_strict_containment() {
+    use casier_client::CasierClient;
+    use casier_protocol::api::ListItemsQuery;
+    use casier_protocol::domain::FileEntry;
+    use uuid::Uuid;
+
+    let dir = TempDir::new().unwrap();
+    let cfg = test_config(dir.path());
+    let sock_path = cfg.server.uds_path.clone();
+    let (state, shutdown_tx) = test_state(cfg.clone(), None);
+    let (listener, _uds_guard) = bind_uds_exclusively(&sock_path).expect("bind uds");
+    let app = build_router(state.clone());
+    let mut rx = shutdown_tx.subscribe();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app)
+            .with_graceful_shutdown(async move {
+                let _ = rx.changed().await;
+            })
+            .await;
+    });
+
+    let client = CasierClient::new(&sock_path);
+
+    let bundle_dir = cfg.paths.library_dir.join("ArtPackAlpha");
+    let sub_dir = bundle_dir.join("Extras");
+    std::fs::create_dir_all(&sub_dir).unwrap();
+    let secret = dir.path().join("outside-secret.png");
+    let img = image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+        32,
+        32,
+        image::Rgba([245, 158, 11, 255]),
+    ));
+    img.save(&secret).unwrap();
+    img.save(bundle_dir.join("01_cover.png")).unwrap();
+    img.save(sub_dir.join("02_nested.png")).unwrap();
+    std::fs::write(bundle_dir.join("notes.txt"), b"hello").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&secret, bundle_dir.join("escape.png")).unwrap();
+
+    let bundle_id = Uuid::now_v7();
+    let small_id = Uuid::now_v7();
+    let big_id = Uuid::now_v7();
+    {
+        let db = state.db.lock().unwrap();
+        let conn = db.conn();
+        for (id, kind, title, path, ext, size, ts) in [
+            (
+                bundle_id,
+                ItemKind::Bundle,
+                "ArtPackAlpha",
+                bundle_dir.to_string_lossy().into_owned(),
+                None,
+                5000_i64,
+                100_i64,
+            ),
+            (
+                small_id,
+                ItemKind::File,
+                "zeta.png",
+                cfg.paths.library_dir.join("zeta.png").to_string_lossy().into_owned(),
+                Some("png"),
+                100_i64,
+                200_i64,
+            ),
+            (
+                big_id,
+                ItemKind::File,
+                "beta.mp4",
+                cfg.paths.library_dir.join("beta.mp4").to_string_lossy().into_owned(),
+                Some("mp4"),
+                90_000_i64,
+                150_i64,
+            ),
+        ] {
+            let item = Item {
+                id,
+                kind,
+                status: ItemStatus::Archived,
+                title: title.to_owned(),
+                summary: String::new(),
+                body_text: String::new(),
+                origin_url: None,
+                referrer_url: None,
+                origin_domain: None,
+                category_slug: Some("references-visual".to_owned()),
+                ai_confidence: Some(0.9),
+                pinned: false,
+                mirror_md_path: None,
+                transcript_source: None,
+                transcript_lang: None,
+                metadata_json: serde_json::json!({}),
+                created_at: ts,
+                updated_at: ts,
+            };
+            casier_core::db::repos::items::insert(conn, &item).unwrap();
+            casier_core::db::repos::files::upsert(
+                conn,
+                &FileEntry {
+                    item_id: id,
+                    group_id: None,
+                    is_sidecar_of: None,
+                    original_filename: title.to_owned(),
+                    suggested_filename: None,
+                    current_path: path,
+                    recent_symlink_path: None,
+                    mirror_md_path: None,
+                    mime_type: Some(if kind == ItemKind::Bundle {
+                        "inode/directory".to_owned()
+                    } else {
+                        "application/octet-stream".to_owned()
+                    }),
+                    ext: ext.map(str::to_owned),
+                    size_bytes: size,
+                    blake3: Some(format!("hash-{id}")),
+                    phash: None,
+                    dev_id: None,
+                    inode: None,
+                    thumb_key: None,
+                    cooling_until: None,
+                    archived_at: Some(ts),
+                },
+            )
+            .unwrap();
+        }
+    }
+
+    let by_name_p1 = client
+        .list_items(&ListItemsQuery {
+            sort: Some(casier_protocol::ItemSort::NameAsc),
+            limit: Some(2),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(by_name_p1.items.len(), 2);
+    assert_eq!(by_name_p1.items[0].item.title, "ArtPackAlpha");
+    assert_eq!(by_name_p1.items[1].item.title, "beta.mp4");
+    let by_name_p2 = client
+        .list_items(&ListItemsQuery {
+            sort: Some(casier_protocol::ItemSort::NameAsc),
+            limit: Some(2),
+            cursor: by_name_p1.next_cursor,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(by_name_p2.items.len(), 1);
+    assert_eq!(by_name_p2.items[0].item.title, "zeta.png");
+
+    let by_size = client
+        .list_items(&ListItemsQuery {
+            sort: Some(casier_protocol::ItemSort::SizeDesc),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let titles_by_size: Vec<&str> = by_size.items.iter().map(|s| s.item.title.as_str()).collect();
+    assert_eq!(titles_by_size, vec!["beta.mp4", "ArtPackAlpha", "zeta.png"]);
+
+    let direct = client.bundle_children(bundle_id, None, false).await.unwrap();
+    assert_eq!(direct.bundle_title, "ArtPackAlpha");
+    let direct_names: Vec<&str> = direct.children.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(direct_names, vec!["Extras", "01_cover.png", "notes.txt"]);
+    assert!(direct.children[0].is_dir);
+
+    let sub = client
+        .bundle_children(bundle_id, Some("Extras"), false)
+        .await
+        .unwrap();
+    assert_eq!(sub.subpath, "Extras");
+    assert_eq!(sub.children.len(), 1);
+    assert_eq!(sub.children[0].rel_path, "Extras/02_nested.png");
+
+    let filmstrip = client.bundle_children(bundle_id, None, true).await.unwrap();
+    let rels: Vec<&str> = filmstrip.children.iter().map(|c| c.rel_path.as_str()).collect();
+    assert_eq!(rels, vec!["01_cover.png", "Extras/02_nested.png"]);
+
+    let preview = client
+        .bundle_child_preview_bytes(bundle_id, "Extras/02_nested.png", Some(256))
+        .await
+        .unwrap();
+    assert!(preview.starts_with(b"RIFF"), "expected WebP RIFF header");
+
+    for bad in [
+        "../outside-secret.png",
+        "Extras/../../outside-secret.png",
+        "/etc/passwd",
+        "escape.png",
+    ] {
+        assert!(
+            client
+                .bundle_child_preview_bytes(bundle_id, bad, Some(256))
+                .await
+                .is_err(),
+            "child-preview must reject `{bad}`"
+        );
+    }
+    assert!(
+        client
+            .bundle_children(bundle_id, Some("../"), false)
+            .await
+            .is_err(),
+        "children must reject traversal subpath"
+    );
+
+    let _ = shutdown_tx.send(true);
+    let _ = server.await;
+}

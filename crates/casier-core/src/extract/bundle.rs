@@ -10,9 +10,10 @@
 use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, UNIX_EPOCH};
 
+use casier_protocol::api::{BundleChildEntry, BundleChildKind};
 use casier_protocol::config::CasierConfig;
 use casier_protocol::domain::BundleArchetype;
 use image::imageops::{FilterType, overlay};
@@ -559,6 +560,283 @@ fn spread_pick<T>(mut items: Vec<T>, count: usize) -> Vec<T> {
     out
 }
 
+/// Maximum number of recursive image entries returned for Quick Look filmstrip gallery.
+pub const MAX_FILMSTRIP_IMAGES: usize = 200;
+
+/// Classifies a regular file extension into a coarse [`BundleChildKind`].
+#[must_use]
+pub fn classify_child_kind(ext_lower: &str) -> BundleChildKind {
+    if is_image_ext(ext_lower) {
+        BundleChildKind::Image
+    } else if is_video_ext(ext_lower) {
+        BundleChildKind::Video
+    } else if is_audio_only_ext(ext_lower) {
+        BundleChildKind::Audio
+    } else if is_doc_ext(ext_lower) {
+        BundleChildKind::Document
+    } else {
+        BundleChildKind::Other
+    }
+}
+
+/// Validates and resolves `rel` strictly inside `bundle_root`, rejecting `..`, leading `/`,
+/// backslashes, NUL bytes, and any symlink escaping `bundle_root`.
+///
+/// When `allow_empty` is `true`, an empty `rel` resolves to canonicalized `bundle_root`.
+pub fn resolve_contained_bundle_child(
+    bundle_root: &Path,
+    rel: &str,
+    allow_empty: bool,
+) -> CoreResult<(PathBuf, String)> {
+    if rel.contains('\0') || rel.contains('\\') {
+        return Err(CoreError::SecurityViolation(
+            "bundle child path contains forbidden characters".to_owned(),
+        ));
+    }
+    let trimmed = rel.trim();
+    if trimmed.is_empty() {
+        if !allow_empty {
+            return Err(CoreError::Validation(
+                "bundle child relative path cannot be empty".to_owned(),
+            ));
+        }
+        let canon_root = std::fs::canonicalize(bundle_root)?;
+        return Ok((canon_root, String::new()));
+    }
+    if trimmed.starts_with('/') {
+        return Err(CoreError::SecurityViolation(
+            "absolute paths are forbidden inside bundle".to_owned(),
+        ));
+    }
+
+    let mut clean_parts: Vec<String> = Vec::new();
+    for comp in Path::new(trimmed).components() {
+        match comp {
+            Component::Normal(part) => {
+                let s = part.to_str().ok_or_else(|| {
+                    CoreError::Validation("non-UTF-8 path component inside bundle".to_owned())
+                })?;
+                if s.is_empty() {
+                    continue;
+                }
+                clean_parts.push(s.to_owned());
+            }
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(CoreError::SecurityViolation(format!(
+                    "path traversal rejected inside bundle: `{rel}`"
+                )));
+            }
+            Component::CurDir => {
+                return Err(CoreError::SecurityViolation(format!(
+                    "relative `.` component rejected inside bundle: `{rel}`"
+                )));
+            }
+        }
+    }
+
+    if clean_parts.is_empty() {
+        if !allow_empty {
+            return Err(CoreError::Validation(
+                "bundle child relative path cannot be empty".to_owned(),
+            ));
+        }
+        let canon_root = std::fs::canonicalize(bundle_root)?;
+        return Ok((canon_root, String::new()));
+    }
+
+    let canon_root = std::fs::canonicalize(bundle_root)?;
+    let mut candidate = canon_root.clone();
+    for part in &clean_parts {
+        candidate.push(part);
+    }
+
+    if !candidate.exists() {
+        return Err(CoreError::NotFound(format!(
+            "bundle child `{}` not found",
+            clean_parts.join("/")
+        )));
+    }
+
+    let canon_target = std::fs::canonicalize(&candidate)?;
+    if !canon_target.starts_with(&canon_root) {
+        return Err(CoreError::SecurityViolation(format!(
+            "bundle child symlink escapes bundle root: `{rel}`"
+        )));
+    }
+    Ok((canon_target, clean_parts.join("/")))
+}
+
+/// Lists direct children of `bundle_root / subpath` (or bounded recursive images for filmstrip)
+/// with strict canonical containment checks.
+pub fn list_bundle_children(
+    bundle_root: &Path,
+    subpath: Option<&str>,
+    recursive_images: bool,
+) -> CoreResult<(String, Vec<BundleChildEntry>)> {
+    let canon_root = std::fs::canonicalize(bundle_root)?;
+    let (target_dir, norm_subpath) =
+        resolve_contained_bundle_child(&canon_root, subpath.unwrap_or(""), true)?;
+    if !target_dir.is_dir() {
+        return Err(CoreError::Validation(format!(
+            "bundle subpath `{norm_subpath}` is not a directory"
+        )));
+    }
+
+    let mut children = Vec::new();
+    if recursive_images {
+        collect_recursive_bundle_images(&canon_root, &target_dir, &norm_subpath, 0, &mut children);
+        children.sort_by(|a, b| {
+            a.rel_path
+                .to_ascii_lowercase()
+                .cmp(&b.rel_path.to_ascii_lowercase())
+                .then_with(|| a.rel_path.cmp(&b.rel_path))
+        });
+        return Ok((norm_subpath, children));
+    }
+
+    let Ok(rd) = std::fs::read_dir(&target_dir) else {
+        return Ok((norm_subpath, children));
+    };
+    for entry in rd.flatten() {
+        if children.len() >= MAX_BUNDLE_ENTRIES {
+            break;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            // Only allow symlinks that stay strictly inside the bundle root.
+            let Ok(canon) = std::fs::canonicalize(&path) else {
+                continue;
+            };
+            if !canon.starts_with(&canon_root) {
+                continue;
+            }
+        }
+        let Ok(canon) = std::fs::canonicalize(&path) else {
+            continue;
+        };
+        if !canon.starts_with(&canon_root) {
+            continue;
+        }
+        let Ok(real_meta) = std::fs::metadata(&canon) else {
+            continue;
+        };
+        let is_dir = real_meta.is_dir();
+        if !is_dir && !real_meta.is_file() {
+            continue;
+        }
+        let rel_path = if norm_subpath.is_empty() {
+            name.clone()
+        } else {
+            format!("{norm_subpath}/{name}")
+        };
+        let ext = if is_dir {
+            None
+        } else {
+            canon
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(str::to_ascii_lowercase)
+                .filter(|e| !e.is_empty())
+        };
+        let kind = if is_dir {
+            BundleChildKind::Dir
+        } else {
+            classify_child_kind(ext.as_deref().unwrap_or(""))
+        };
+        let size_bytes = if is_dir { 0 } else { real_meta.len() };
+        children.push(BundleChildEntry {
+            name,
+            rel_path,
+            abs_path: canon,
+            is_dir,
+            size_bytes,
+            ext,
+            kind,
+        });
+    }
+
+    children.sort_by(|a, b| {
+        b.is_dir
+            .cmp(&a.is_dir)
+            .then_with(|| {
+                a.name
+                    .to_ascii_lowercase()
+                    .cmp(&b.name.to_ascii_lowercase())
+            })
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    Ok((norm_subpath, children))
+}
+
+fn collect_recursive_bundle_images(
+    canon_root: &Path,
+    dir: &Path,
+    prefix: &str,
+    depth: usize,
+    out: &mut Vec<BundleChildEntry>,
+) {
+    if depth > MAX_BUNDLE_DEPTH || out.len() >= MAX_FILMSTRIP_IMAGES {
+        return;
+    }
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut entries: Vec<_> = rd.flatten().collect();
+    entries.sort_by_key(std::fs::DirEntry::file_name);
+
+    for entry in entries {
+        if out.len() >= MAX_FILMSTRIP_IMAGES {
+            break;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        let rel = if prefix.is_empty() {
+            name.clone()
+        } else {
+            format!("{prefix}/{name}")
+        };
+        if meta.is_dir() {
+            collect_recursive_bundle_images(canon_root, &path, &rel, depth + 1, out);
+        } else if meta.is_file() {
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(str::to_ascii_lowercase)
+                .filter(|e| !e.is_empty());
+            if ext.as_deref().is_some_and(is_image_ext)
+                && let Ok(canon) = std::fs::canonicalize(&path)
+                && canon.starts_with(canon_root)
+            {
+                out.push(BundleChildEntry {
+                    name,
+                    rel_path: rel,
+                    abs_path: canon,
+                    is_dir: false,
+                    size_bytes: meta.len(),
+                    ext,
+                    kind: BundleChildKind::Image,
+                });
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use tempfile::tempdir;
@@ -623,5 +901,50 @@ mod tests {
         let sheet = build_bundle_collage_2x2(&imgs).expect("2x2 collage");
         assert_eq!(sheet.width(), COLLAGE_CELL_PX * 2 + 2);
         assert_eq!(sheet.height(), COLLAGE_CELL_PX * 2 + 2);
+    }
+
+    #[test]
+    fn bundle_child_containment_rejects_traversal_and_escaping_symlinks() {
+        let outer = tempdir().unwrap();
+        let bundle = outer.path().join("pack");
+        let sub = bundle.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let secret = outer.path().join("secret.txt");
+        std::fs::write(&secret, b"top-secret").unwrap();
+        std::fs::write(bundle.join("a.png"), b"img-a").unwrap();
+        std::fs::write(sub.join("b.jpg"), b"img-b").unwrap();
+
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&secret, bundle.join("escape.txt")).unwrap();
+
+        // Direct traversal attempts must be rejected as SecurityViolation.
+        for bad in ["../secret.txt", "sub/../../secret.txt", "/etc/passwd", "a\\b", "./a.png"] {
+            assert!(
+                matches!(
+                    resolve_contained_bundle_child(&bundle, bad, false),
+                    Err(CoreError::SecurityViolation(_))
+                ),
+                "expected SecurityViolation for `{bad}`"
+            );
+        }
+
+        // Symlink escaping bundle root must also be rejected and hidden from listing.
+        #[cfg(unix)]
+        assert!(matches!(
+            resolve_contained_bundle_child(&bundle, "escape.txt", false),
+            Err(CoreError::SecurityViolation(_))
+        ));
+
+        let (subpath, entries) = list_bundle_children(&bundle, None, false).unwrap();
+        assert_eq!(subpath, "");
+        assert_eq!(entries.len(), 2);
+        assert!(entries[0].is_dir);
+        assert_eq!(entries[0].name, "sub");
+        assert_eq!(entries[1].name, "a.png");
+        assert_eq!(entries[1].kind, BundleChildKind::Image);
+
+        let (_, recursive) = list_bundle_children(&bundle, None, true).unwrap();
+        let rels: Vec<&str> = recursive.iter().map(|e| e.rel_path.as_str()).collect();
+        assert_eq!(rels, vec!["a.png", "sub/b.jpg"]);
     }
 }

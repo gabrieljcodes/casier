@@ -6,16 +6,17 @@ pub mod domain;
 pub mod error;
 
 pub use api::{
-    ActiveVlmJob, ApiError, CategoryMeta, ConfigResponse, CpuRuntimeStatus, DoctorCheck,
-    DoctorReport, DoctorStatus, DryRunAction, DryRunResponse, ErrorCode, EventInput,
+    ActiveVlmJob, ApiError, BundleChildEntry, BundleChildKind, BundleChildPreviewQuery,
+    BundleChildrenQuery, BundleChildrenResponse, CategoryMeta, ConfigResponse, CpuRuntimeStatus,
+    DoctorCheck, DoctorReport, DoctorStatus, DryRunAction, DryRunResponse, ErrorCode, EventInput,
     GpuActionResponse, GpuTelemetry, InboxRequest, InboxResponse, IngestRequest, IngestResponse,
-    ItemDetail, ItemSummary, ListItemsQuery, ListItemsResponse, ListView, MetaResponse, ModelKind,
-    ModelStatusEntry, ModelStatusResponse, MoveRequest, MoveResponse, PatchConfigRequest,
-    PinRequest, PinResponse, ProfileSummaryDto, RecentVlmActivity, RelatedItemSummary,
-    RetriageRequest, RetriageResponse, SearchHit, SearchMatchSource, SearchQuery, SearchResponse,
-    SimilarFileRequest, SimilarQuery, SseEvent, StatusResponse, TagMeta, TestProfileRequest,
-    TestProfileResponse, ThunarActionMode, ThunarActionResult, TranscribeResponse, UndoRequest,
-    UndoResponse, UpsertProfileRequest, ViewCounts,
+    ItemDetail, ItemSort, ItemSummary, ListItemsQuery, ListItemsResponse, ListView, MetaResponse,
+    ModelKind, ModelStatusEntry, ModelStatusResponse, MoveRequest, MoveResponse,
+    PatchConfigRequest, PinRequest, PinResponse, ProfileSummaryDto, RecentVlmActivity,
+    RelatedItemSummary, RetriageRequest, RetriageResponse, SearchHit, SearchMatchSource,
+    SearchQuery, SearchResponse, SimilarFileRequest, SimilarQuery, SseEvent, StatusResponse,
+    TagMeta, TestProfileRequest, TestProfileResponse, ThunarActionMode, ThunarActionResult,
+    TranscribeResponse, UndoRequest, UndoResponse, UpsertProfileRequest, ViewCounts,
 };
 pub use config::{
     AiAudioConfig, AiCpuConfig, AiGpuConfig, CasierConfig, CategoryConfig, GeneralConfig,
