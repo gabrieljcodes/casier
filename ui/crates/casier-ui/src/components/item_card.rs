@@ -1,56 +1,105 @@
-//! Fixed-height Swiss Brutalism typed cards (Mosaic `284px`) and detailed list rows (`104px`).
+//! Fixed-height Swiss Brutalism file-explorer cards (Mosaic `S | M | L`) and detailed list rows (`108px`).
 //!
-//! Both media cards (`.webp` thumbnail + sidecar badge like `MP4 + SRT`) and typographic cards
-//! (`link`, `note`, `event`, or non-visual files) share the exact same outer height so
-//! `uniform_list` rows never jitter or trigger reflow.
+//! Mosaic cards maximize visual thumbnail area (~75–81% of card height) with a crisp 2-line
+//! explorer footer (1-line name + compact metadata). Full AI descriptions and clickable tag chips
+//! live in Detailed List mode, `InspectorView`, and `QuickLookModal`.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
-use casier_protocol::{ItemKind, ItemStatus, SearchMatchSource, UiLocale};
+use casier_protocol::{
+    BundleArchetype, BundleChildEntry, BundleChildKind, ItemKind, ItemStatus, SearchMatchSource,
+    UiLocale,
+};
 use gpui::{
-    AnyElement, ClickEvent, Context, ObjectFit, RenderImage, SharedString, div, img, prelude::*,
-    px,
+    AnyElement, ClickEvent, Context, ExternalDragPayload, FileDragPaths, Modifiers, MouseButton,
+    MouseDownEvent, ObjectFit, Pixels, Point, RenderImage, SharedString, Window, div, img,
+    prelude::*, px,
 };
 use uuid::Uuid;
 
 use crate::i18n;
-use crate::state::{CatalogEntry, calibrate_search_score_pct};
+use crate::state::{CatalogEntry, MosaicDensity, calibrate_search_score_pct};
 use crate::theme::{FONT_MONO, FONT_SANS, Theme, font_size, tabular_nums};
 use crate::thumbs::ThumbLookup;
 
-/// Fixed uniform outer height of every card in `GridView` Mosaic mode (pixels).
-pub const CARD_HEIGHT: f32 = 284.0;
+/// Default outer height of a Mosaic card (`Medium` density, pixels).
+pub const CARD_HEIGHT: f32 = 236.0;
 
 /// Fixed uniform outer height of every row in `GridView` Detailed List mode (pixels, incl. gap).
 pub const LIST_ROW_HEIGHT: f32 = 108.0;
 
-/// Fixed top visual / typographic stage height inside every mosaic card (pixels).
-const CARD_STAGE_HEIGHT: f32 = 158.0;
+/// Outbound drag payload carrying real on-disk paths (`Copy`-only on Wayland via patched `gpui_platform_linux`).
+#[derive(Debug, Clone)]
+pub struct DragPathsPayload {
+    /// `(path, is_dir)` pairs offered to external applications via `text/uri-list`.
+    pub entries: Vec<(PathBuf, bool)>,
+    /// Compact label displayed on the in-window drag ghost before pointer exits the viewport.
+    pub label: String,
+}
 
-/// Callbacks wired from `GridView` into cards and list rows.
-pub struct CardCallbacks<S, Q, T> {
+struct DragGhostView {
+    label: String,
+    count: usize,
+    theme: Theme,
+}
+
+impl gpui::Render for DragGhostView {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.theme;
+        let text = if self.count > 1 {
+            format!("{} (+{})", truncate_chars(&self.label, 24), self.count - 1)
+        } else {
+            truncate_chars(&self.label, 28)
+        };
+        div()
+            .px(px(10.0))
+            .py(px(5.0))
+            .bg(t.elevated)
+            .border_1()
+            .border_color(t.brass)
+            .rounded(Theme::radius_control())
+            .font_family(FONT_MONO)
+            .text_size(px(font_size::XS))
+            .text_color(t.text_primary)
+            .child(text)
+    }
+}
+
+/// Callbacks wired from `GridView` into catalog cards and list rows.
+pub struct CardCallbacks<S, A, C, T> {
     pub on_select: S,
-    pub on_quick_look: Q,
+    pub on_activate: A,
+    pub on_context_menu: C,
     pub on_tag_click: T,
 }
 
-/// Renders a single fixed-height typed card (media or typographic) with clickable tag chips,
-/// readable category label, calibrated match pill, and double-click Quick Look trigger.
+/// Callbacks wired from `GridView` into bundle drill-down child cards/rows.
+pub struct BundleChildCallbacks<S, A, C> {
+    pub on_select: S,
+    pub on_activate: A,
+    pub on_context_menu: C,
+}
+
+/// Renders a clean, media-first file-explorer Mosaic card at `density` (`S | M | L`).
 #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
-pub fn render_item_card<V, S, Q, T>(
+pub fn render_item_card<V, S, A, C, T>(
     entry: &CatalogEntry,
-    category_label: &str,
+    _category_label: &str,
     selected: bool,
+    density: MosaicDensity,
     thumb: ThumbLookup<Arc<RenderImage>>,
+    drag_paths: Vec<(PathBuf, bool)>,
     theme: &Theme,
     locale: UiLocale,
-    callbacks: CardCallbacks<S, Q, T>,
+    callbacks: CardCallbacks<S, A, C, T>,
     cx: &mut Context<V>,
 ) -> AnyElement
 where
     V: 'static,
-    S: Fn(&mut V, Uuid, &mut Context<V>) + 'static,
-    Q: Fn(&mut V, Uuid, &mut Context<V>) + 'static,
+    S: Fn(&mut V, Uuid, Modifiers, &mut Context<V>) + 'static,
+    A: Fn(&mut V, Uuid, &mut Context<V>) + 'static,
+    C: Fn(&mut V, Uuid, Point<Pixels>, &mut Context<V>) + 'static,
     T: Fn(&mut V, String, &mut Context<V>) + Clone + 'static,
 {
     let item_id = entry.item.id;
@@ -58,23 +107,29 @@ where
     let card_id = SharedString::from(format!("item-card-{item_id}"));
     let CardCallbacks {
         on_select,
-        on_quick_look,
-        on_tag_click,
+        on_activate,
+        on_context_menu,
+        on_tag_click: _,
     } = callbacks;
 
+    let stage_h = density.stage_height();
+    let card_h = density.card_height();
     let stage = if entry.is_media_card() {
-        render_media_stage(entry, thumb, &t, locale).into_any_element()
+        render_media_stage(entry, thumb, stage_h, &t, locale).into_any_element()
+    } else if entry.item.kind == ItemKind::Bundle {
+        render_bundle_folder_stage(entry, stage_h, &t, locale).into_any_element()
     } else {
-        render_typographic_stage(entry, &t, locale).into_any_element()
+        render_typographic_stage(entry, stage_h, &t, locale).into_any_element()
     };
 
-    let footer = render_card_footer(entry, category_label, &t, on_tag_click, cx);
+    let footer = render_explorer_mosaic_footer(entry, &t, locale);
+    let drag_label = item_display_name(entry).to_owned();
 
-    div()
+    let mut card = div()
         .id(card_id)
         .flex_1()
         .min_w_0()
-        .h(px(CARD_HEIGHT))
+        .h(px(card_h))
         .flex()
         .flex_col()
         .overflow_hidden()
@@ -94,33 +149,66 @@ where
             })
         })
         .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
-            on_select(this, item_id, cx);
-            if ev.click_count() >= 2 {
-                on_quick_look(this, item_id, cx);
+            on_select(this, item_id, ev.modifiers(), cx);
+            if ev.click_count() >= 2 && !ev.modifiers().control && !ev.modifiers().shift {
+                on_activate(this, item_id, cx);
             }
         }))
-        .child(stage)
-        .child(footer)
-        .into_any_element()
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                cx.stop_propagation();
+                on_context_menu(this, item_id, ev.position, cx);
+            }),
+        );
+
+    if !drag_paths.is_empty() {
+        let payload = DragPathsPayload {
+            entries: drag_paths,
+            label: drag_label,
+        };
+        card = card
+            .on_drag(payload, move |p: &DragPathsPayload, _, _, cx| {
+                cx.new(|_| DragGhostView {
+                    label: p.label.clone(),
+                    count: p.entries.len(),
+                    theme: t,
+                })
+            })
+            .external_drag_payload(|p: &DragPathsPayload, _, _| {
+                if p.entries.is_empty() {
+                    None
+                } else {
+                    Some(ExternalDragPayload::Files(FileDragPaths::new(
+                        p.entries.iter().cloned(),
+                    )))
+                }
+            });
+    }
+
+    card.child(stage).child(footer).into_any_element()
 }
 
 /// Renders a fixed-height detailed list row showing thumbnail, title, up to 2 lines of AI
-/// description, clickable tag chips, readable category, VLM confidence, and size/origin.
+/// description, clickable tag chips, readable category, VLM confidence, size/origin,
+/// right-click context menu, and Copy-only outbound drag.
 #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
-pub fn render_item_list_row<V, S, Q, T>(
+pub fn render_item_list_row<V, S, A, C, T>(
     entry: &CatalogEntry,
     category_label: &str,
     selected: bool,
     thumb: ThumbLookup<Arc<RenderImage>>,
+    drag_paths: Vec<(PathBuf, bool)>,
     theme: &Theme,
     locale: UiLocale,
-    callbacks: CardCallbacks<S, Q, T>,
+    callbacks: CardCallbacks<S, A, C, T>,
     cx: &mut Context<V>,
 ) -> AnyElement
 where
     V: 'static,
-    S: Fn(&mut V, Uuid, &mut Context<V>) + 'static,
-    Q: Fn(&mut V, Uuid, &mut Context<V>) + 'static,
+    S: Fn(&mut V, Uuid, Modifiers, &mut Context<V>) + 'static,
+    A: Fn(&mut V, Uuid, &mut Context<V>) + 'static,
+    C: Fn(&mut V, Uuid, Point<Pixels>, &mut Context<V>) + 'static,
     T: Fn(&mut V, String, &mut Context<V>) + Clone + 'static,
 {
     let item_id = entry.item.id;
@@ -128,7 +216,8 @@ where
     let s = i18n::strings(locale);
     let CardCallbacks {
         on_select,
-        on_quick_look,
+        on_activate,
+        on_context_menu,
         on_tag_click,
     } = callbacks;
 
@@ -209,42 +298,76 @@ where
 
     let tags_row = render_clickable_tag_chips(item_id, "list", &entry.tags, 5, &t, on_tag_click, cx);
 
+    let drag_label = display_name.to_owned();
+    let mut row_card = div()
+        .id(SharedString::from(format!("item-list-row-{item_id}")))
+        .size_full()
+        .px(px(10.0))
+        .py(px(8.0))
+        .bg(t.card)
+        .border_1()
+        .border_color(if selected {
+            t.border_accent
+        } else {
+            t.border_hairline
+        })
+        .rounded(Theme::radius_panel())
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(12.0))
+        .overflow_hidden()
+        .hover(move |s| {
+            s.bg(t.hover).border_color(if selected {
+                t.brass_hover
+            } else {
+                t.border_strong
+            })
+        })
+        .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
+            on_select(this, item_id, ev.modifiers(), cx);
+            if ev.click_count() >= 2 && !ev.modifiers().control && !ev.modifiers().shift {
+                on_activate(this, item_id, cx);
+            }
+        }))
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                cx.stop_propagation();
+                on_context_menu(this, item_id, ev.position, cx);
+            }),
+        );
+
+    if !drag_paths.is_empty() {
+        let payload = DragPathsPayload {
+            entries: drag_paths,
+            label: drag_label,
+        };
+        row_card = row_card
+            .on_drag(payload, move |p: &DragPathsPayload, _, _, cx| {
+                cx.new(|_| DragGhostView {
+                    label: p.label.clone(),
+                    count: p.entries.len(),
+                    theme: t,
+                })
+            })
+            .external_drag_payload(|p: &DragPathsPayload, _, _| {
+                if p.entries.is_empty() {
+                    None
+                } else {
+                    Some(ExternalDragPayload::Files(FileDragPaths::new(
+                        p.entries.iter().cloned(),
+                    )))
+                }
+            });
+    }
+
     div()
         .w_full()
         .h(px(LIST_ROW_HEIGHT))
         .pb(px(8.0))
         .child(
-            div()
-                .id(SharedString::from(format!("item-list-row-{item_id}")))
-                .size_full()
-                .px(px(10.0))
-                .py(px(8.0))
-                .bg(t.card)
-                .border_1()
-                .border_color(if selected {
-                    t.border_accent
-                } else {
-                    t.border_hairline
-                })
-                .rounded(Theme::radius_panel())
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(12.0))
-                .overflow_hidden()
-                .hover(move |s| {
-                    s.bg(t.hover).border_color(if selected {
-                        t.brass_hover
-                    } else {
-                        t.border_strong
-                    })
-                })
-                .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
-                    on_select(this, item_id, cx);
-                    if ev.click_count() >= 2 {
-                        on_quick_look(this, item_id, cx);
-                    }
-                }))
+            row_card
                 // Thumbnail stage
                 .child(
                     div()
@@ -421,18 +544,24 @@ where
         .into_any_element()
 }
 
+#[allow(clippy::too_many_lines)]
 fn render_media_stage(
     entry: &CatalogEntry,
     thumb: ThumbLookup<Arc<RenderImage>>,
+    stage_height: f32,
     t: &Theme,
     locale: UiLocale,
 ) -> impl IntoElement {
-    let ext_label = entry
-        .file
-        .as_ref()
-        .and_then(|f| f.ext.as_deref())
-        .unwrap_or("FILE")
-        .to_ascii_uppercase();
+    let ext_label = if entry.item.kind == ItemKind::Bundle {
+        i18n::strings(locale).bundle_badge_prefix.to_owned()
+    } else {
+        entry
+            .file
+            .as_ref()
+            .and_then(|f| f.ext.as_deref())
+            .unwrap_or("FILE")
+            .to_ascii_uppercase()
+    };
     let sidecar_badge = entry.sidecar_badge();
     let status_badge = status_chip(entry.item.status, locale);
 
@@ -466,7 +595,7 @@ fn render_media_stage(
     div()
         .relative()
         .w_full()
-        .h(px(CARD_STAGE_HEIGHT))
+        .h(px(stage_height))
         .bg(t.canvas)
         .border_b_1()
         .border_color(t.border_hairline)
@@ -531,9 +660,132 @@ fn render_media_stage(
         )
 }
 
+/// Minimalist Swiss Brutalism geometric folder visual for non-media bundles
+/// (`app_game`, `project`, `doc_batch`, `audio_batch`, `mixed`) — zero duplicated title/summary.
+#[allow(clippy::too_many_lines)]
+fn render_bundle_folder_stage(
+    entry: &CatalogEntry,
+    stage_height: f32,
+    t: &Theme,
+    locale: UiLocale,
+) -> impl IntoElement {
+    let s = i18n::strings(locale);
+    let arch_code = match entry.bundle_archetype {
+        Some(BundleArchetype::AppGame) => "APP / GAME",
+        Some(BundleArchetype::Project) => "PROJECT",
+        Some(BundleArchetype::DocBatch) => "DOCS",
+        Some(BundleArchetype::AudioBatch) => "AUDIO",
+        Some(BundleArchetype::MediaPack) => "MEDIA",
+        Some(BundleArchetype::Mixed) | None => s.bundle_badge_prefix,
+    };
+    let count = entry.bundle_file_count.unwrap_or(0);
+    let bytes = entry
+        .bundle_total_bytes
+        .or_else(|| entry.file.as_ref().map(|f| f.size_bytes.max(0).cast_unsigned()))
+        .unwrap_or(0);
+    let size_label = format_bytes(i64::try_from(bytes).unwrap_or(i64::MAX));
+    let status_badge = status_chip(entry.item.status, locale);
+
+    div()
+        .relative()
+        .w_full()
+        .h(px(stage_height))
+        .bg(t.rail)
+        .border_b_1()
+        .border_color(t.border_hairline)
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .gap(px(10.0))
+        .overflow_hidden()
+        .child(
+            div()
+                .w(px(74.0))
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .w(px(28.0))
+                        .h(px(8.0))
+                        .bg(t.elevated)
+                        .border_t_1()
+                        .border_l_1()
+                        .border_r_1()
+                        .border_color(t.border_strong)
+                        .rounded_t(Theme::radius_control()),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .h(px(46.0))
+                        .bg(t.card)
+                        .border_1()
+                        .border_color(t.border_strong)
+                        .rounded_b(Theme::radius_panel())
+                        .rounded_tr(Theme::radius_control())
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(3.0))
+                        .child(div().w(px(26.0)).h(px(2.0)).bg(t.brass))
+                        .child(
+                            div()
+                                .font_family(FONT_MONO)
+                                .text_size(px(9.0))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(t.text_secondary)
+                                .child(arch_code),
+                        ),
+                ),
+        )
+        .child(
+            div()
+                .font_family(FONT_MONO)
+                .text_size(px(font_size::XS))
+                .text_color(t.text_muted)
+                .font_features(tabular_nums())
+                .child(format!("{count} {} · {size_label}", s.bundle_files_unit)),
+        )
+        .when_some(entry.match_score, |el, score| {
+            el.child(
+                div()
+                    .absolute()
+                    .top(px(6.0))
+                    .right(px(6.0))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(4.0))
+                    .child(render_match_sources(&entry.match_sources, t))
+                    .child(render_score_badge(score, entry.calibrated_pct, t)),
+            )
+        })
+        .when_some(status_badge, |el, (label, is_error)| {
+            el.child(
+                div()
+                    .absolute()
+                    .bottom(px(6.0))
+                    .left(px(6.0))
+                    .px(px(5.0))
+                    .py(px(2.0))
+                    .bg(t.chrome)
+                    .border_1()
+                    .border_color(if is_error { t.status_error } else { t.brass })
+                    .rounded(Theme::radius_control())
+                    .font_family(FONT_MONO)
+                    .text_size(px(10.0))
+                    .text_color(if is_error { t.status_error } else { t.brass })
+                    .child(label),
+            )
+        })
+}
+
 #[allow(clippy::too_many_lines)]
 fn render_typographic_stage(
     entry: &CatalogEntry,
+    stage_height: f32,
     t: &Theme,
     locale: UiLocale,
 ) -> impl IntoElement {
@@ -548,19 +800,7 @@ fn render_typographic_stage(
             UiLocale::En => "EVENT .ICS".to_owned(),
             UiLocale::PtBr => "EVENTO .ICS".to_owned(),
         },
-        ItemKind::Bundle => {
-            let count = entry.bundle_file_count.unwrap_or(0);
-            let bytes = entry
-                .bundle_total_bytes
-                .or_else(|| entry.file.as_ref().map(|f| f.size_bytes.max(0).cast_unsigned()))
-                .unwrap_or(0);
-            format!(
-                "{} · {count} {} · {}",
-                s.bundle_badge_prefix,
-                s.bundle_files_unit,
-                format_bytes(i64::try_from(bytes).unwrap_or(i64::MAX))
-            )
-        }
+        ItemKind::Bundle => s.bundle_badge_prefix.to_owned(),
         ItemKind::File => entry
             .file
             .as_ref()
@@ -571,12 +811,11 @@ fn render_typographic_stage(
     .to_ascii_uppercase();
 
     let excerpt = item_summary_text(entry).unwrap_or(s.card_no_description);
-    let excerpt_short = truncate_chars(excerpt, 128);
-    let title_short = truncate_chars(&entry.item.title, 64);
+    let excerpt_short = truncate_chars(excerpt, 96);
 
     div()
         .w_full()
-        .h(px(CARD_STAGE_HEIGHT))
+        .h(px(stage_height))
         .p(px(12.0))
         .bg(t.rail)
         .border_b_1()
@@ -621,88 +860,78 @@ fn render_typographic_stage(
             div()
                 .flex_1()
                 .pt(px(8.0))
-                .flex()
-                .flex_col()
-                .gap(px(4.0))
                 .overflow_hidden()
-                .child(
-                    div()
-                        .font_family(FONT_SANS)
-                        .text_size(px(font_size::MD))
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(t.text_primary)
-                        .child(title_short),
-                )
-                .child(
-                    div()
-                        .font_family(FONT_SANS)
-                        .text_size(px(font_size::SM))
-                        .text_color(t.text_secondary)
-                        .child(excerpt_short),
-                ),
+                .font_family(FONT_SANS)
+                .text_size(px(font_size::XS))
+                .text_color(t.text_secondary)
+                .child(excerpt_short),
         )
 }
 
-#[allow(clippy::too_many_lines)]
-fn render_card_footer<V, T>(
-    entry: &CatalogEntry,
-    category_label: &str,
-    t: &Theme,
-    on_tag_click: T,
-    cx: &mut Context<V>,
-) -> AnyElement
-where
-    V: 'static,
-    T: Fn(&mut V, String, &mut Context<V>) + Clone + 'static,
-{
-    let display_name = truncate_chars(item_display_name(entry), 32);
-    let summary_line = item_summary_text(entry).map(|s| truncate_chars(s, 48));
-
-    let meta_right = match entry.file.as_ref() {
-        Some(f) => {
-            let ext = f
-                .ext
-                .as_deref()
-                .unwrap_or("bin")
-                .to_ascii_uppercase();
-            format!("{} · {ext}", format_bytes(f.size_bytes))
+/// Clean 2-line file-explorer footer for Mosaic mode (1-line name + compact metadata only).
+fn render_explorer_mosaic_footer(entry: &CatalogEntry, t: &Theme, locale: UiLocale) -> AnyElement {
+    let s = i18n::strings(locale);
+    let display_name = item_display_name(entry).to_owned();
+    let meta_line = match entry.item.kind {
+        ItemKind::Bundle => {
+            let count = entry.bundle_file_count.unwrap_or(0);
+            let bytes = entry
+                .bundle_total_bytes
+                .or_else(|| entry.file.as_ref().map(|f| f.size_bytes.max(0).cast_unsigned()))
+                .unwrap_or(0);
+            format!(
+                "{} · {count} · {}",
+                s.bundle_badge_prefix,
+                format_bytes(i64::try_from(bytes).unwrap_or(i64::MAX))
+            )
         }
-        None => entry.item.kind.as_str().to_ascii_uppercase(),
+        ItemKind::File => entry.file.as_ref().map_or_else(
+            || "FILE".to_owned(),
+            |f| {
+                let ext = f
+                    .ext
+                    .as_deref()
+                    .unwrap_or("FILE")
+                    .to_ascii_uppercase();
+                format!("{ext} · {}", format_bytes(f.size_bytes))
+            },
+        ),
+        ItemKind::Link => entry.item.origin_domain.as_deref().map_or_else(
+            || "LINK".to_owned(),
+            |dom| format!("LINK · {}", truncate_chars(dom, 22)),
+        ),
+        ItemKind::Note => match locale {
+            UiLocale::En => "NOTE".to_owned(),
+            UiLocale::PtBr => "NOTA".to_owned(),
+        },
+        ItemKind::Event => "ICS".to_owned(),
     };
-
-    let tags_row = render_clickable_tag_chips(
-        entry.item.id,
-        "card",
-        &entry.tags,
-        2,
-        t,
-        on_tag_click,
-        cx,
-    );
 
     div()
         .flex_1()
-        .px(px(10.0))
-        .py(px(7.0))
+        .px(px(9.0))
+        .py(px(6.0))
         .flex()
         .flex_col()
-        .justify_between()
+        .justify_center()
+        .gap(px(2.0))
         .overflow_hidden()
-        // Row 1: Name + PIN
         .child(
             div()
                 .flex()
                 .flex_row()
                 .items_center()
                 .justify_between()
-                .gap(px(6.0))
+                .gap(px(5.0))
                 .child(
                     div()
+                        .flex_1()
                         .min_w_0()
                         .overflow_hidden()
+                        .text_ellipsis()
                         .whitespace_nowrap()
                         .font_family(FONT_SANS)
-                        .text_size(px(font_size::BASE))
+                        .text_size(px(font_size::SM))
                         .font_weight(gpui::FontWeight::MEDIUM)
                         .text_color(t.text_primary)
                         .child(display_name),
@@ -710,6 +939,7 @@ where
                 .when(entry.item.pinned, |el| {
                     el.child(
                         div()
+                            .flex_shrink_0()
                             .px(px(4.0))
                             .py(px(1.0))
                             .bg(t.brass_subtle)
@@ -717,64 +947,479 @@ where
                             .border_color(t.brass)
                             .rounded(Theme::radius_control())
                             .font_family(FONT_MONO)
-                            .text_size(px(9.0))
+                            .text_size(px(8.0))
                             .text_color(t.brass)
                             .child("PIN"),
                     )
                 }),
         )
-        // Row 2: 1-line truncated AI summary when present (or origin fallback)
         .child(
             div()
-                .w_full()
-                .h(px(16.0))
+                .min_w_0()
                 .overflow_hidden()
+                .text_ellipsis()
                 .whitespace_nowrap()
-                .font_family(FONT_SANS)
-                .text_size(px(font_size::XS))
-                .text_color(if summary_line.is_some() {
-                    t.text_secondary
-                } else {
-                    t.text_muted
-                })
-                .child(summary_line.unwrap_or_else(|| {
-                    entry.item.origin_domain.as_deref().map_or_else(
-                        || "—".to_owned(),
-                        |dom| format!("origem: {}", truncate_chars(dom, 28)),
-                    )
-                })),
+                .font_family(FONT_MONO)
+                .text_size(px(10.0))
+                .text_color(t.text_muted)
+                .font_features(tabular_nums())
+                .child(meta_line),
         )
-        // Row 3: Clickable tag chips (`#anime`, `#character-design`, `+N`)
-        .child(tags_row)
-        // Row 4: Readable category folder + file size/ext
+        .into_any_element()
+}
+
+/// Renders a single Mosaic card for a child entry inside a browsed bundle folder.
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+pub fn render_bundle_child_card<V, S, A, C>(
+    child: &BundleChildEntry,
+    selected: bool,
+    density: MosaicDensity,
+    thumb: ThumbLookup<Arc<RenderImage>>,
+    drag_paths: Vec<(PathBuf, bool)>,
+    theme: &Theme,
+    locale: UiLocale,
+    callbacks: BundleChildCallbacks<S, A, C>,
+    cx: &mut Context<V>,
+) -> AnyElement
+where
+    V: 'static,
+    S: Fn(&mut V, String, Modifiers, &mut Context<V>) + 'static,
+    A: Fn(&mut V, BundleChildEntry, &mut Context<V>) + 'static,
+    C: Fn(&mut V, BundleChildEntry, Point<Pixels>, &mut Context<V>) + 'static,
+{
+    let t = *theme;
+    let s = i18n::strings(locale);
+    let rel_select = child.rel_path.clone();
+    let child_activate = child.clone();
+    let child_ctx = child.clone();
+    let card_id = SharedString::from(format!("bundle-child-card-{}", child.rel_path));
+    let BundleChildCallbacks {
+        on_select,
+        on_activate,
+        on_context_menu,
+    } = callbacks;
+
+    let stage_h = density.stage_height();
+    let card_h = density.card_height();
+    let ext_label = if child.is_dir {
+        s.bundle_folder_label.to_owned()
+    } else {
+        child
+            .ext
+            .as_deref()
+            .unwrap_or("FILE")
+            .to_ascii_uppercase()
+    };
+
+    let stage: AnyElement = if child.is_dir {
+        div()
+            .w_full()
+            .h(px(stage_h))
+            .bg(t.rail)
+            .border_b_1()
+            .border_color(t.border_hairline)
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .w(px(68.0))
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .w(px(26.0))
+                            .h(px(7.0))
+                            .bg(t.elevated)
+                            .border_t_1()
+                            .border_l_1()
+                            .border_r_1()
+                            .border_color(t.border_strong)
+                            .rounded_t(Theme::radius_control()),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .h(px(42.0))
+                            .bg(t.card)
+                            .border_1()
+                            .border_color(t.border_strong)
+                            .rounded_b(Theme::radius_panel())
+                            .rounded_tr(Theme::radius_control())
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(div().w(px(22.0)).h(px(2.0)).bg(t.brass)),
+                    ),
+            )
+            .into_any_element()
+    } else if matches!(child.kind, BundleChildKind::Image | BundleChildKind::Video) {
+        let visual = match thumb {
+            ThumbLookup::Ready(render_img) => img(render_img)
+                .size_full()
+                .object_fit(ObjectFit::Cover)
+                .into_any_element(),
+            ThumbLookup::Loading => div()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .font_family(FONT_MONO)
+                .text_size(px(font_size::XS))
+                .text_color(t.text_muted)
+                .child(format!("{ext_label} · ..."))
+                .into_any_element(),
+            ThumbLookup::Missing => div()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .font_family(FONT_MONO)
+                .text_size(px(font_size::SM))
+                .text_color(t.text_muted)
+                .child(ext_label.clone())
+                .into_any_element(),
+        };
+        div()
+            .w_full()
+            .h(px(stage_h))
+            .bg(t.canvas)
+            .border_b_1()
+            .border_color(t.border_hairline)
+            .overflow_hidden()
+            .child(visual)
+            .into_any_element()
+    } else {
+        div()
+            .w_full()
+            .h(px(stage_h))
+            .bg(t.rail)
+            .border_b_1()
+            .border_color(t.border_hairline)
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .px(px(10.0))
+                    .py(px(5.0))
+                    .bg(t.card)
+                    .border_1()
+                    .border_color(t.border_strong)
+                    .rounded(Theme::radius_control())
+                    .font_family(FONT_MONO)
+                    .text_size(px(font_size::SM))
+                    .text_color(t.text_secondary)
+                    .child(ext_label.clone()),
+            )
+            .into_any_element()
+    };
+
+    let meta_line = if child.is_dir {
+        s.bundle_folder_label.to_owned()
+    } else {
+        format!(
+            "{ext_label} · {}",
+            format_bytes(i64::try_from(child.size_bytes).unwrap_or(i64::MAX))
+        )
+    };
+
+    let drag_label = child.name.clone();
+    let mut card = div()
+        .id(card_id)
+        .flex_1()
+        .min_w_0()
+        .h(px(card_h))
+        .flex()
+        .flex_col()
+        .overflow_hidden()
+        .bg(t.card)
+        .border_1()
+        .border_color(if selected {
+            t.border_accent
+        } else {
+            t.border_hairline
+        })
+        .rounded(Theme::radius_panel())
+        .hover(move |s| {
+            s.bg(t.hover).border_color(if selected {
+                t.brass_hover
+            } else {
+                t.border_strong
+            })
+        })
+        .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
+            on_select(this, rel_select.clone(), ev.modifiers(), cx);
+            if ev.click_count() >= 2 && !ev.modifiers().control && !ev.modifiers().shift {
+                on_activate(this, child_activate.clone(), cx);
+            }
+        }))
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                cx.stop_propagation();
+                on_context_menu(this, child_ctx.clone(), ev.position, cx);
+            }),
+        );
+
+    if !drag_paths.is_empty() {
+        let payload = DragPathsPayload {
+            entries: drag_paths,
+            label: drag_label,
+        };
+        card = card
+            .on_drag(payload, move |p: &DragPathsPayload, _, _, cx| {
+                cx.new(|_| DragGhostView {
+                    label: p.label.clone(),
+                    count: p.entries.len(),
+                    theme: t,
+                })
+            })
+            .external_drag_payload(|p: &DragPathsPayload, _, _| {
+                if p.entries.is_empty() {
+                    None
+                } else {
+                    Some(ExternalDragPayload::Files(FileDragPaths::new(
+                        p.entries.iter().cloned(),
+                    )))
+                }
+            });
+    }
+
+    card.child(stage)
         .child(
             div()
-                .w_full()
+                .flex_1()
+                .px(px(9.0))
+                .py(px(6.0))
                 .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(px(6.0))
+                .flex_col()
+                .justify_center()
+                .gap(px(2.0))
                 .overflow_hidden()
                 .child(
                     div()
                         .min_w_0()
                         .overflow_hidden()
+                        .text_ellipsis()
                         .whitespace_nowrap()
-                        .font_family(FONT_MONO)
-                        .text_size(px(10.0))
-                        .text_color(t.text_secondary)
-                        .child(truncate_chars(category_label, 22)),
+                        .font_family(FONT_SANS)
+                        .text_size(px(font_size::SM))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(t.text_primary)
+                        .child(child.name.clone()),
                 )
                 .child(
                     div()
-                        .flex_shrink_0()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .whitespace_nowrap()
                         .font_family(FONT_MONO)
                         .text_size(px(10.0))
                         .text_color(t.text_muted)
                         .font_features(tabular_nums())
-                        .child(meta_right),
+                        .child(meta_line),
                 ),
+        )
+        .into_any_element()
+}
+
+/// Renders a compact list row for a child entry inside a browsed bundle folder.
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+pub fn render_bundle_child_list_row<V, S, A, C>(
+    child: &BundleChildEntry,
+    selected: bool,
+    thumb: ThumbLookup<Arc<RenderImage>>,
+    drag_paths: Vec<(PathBuf, bool)>,
+    theme: &Theme,
+    locale: UiLocale,
+    callbacks: BundleChildCallbacks<S, A, C>,
+    cx: &mut Context<V>,
+) -> AnyElement
+where
+    V: 'static,
+    S: Fn(&mut V, String, Modifiers, &mut Context<V>) + 'static,
+    A: Fn(&mut V, BundleChildEntry, &mut Context<V>) + 'static,
+    C: Fn(&mut V, BundleChildEntry, Point<Pixels>, &mut Context<V>) + 'static,
+{
+    let t = *theme;
+    let s = i18n::strings(locale);
+    let rel_select = child.rel_path.clone();
+    let child_activate = child.clone();
+    let child_ctx = child.clone();
+    let row_id = SharedString::from(format!("bundle-child-row-{}", child.rel_path));
+    let BundleChildCallbacks {
+        on_select,
+        on_activate,
+        on_context_menu,
+    } = callbacks;
+    let ext_label = if child.is_dir {
+        s.bundle_folder_label.to_owned()
+    } else {
+        child
+            .ext
+            .as_deref()
+            .unwrap_or("FILE")
+            .to_ascii_uppercase()
+    };
+
+    let thumb_el: AnyElement =
+        if matches!(child.kind, BundleChildKind::Image | BundleChildKind::Video) {
+            match thumb {
+                ThumbLookup::Ready(render_img) => img(render_img)
+                    .size_full()
+                    .object_fit(ObjectFit::Cover)
+                    .into_any_element(),
+                _ => div()
+                    .size_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .font_family(FONT_MONO)
+                    .text_size(px(10.0))
+                    .text_color(t.text_muted)
+                    .child(ext_label.clone())
+                    .into_any_element(),
+            }
+        } else {
+            div()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .font_family(FONT_MONO)
+                .text_size(px(10.0))
+                .text_color(if child.is_dir { t.brass } else { t.text_muted })
+                .child(ext_label.clone())
+                .into_any_element()
+        };
+
+    let drag_label = child.name.clone();
+    let mut row = div()
+        .id(row_id)
+        .w_full()
+        .h(px(64.0))
+        .px(px(10.0))
+        .py(px(6.0))
+        .bg(t.card)
+        .border_1()
+        .border_color(if selected {
+            t.border_accent
+        } else {
+            t.border_hairline
+        })
+        .rounded(Theme::radius_panel())
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(12.0))
+        .hover(move |s| {
+            s.bg(t.hover).border_color(if selected {
+                t.brass_hover
+            } else {
+                t.border_strong
+            })
+        })
+        .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
+            on_select(this, rel_select.clone(), ev.modifiers(), cx);
+            if ev.click_count() >= 2 && !ev.modifiers().control && !ev.modifiers().shift {
+                on_activate(this, child_activate.clone(), cx);
+            }
+        }))
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                cx.stop_propagation();
+                on_context_menu(this, child_ctx.clone(), ev.position, cx);
+            }),
+        );
+
+    if !drag_paths.is_empty() {
+        let payload = DragPathsPayload {
+            entries: drag_paths,
+            label: drag_label,
+        };
+        row = row
+            .on_drag(payload, move |p: &DragPathsPayload, _, _, cx| {
+                cx.new(|_| DragGhostView {
+                    label: p.label.clone(),
+                    count: p.entries.len(),
+                    theme: t,
+                })
+            })
+            .external_drag_payload(|p: &DragPathsPayload, _, _| {
+                if p.entries.is_empty() {
+                    None
+                } else {
+                    Some(ExternalDragPayload::Files(FileDragPaths::new(
+                        p.entries.iter().cloned(),
+                    )))
+                }
+            });
+    }
+
+    div()
+        .w_full()
+        .h(px(72.0))
+        .pb(px(8.0))
+        .child(
+            row.child(
+                div()
+                    .w(px(52.0))
+                    .h(px(50.0))
+                    .flex_shrink_0()
+                    .bg(t.canvas)
+                    .border_1()
+                    .border_color(t.border_hairline)
+                    .rounded(Theme::radius_control())
+                    .overflow_hidden()
+                    .child(thumb_el),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .whitespace_nowrap()
+                            .font_family(FONT_SANS)
+                            .text_size(px(font_size::BASE))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(t.text_primary)
+                            .child(child.name.clone()),
+                    )
+                    .child(
+                        div()
+                            .font_family(FONT_MONO)
+                            .text_size(px(10.0))
+                            .text_color(t.text_muted)
+                            .child(child.rel_path.clone()),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .font_family(FONT_MONO)
+                    .text_size(px(font_size::XS))
+                    .text_color(t.text_muted)
+                    .font_features(tabular_nums())
+                    .child(if child.is_dir {
+                        s.bundle_folder_label.to_owned()
+                    } else {
+                        format!(
+                            "{ext_label} · {}",
+                            format_bytes(i64::try_from(child.size_bytes).unwrap_or(i64::MAX))
+                        )
+                    }),
+            ),
         )
         .into_any_element()
 }

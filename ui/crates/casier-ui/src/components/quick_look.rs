@@ -5,7 +5,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use casier_protocol::{ItemDetail, ItemKind, TagSource};
+use casier_protocol::{BundleChildEntry, ItemDetail, ItemKind, TagSource};
 use gpui::{
     AnyElement, Context, Entity, EventEmitter, ObjectFit, RenderImage, SharedString, Window, div,
     img, prelude::*, px,
@@ -21,7 +21,7 @@ use crate::desktop::{select_open_target, select_reveal_path};
 use crate::i18n;
 use crate::state::NavEntity;
 use crate::theme::{FONT_MONO, FONT_SANS, Theme, font_size, tabular_nums};
-use crate::thumbs::DropHook;
+use crate::thumbs::{DropHook, ThumbCacheEntity, ThumbLookup};
 
 /// Max longest edge requested from `GET /v1/items/{id}/preview` for Quick Look.
 pub const QUICK_LOOK_MAX_EDGE: u32 = 1600;
@@ -49,11 +49,18 @@ pub enum QuickLookEvent {
     UndoItem(Uuid),
     /// Filter the catalog by clicking a tag chip inside Quick Look.
     TagClicked(String),
+    /// Jump from Quick Look directly into `GridView` bundle folder drill-down.
+    BrowseBundle {
+        item_id: Uuid,
+        bundle_title: String,
+        category_label: String,
+    },
 }
 
 /// Swiss Brutalism high-resolution Quick Look lightbox with strict VRAM lifecycle discipline.
 pub struct QuickLookModal {
     nav: Entity<NavEntity>,
+    thumbs: Entity<ThumbCacheEntity>,
     bridge: Option<Arc<DaemonBridge>>,
     theme: Theme,
     item_id: Option<Uuid>,
@@ -64,6 +71,10 @@ pub struct QuickLookModal {
     preview_error: Option<String>,
     active_frame: u8,
     transcript_expanded: bool,
+    /// Recursive image entries for media bundle filmstrip gallery (or sibling images inside a bundle).
+    filmstrip_images: Vec<BundleChildEntry>,
+    filmstrip_index: usize,
+    filmstrip_op: Option<CancellableOp>,
     request_gen: u64,
     detail_op: Option<CancellableOp>,
     preview_op: Option<CancellableOp>,
@@ -75,9 +86,14 @@ impl EventEmitter<QuickLookEvent> for QuickLookModal {}
 impl QuickLookModal {
     /// Creates a new [`QuickLookModal`].
     #[must_use]
-    pub fn new(nav: Entity<NavEntity>, bridge: Option<Arc<DaemonBridge>>) -> Self {
+    pub fn new(
+        nav: Entity<NavEntity>,
+        thumbs: Entity<ThumbCacheEntity>,
+        bridge: Option<Arc<DaemonBridge>>,
+    ) -> Self {
         Self {
             nav,
+            thumbs,
             bridge,
             theme: Theme::archival_dark(),
             item_id: None,
@@ -88,6 +104,9 @@ impl QuickLookModal {
             preview_error: None,
             active_frame: 0,
             transcript_expanded: false,
+            filmstrip_images: Vec::new(),
+            filmstrip_index: 0,
+            filmstrip_op: None,
             request_gen: 0,
             detail_op: None,
             preview_op: None,
@@ -125,10 +144,46 @@ impl QuickLookModal {
         self.transcript_expanded
     }
 
-    /// Returns the best `xdg-open` target for the currently loaded item (file path or URL).
+    /// Returns the best `xdg-open` target for the currently loaded item (active filmstrip child, file path, or URL).
     #[must_use]
     pub fn current_open_target(&self) -> Option<String> {
+        if let Some(child) = self.filmstrip_images.get(self.filmstrip_index) {
+            return Some(child.abs_path.to_string_lossy().into_owned());
+        }
         self.detail.as_ref().and_then(select_open_target)
+    }
+
+    /// Returns the number of filmstrip gallery images loaded for the active bundle.
+    #[must_use]
+    pub fn filmstrip_len(&self) -> usize {
+        self.filmstrip_images.len()
+    }
+
+    /// Returns the active 0-based filmstrip index.
+    #[must_use]
+    pub const fn filmstrip_index(&self) -> usize {
+        self.filmstrip_index
+    }
+
+    /// Injects synthetic filmstrip images + texture directly for headless VRAM eviction tests.
+    #[cfg(test)]
+    pub fn set_filmstrip_for_test(
+        &mut self,
+        item_id: Uuid,
+        detail: ItemDetail,
+        images: Vec<BundleChildEntry>,
+        image: Arc<RenderImage>,
+        cx: &mut Context<Self>,
+    ) {
+        self.item_id = Some(item_id);
+        self.detail = Some(detail);
+        self.filmstrip_images = images;
+        self.filmstrip_index = 0;
+        self.preview_image = Some(image);
+        self.loading_detail = false;
+        self.loading_preview = false;
+        self.preview_error = None;
+        cx.notify();
     }
 
     /// Injects a synthetic preview texture directly for headless VRAM eviction tests.
@@ -163,7 +218,13 @@ impl QuickLookModal {
         let req_gen = self.request_gen;
         self.detail_op = None;
         self.preview_op = None;
+        self.filmstrip_op = None;
+        self.filmstrip_images.clear();
+        self.filmstrip_index = 0;
         self.item_id = Some(item_id);
+        let is_known_bundle = cached_detail
+            .as_ref()
+            .is_some_and(|d| d.item.id == item_id && d.item.kind == ItemKind::Bundle);
         self.detail = cached_detail.filter(|d| d.item.id == item_id);
         self.active_frame = 0;
         self.transcript_expanded = false;
@@ -180,6 +241,7 @@ impl QuickLookModal {
         self.loading_preview = true;
         cx.notify();
 
+        let bridge_for_detail = bridge.clone();
         let (d_op, d_rx) = bridge.fetch_item_detail(item_id);
         self.detail_op = d_op;
         cx.spawn(async move |this, cx| {
@@ -193,14 +255,230 @@ impl QuickLookModal {
                 modal.loading_detail = false;
                 modal.detail_op = None;
                 if let Ok(detail) = outcome {
+                    let is_bundle = detail.item.kind == ItemKind::Bundle;
                     modal.detail = Some(detail);
+                    if is_bundle && modal.filmstrip_op.is_none() && modal.filmstrip_images.is_empty() {
+                        modal.spawn_filmstrip_fetch(item_id, req_gen, None, &bridge_for_detail, cx);
+                    }
                 }
                 cx.notify();
             });
         })
         .detach();
 
+        if is_known_bundle {
+            self.spawn_filmstrip_fetch(item_id, req_gen, None, &bridge, cx);
+        }
         self.spawn_preview_fetch(item_id, req_gen, None, &bridge, cx);
+    }
+
+    /// Opens Quick Look directly on a child file inside a browsed bundle, loading sibling images
+    /// into the horizontal filmstrip gallery.
+    pub fn open_bundle_child(
+        &mut self,
+        bundle_id: Uuid,
+        cached_detail: Option<ItemDetail>,
+        sibling_images: Vec<BundleChildEntry>,
+        target_rel: String,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        self.drop_current_preview(window, cx);
+        self.request_gen = self.request_gen.saturating_add(1);
+        let req_gen = self.request_gen;
+        self.detail_op = None;
+        self.preview_op = None;
+        self.filmstrip_op = None;
+        self.item_id = Some(bundle_id);
+        self.detail = cached_detail.filter(|d| d.item.id == bundle_id);
+        self.active_frame = 0;
+        self.transcript_expanded = false;
+        self.preview_error = None;
+
+        let initial_idx = sibling_images
+            .iter()
+            .position(|c| c.rel_path == target_rel)
+            .unwrap_or(0);
+        self.filmstrip_images = sibling_images;
+        self.filmstrip_index = initial_idx;
+
+        let Some(bridge) = self.bridge.clone() else {
+            self.loading_detail = false;
+            self.loading_preview = false;
+            cx.notify();
+            return;
+        };
+
+        self.loading_preview = true;
+        if self.detail.is_none() {
+            self.loading_detail = true;
+            let (d_op, d_rx) = bridge.fetch_item_detail(bundle_id);
+            self.detail_op = d_op;
+            cx.spawn(async move |this, cx| {
+                let Ok(outcome) = d_rx.recv().await else {
+                    return;
+                };
+                let _ = this.update(cx, |modal, cx| {
+                    if modal.request_gen != req_gen {
+                        return;
+                    }
+                    modal.loading_detail = false;
+                    modal.detail_op = None;
+                    if let Ok(detail) = outcome {
+                        modal.detail = Some(detail);
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+
+        self.spawn_child_preview_fetch(bundle_id, target_rel, req_gen, &bridge, cx);
+        cx.notify();
+    }
+
+    /// Steps within the bundle filmstrip gallery (`-1` or `+1`), explicitly dropping the previous
+    /// high-res texture via `cx.drop_image`. Returns `true` if handled internally.
+    pub fn step_filmstrip(
+        &mut self,
+        delta: isize,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.filmstrip_images.len() <= 1 {
+            return false;
+        }
+        let len = self.filmstrip_images.len();
+        let next = if delta < 0 {
+            if self.filmstrip_index == 0 {
+                len - 1
+            } else {
+                self.filmstrip_index - 1
+            }
+        } else {
+            (self.filmstrip_index + 1) % len
+        };
+        self.select_filmstrip_index(next, window, cx);
+        true
+    }
+
+    /// Jumps to a specific filmstrip image index, dropping the previous high-res GPU texture first.
+    pub fn select_filmstrip_index(
+        &mut self,
+        index: usize,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(bundle_id) = self.item_id else {
+            return;
+        };
+        let Some(child) = self.filmstrip_images.get(index).cloned() else {
+            return;
+        };
+        if self.filmstrip_index == index && self.preview_image.is_some() {
+            return;
+        }
+        self.drop_current_preview(window, cx);
+        self.filmstrip_index = index;
+        self.request_gen = self.request_gen.saturating_add(1);
+        let req_gen = self.request_gen;
+        self.preview_op = None;
+        self.preview_error = None;
+        if let Some(bridge) = self.bridge.clone() {
+            self.loading_preview = true;
+            self.spawn_child_preview_fetch(bundle_id, child.rel_path, req_gen, &bridge, cx);
+        }
+        cx.notify();
+    }
+
+    fn spawn_filmstrip_fetch(
+        &mut self,
+        bundle_id: Uuid,
+        req_gen: u64,
+        select_rel: Option<String>,
+        bridge: &Arc<DaemonBridge>,
+        cx: &mut Context<Self>,
+    ) {
+        let (f_op, f_rx) = bridge.fetch_bundle_children(bundle_id, None, true);
+        self.filmstrip_op = Some(f_op);
+        let bridge_clone = bridge.clone();
+        cx.spawn(async move |this, cx| {
+            let Ok(outcome) = f_rx.recv().await else {
+                return;
+            };
+            let _ = this.update(cx, |modal, cx| {
+                if modal.request_gen != req_gen {
+                    return;
+                }
+                modal.filmstrip_op = None;
+                if let Ok(resp) = outcome
+                    && !resp.children.is_empty()
+                {
+                    let idx = select_rel
+                        .as_deref()
+                        .and_then(|r| resp.children.iter().position(|c| c.rel_path == r))
+                        .unwrap_or(0);
+                    let first_rel = resp.children[idx].rel_path.clone();
+                    modal.filmstrip_images = resp.children;
+                    modal.filmstrip_index = idx;
+                    modal.drop_current_preview(None, cx);
+                    modal.loading_preview = true;
+                    modal.preview_error = None;
+                    modal.spawn_child_preview_fetch(
+                        bundle_id,
+                        first_rel,
+                        req_gen,
+                        &bridge_clone,
+                        cx,
+                    );
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn spawn_child_preview_fetch(
+        &mut self,
+        bundle_id: Uuid,
+        rel_path: String,
+        req_gen: u64,
+        bridge: &Arc<DaemonBridge>,
+        cx: &mut Context<Self>,
+    ) {
+        let (p_op, p_rx) =
+            bridge.fetch_bundle_child_preview_decoded(bundle_id, rel_path, QUICK_LOOK_MAX_EDGE, false);
+        self.preview_op = Some(p_op);
+        cx.spawn(async move |this, cx| {
+            let Ok(outcome) = p_rx.recv().await else {
+                return;
+            };
+            let _ = this.update(cx, |modal, cx| {
+                if modal.request_gen != req_gen {
+                    if let Ok(img) = outcome {
+                        modal.drop_image_explicit(img, None, cx);
+                    }
+                    return;
+                }
+                modal.loading_preview = false;
+                modal.preview_op = None;
+                match outcome {
+                    Ok(img) => {
+                        modal.drop_current_preview(None, cx);
+                        modal.preview_image = Some(img);
+                        modal.preview_error = None;
+                    }
+                    Err(ThumbFetchError::NotFound) => {
+                        modal.preview_error = None;
+                    }
+                    Err(ThumbFetchError::Transient(msg)) => {
+                        modal.preview_error = Some(msg);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// Switches the active video keyframe (`0 | 1 | 2`), dropping the previous frame via `drop_image`.
@@ -238,6 +516,9 @@ impl QuickLookModal {
         self.request_gen = self.request_gen.saturating_add(1);
         self.detail_op = None;
         self.preview_op = None;
+        self.filmstrip_op = None;
+        self.filmstrip_images.clear();
+        self.filmstrip_index = 0;
         self.drop_current_preview(window, cx);
         self.item_id = None;
         self.detail = None;
@@ -333,9 +614,10 @@ impl QuickLookModal {
         let detail = self.detail.as_ref();
         let is_video = Self::is_video(detail);
         let is_pdf = Self::is_pdf(detail);
+        let has_filmstrip = !self.filmstrip_images.is_empty();
         let is_non_file = detail.is_some_and(|d| d.item.kind != ItemKind::File);
 
-        if is_non_file || is_pdf {
+        if (is_non_file && !has_filmstrip) || is_pdf {
             return self.render_document_stage(is_pdf, cx);
         }
 
@@ -421,6 +703,114 @@ impl QuickLookModal {
                     .overflow_hidden()
                     .child(visual),
             )
+            .when(has_filmstrip, |el| {
+                let bundle_id = self.item_id.unwrap_or_default();
+                let active_idx = self.filmstrip_index;
+                let total = self.filmstrip_images.len();
+                let active_name = self
+                    .filmstrip_images
+                    .get(active_idx)
+                    .map_or_default(|c| c.name.clone());
+                let mut strip = div()
+                    .id("ql-filmstrip-scroll")
+                    .w_full()
+                    .overflow_x_scroll()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .pb(px(2.0));
+                for (idx, child) in self.filmstrip_images.iter().enumerate() {
+                    let is_active = idx == active_idx;
+                    let bridge_ref = self.bridge.clone();
+                    let thumb_lookup = self.thumbs.update(cx, |cache, cx| {
+                        cache.lookup_or_request_bundle_child(
+                            bundle_id,
+                            &child.rel_path,
+                            160,
+                            bridge_ref.as_ref(),
+                            cx,
+                        )
+                    });
+                    let cell_visual: AnyElement = match thumb_lookup {
+                        ThumbLookup::Ready(rimg) => img(rimg)
+                            .size_full()
+                            .object_fit(ObjectFit::Cover)
+                            .into_any_element(),
+                        _ => div()
+                            .size_full()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .font_family(FONT_MONO)
+                            .text_size(px(9.0))
+                            .text_color(t.text_muted)
+                            .child(format!("{}", idx + 1))
+                            .into_any_element(),
+                    };
+                    strip = strip.child(
+                        div()
+                            .id(SharedString::from(format!("ql-filmstrip-{idx}")))
+                            .w(px(58.0))
+                            .h(px(52.0))
+                            .flex_shrink_0()
+                            .bg(t.canvas)
+                            .border_1()
+                            .border_color(if is_active {
+                                t.brass
+                            } else {
+                                t.border_hairline
+                            })
+                            .rounded(Theme::radius_control())
+                            .overflow_hidden()
+                            .hover(|s| s.border_color(t.brass_hover))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.select_filmstrip_index(idx, Some(window), cx);
+                            }))
+                            .child(cell_visual),
+                    );
+                }
+                el.child(
+                    div()
+                        .px(px(12.0))
+                        .py(px(8.0))
+                        .bg(t.chrome)
+                        .border_t_1()
+                        .border_color(t.border_hairline)
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .overflow_hidden()
+                                        .text_ellipsis()
+                                        .whitespace_nowrap()
+                                        .font_family(FONT_MONO)
+                                        .text_size(px(10.0))
+                                        .text_color(t.text_secondary)
+                                        .child(active_name),
+                                )
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .font_family(FONT_MONO)
+                                        .text_size(px(10.0))
+                                        .text_color(t.brass)
+                                        .font_features(tabular_nums())
+                                        .child(format!("{} / {total}", active_idx + 1)),
+                                ),
+                        )
+                        .child(strip),
+                )
+            })
             .when(is_video, |el| {
                 let active_frame = self.active_frame;
                 el.child(
@@ -629,36 +1019,13 @@ impl QuickLookModal {
             );
         }
 
-        if !detail.item.summary.trim().is_empty() {
-            reader = reader.child(
-                div()
-                    .p(px(12.0))
-                    .bg(t.card)
-                    .border_1()
-                    .border_color(t.border_hairline)
-                    .rounded(Theme::radius_panel())
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.0))
-                    .child(
-                        div()
-                            .font_family(FONT_MONO)
-                            .text_size(px(10.0))
-                            .text_color(t.text_muted)
-                            .child(i18n::strings(self.nav.read(cx).locale).ql_sec_summary),
-                    )
-                    .child(
-                        div()
-                            .font_family(FONT_SANS)
-                            .text_size(px(font_size::BASE))
-                            .text_color(t.text_primary)
-                            .child(detail.item.summary.clone()),
-                    ),
-            );
-        }
-
         if !detail.item.body_text.trim().is_empty() {
             let body_preview: String = detail.item.body_text.chars().take(6000).collect();
+            let sec_title = if detail.item.kind == ItemKind::Bundle {
+                strings.ql_sec_manifest
+            } else {
+                strings.ql_sec_body
+            };
             reader = reader.child(
                 div()
                     .p(px(12.0))
@@ -674,7 +1041,7 @@ impl QuickLookModal {
                             .font_family(FONT_MONO)
                             .text_size(px(10.0))
                             .text_color(t.text_muted)
-                            .child(i18n::strings(self.nav.read(cx).locale).ql_sec_body),
+                            .child(sec_title),
                     )
                     .child(
                         div()
@@ -772,10 +1139,10 @@ impl QuickLookModal {
                 ),
         );
 
-        // Quick actions
+        // Quick actions (for bundles, omit redundant Thunar button and expose Browse files)
+        let is_bundle = detail.item.kind == ItemKind::Bundle;
         let mut actions = div().flex().flex_row().flex_wrap().gap(px(6.0));
         if let Some(target) = open_target {
-            let is_bundle = detail.item.kind == ItemKind::Bundle;
             actions = actions.child(ql_button(
                 "ql-act-open",
                 if is_bundle {
@@ -790,7 +1157,23 @@ impl QuickLookModal {
                 }),
             ));
         }
-        if let Some(path) = reveal_path {
+        if is_bundle {
+            let b_title = title.clone();
+            let b_cat = category_label.clone();
+            actions = actions.child(ql_button(
+                "ql-act-browse-bundle",
+                strings.ql_browse_files,
+                false,
+                &t,
+                cx.listener(move |_, _, _, cx| {
+                    cx.emit(QuickLookEvent::BrowseBundle {
+                        item_id,
+                        bundle_title: b_title.clone(),
+                        category_label: b_cat.clone(),
+                    });
+                }),
+            ));
+        } else if let Some(path) = reveal_path {
             actions = actions.child(ql_button(
                 "ql-act-thunar",
                 strings.ql_btn_thunar,

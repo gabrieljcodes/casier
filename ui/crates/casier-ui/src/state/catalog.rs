@@ -1,13 +1,14 @@
 //! Catalog and Omni-Search state entity with debounce, `AbortHandle` cancellation,
 //! monotonic `request_gen: u64` race protection, cursor pagination, and keyboard selection.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
 use casier_protocol::{
-    FileEntry, Item, ItemKind, ItemStatus, ItemSummary, ListItemsQuery, ListItemsResponse,
-    ListView, SearchHit, SearchMatchSource, SearchQuery, SearchResponse, SimilarQuery,
+    BundleChildEntry, FileEntry, Item, ItemKind, ItemStatus, ItemSummary, ListItemsQuery,
+    ListItemsResponse, ListView, SearchHit, SearchMatchSource, SearchQuery, SearchResponse,
+    SimilarQuery,
 };
 use gpui::{Context, Task};
 use uuid::Uuid;
@@ -169,6 +170,7 @@ impl CatalogEntry {
 pub fn build_list_query(nav: &NavEntity, cursor: Option<String>) -> ListItemsQuery {
     let mut query = ListItemsQuery {
         exclude_sidecars: Some(true),
+        sort: Some(nav.sort_order),
         limit: Some(PAGE_LIMIT),
         cursor,
         tag: nav.active_tag.clone(),
@@ -223,6 +225,7 @@ pub enum CatalogQueryKind {
 }
 
 /// GPUI entity owning the active catalog items or Omni-Search hits, selection, and pagination.
+#[allow(clippy::struct_excessive_bools)]
 pub struct CatalogEntity {
     pub entries: Vec<CatalogEntry>,
     pub next_cursor: Option<String>,
@@ -233,8 +236,20 @@ pub struct CatalogEntity {
     pub loading_more: bool,
     pub error: Option<String>,
     pub selected_id: Option<Uuid>,
+    /// Multi-selection set (`Ctrl+Click`, `Shift+Click`, `Ctrl+A`).
+    pub selected_ids: BTreeSet<Uuid>,
+    selection_anchor: Option<Uuid>,
     pub query_kind: CatalogQueryKind,
     pub last_took_ms: Option<u64>,
+    /// Children listed inside the currently browsed bundle folder (`GET /v1/items/{id}/children`).
+    pub bundle_children: Vec<BundleChildEntry>,
+    pub bundle_loading: bool,
+    pub bundle_error: Option<String>,
+    pub selected_child_rel: Option<String>,
+    pub selected_child_rels: BTreeSet<String>,
+    bundle_child_anchor: Option<String>,
+    bundle_gen: u64,
+    bundle_op: Option<CancellableOp>,
     /// Deduplicated canonical item lookup by `BLAKE3` hash for the `Duplicatas` view (zero N+1).
     pub canonical_by_blake3: HashMap<String, ItemSummary>,
     blake3_in_flight: HashSet<String>,
@@ -263,8 +278,18 @@ impl CatalogEntity {
             loading_more: false,
             error: None,
             selected_id: None,
+            selected_ids: BTreeSet::new(),
+            selection_anchor: None,
             query_kind: CatalogQueryKind::Browse,
             last_took_ms: None,
+            bundle_children: Vec::new(),
+            bundle_loading: false,
+            bundle_error: None,
+            selected_child_rel: None,
+            selected_child_rels: BTreeSet::new(),
+            bundle_child_anchor: None,
+            bundle_gen: 0,
+            bundle_op: None,
             canonical_by_blake3: HashMap::new(),
             blake3_in_flight: HashSet::new(),
             blake3_ops: Vec::new(),
@@ -639,9 +664,254 @@ impl CatalogEntity {
         true
     }
 
-    /// Selects a specific item UUID.
+    /// Selects a single item UUID, clearing any multi-selection set.
     pub fn select_id(&mut self, id: Uuid) {
         self.selected_id = Some(id);
+        self.selected_ids.clear();
+        self.selection_anchor = Some(id);
+    }
+
+    /// Toggles `id` inside the multi-selection set (`Ctrl+Click`).
+    pub fn toggle_selected(&mut self, id: Uuid) {
+        // Promote existing single selection into the multi-select set on first Ctrl+Click.
+        if self.selected_ids.is_empty()
+            && let Some(prev) = self.selected_id
+        {
+            self.selected_ids.insert(prev);
+        }
+        if !self.selected_ids.remove(&id) {
+            self.selected_ids.insert(id);
+            self.selected_id = Some(id);
+            self.selection_anchor = Some(id);
+        } else if self.selected_id == Some(id) {
+            self.selected_id = self.selected_ids.iter().next().copied();
+        }
+    }
+
+    /// Selects a contiguous range from `selection_anchor` (or `selected_id`) to `target_id` (`Shift+Click`).
+    pub fn select_range_to(&mut self, target_id: Uuid) {
+        let Some(end_idx) = self.entries.iter().position(|e| e.item.id == target_id) else {
+            return;
+        };
+        let start_idx = self
+            .selection_anchor
+            .or(self.selected_id)
+            .and_then(|aid| self.entries.iter().position(|e| e.item.id == aid))
+            .unwrap_or(end_idx);
+        let (lo, hi) = if start_idx <= end_idx {
+            (start_idx, end_idx)
+        } else {
+            (end_idx, start_idx)
+        };
+        self.selected_ids.clear();
+        for entry in &self.entries[lo..=hi] {
+            self.selected_ids.insert(entry.item.id);
+        }
+        self.selected_id = Some(target_id);
+        if self.selection_anchor.is_none() {
+            self.selection_anchor = Some(self.entries[start_idx].item.id);
+        }
+    }
+
+    /// Selects every currently loaded catalog entry (`Ctrl+A`).
+    pub fn select_all_loaded(&mut self) {
+        self.selected_ids.clear();
+        for entry in &self.entries {
+            self.selected_ids.insert(entry.item.id);
+        }
+        if self.selected_id.is_none() {
+            self.selected_id = self.entries.first().map(|e| e.item.id);
+        }
+    }
+
+    /// Clears the multi-selection set while leaving single focus untouched (or clearing both).
+    pub fn clear_multi_selection(&mut self) -> bool {
+        let had = !self.selected_ids.is_empty();
+        self.selected_ids.clear();
+        had
+    }
+
+    /// Returns whether `id` is currently selected (single focus or part of multi-selection).
+    #[must_use]
+    pub fn is_selected(&self, id: Uuid) -> bool {
+        self.selected_id == Some(id) || self.selected_ids.contains(&id)
+    }
+
+    /// Returns all effectively selected item IDs in visible catalog order.
+    #[must_use]
+    pub fn effective_selected_ids(&self) -> Vec<Uuid> {
+        if !self.selected_ids.is_empty() {
+            return self
+                .entries
+                .iter()
+                .filter(|e| self.selected_ids.contains(&e.item.id))
+                .map(|e| e.item.id)
+                .collect();
+        }
+        self.selected_id.into_iter().collect()
+    }
+
+    /// Loads children for a bundle directory (`GET /v1/items/{id}/children`) with generation race guard.
+    pub fn load_bundle_children(
+        &mut self,
+        item_id: Uuid,
+        subpath: String,
+        bridge: Option<&Arc<DaemonBridge>>,
+        cx: &mut Context<Self>,
+    ) {
+        self.bundle_gen = self.bundle_gen.saturating_add(1);
+        let req_gen = self.bundle_gen;
+        self.bundle_op = None;
+        self.bundle_loading = true;
+        self.bundle_error = None;
+        self.selected_child_rel = None;
+        self.selected_child_rels.clear();
+        self.bundle_child_anchor = None;
+        cx.notify();
+
+        let Some(bridge) = bridge else {
+            self.bundle_loading = false;
+            self.bundle_error = Some("casierd offline".to_owned());
+            cx.notify();
+            return;
+        };
+
+        let sub_opt = (!subpath.is_empty()).then_some(subpath);
+        let (op, rx) = bridge.fetch_bundle_children(item_id, sub_opt, false);
+        self.bundle_op = Some(op);
+        cx.spawn(async move |this, cx| {
+            let Ok(res) = rx.recv().await else {
+                return;
+            };
+            let _ = this.update(cx, |cat, cx| {
+                if cat.bundle_gen != req_gen {
+                    return;
+                }
+                cat.bundle_loading = false;
+                cat.bundle_op = None;
+                match res {
+                    Ok(resp) => {
+                        cat.bundle_error = None;
+                        cat.bundle_children = resp.children;
+                    }
+                    Err(err) => {
+                        cat.bundle_error = Some(err);
+                        cat.bundle_children.clear();
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Clears bundle drill-down state and aborts any in-flight `/children` fetch.
+    pub fn clear_bundle_children(&mut self) {
+        self.bundle_gen = self.bundle_gen.saturating_add(1);
+        self.bundle_op = None;
+        self.bundle_children.clear();
+        self.bundle_loading = false;
+        self.bundle_error = None;
+        self.selected_child_rel = None;
+        self.selected_child_rels.clear();
+        self.bundle_child_anchor = None;
+    }
+
+    /// Selects a single child entry inside the open bundle folder.
+    pub fn select_child_single(&mut self, rel: String) {
+        self.selected_child_rel = Some(rel.clone());
+        self.selected_child_rels.clear();
+        self.bundle_child_anchor = Some(rel);
+    }
+
+    /// Toggles a child entry in bundle multi-selection (`Ctrl+Click`).
+    pub fn toggle_child_selected(&mut self, rel: String) {
+        if self.selected_child_rels.is_empty()
+            && let Some(ref prev) = self.selected_child_rel
+        {
+            self.selected_child_rels.insert(prev.clone());
+        }
+        if !self.selected_child_rels.remove(&rel) {
+            self.selected_child_rels.insert(rel.clone());
+            self.selected_child_rel = Some(rel.clone());
+            self.bundle_child_anchor = Some(rel);
+        } else if self.selected_child_rel.as_deref() == Some(rel.as_str()) {
+            self.selected_child_rel = self.selected_child_rels.iter().next().cloned();
+        }
+    }
+
+    /// Selects a contiguous range of bundle children (`Shift+Click`).
+    pub fn select_child_range_to(&mut self, target_rel: &str) {
+        let Some(end_idx) = self
+            .bundle_children
+            .iter()
+            .position(|c| c.rel_path == target_rel)
+        else {
+            return;
+        };
+        let start_idx = self
+            .bundle_child_anchor
+            .as_deref()
+            .or(self.selected_child_rel.as_deref())
+            .and_then(|a| self.bundle_children.iter().position(|c| c.rel_path == a))
+            .unwrap_or(end_idx);
+        let (lo, hi) = if start_idx <= end_idx {
+            (start_idx, end_idx)
+        } else {
+            (end_idx, start_idx)
+        };
+        self.selected_child_rels.clear();
+        for ch in &self.bundle_children[lo..=hi] {
+            self.selected_child_rels.insert(ch.rel_path.clone());
+        }
+        self.selected_child_rel = Some(target_rel.to_owned());
+        if self.bundle_child_anchor.is_none() {
+            self.bundle_child_anchor = Some(self.bundle_children[start_idx].rel_path.clone());
+        }
+    }
+
+    /// Selects all visible children inside the currently open bundle folder (`Ctrl+A`).
+    pub fn select_all_children(&mut self) {
+        self.selected_child_rels.clear();
+        for ch in &self.bundle_children {
+            self.selected_child_rels.insert(ch.rel_path.clone());
+        }
+        if self.selected_child_rel.is_none() {
+            self.selected_child_rel = self.bundle_children.first().map(|c| c.rel_path.clone());
+        }
+    }
+
+    /// Clears bundle child multi-selection.
+    pub fn clear_child_multi_selection(&mut self) -> bool {
+        let had = !self.selected_child_rels.is_empty();
+        self.selected_child_rels.clear();
+        had
+    }
+
+    /// Returns whether `rel_path` is selected inside the current bundle folder.
+    #[must_use]
+    pub fn is_child_selected(&self, rel_path: &str) -> bool {
+        self.selected_child_rel.as_deref() == Some(rel_path)
+            || self.selected_child_rels.contains(rel_path)
+    }
+
+    /// Returns all effectively selected bundle child entries in visible order.
+    #[must_use]
+    pub fn effective_selected_children(&self) -> Vec<BundleChildEntry> {
+        if !self.selected_child_rels.is_empty() {
+            return self
+                .bundle_children
+                .iter()
+                .filter(|c| self.selected_child_rels.contains(&c.rel_path))
+                .cloned()
+                .collect();
+        }
+        self.selected_child_rel
+            .as_deref()
+            .and_then(|rel| self.bundle_children.iter().find(|c| c.rel_path == rel))
+            .cloned()
+            .into_iter()
+            .collect()
     }
 
     /// Moves selection by `delta` items (`-1` left, `+1` right, `-cols` up, `+cols` down).
@@ -672,12 +942,16 @@ impl CatalogEntity {
             }
         };
         self.selected_id = Some(self.entries[next_idx].item.id);
+        self.selected_ids.clear();
+        self.selection_anchor = self.selected_id;
         Some(next_idx)
     }
 
     fn reconcile_selection(&mut self, preserve_selection: bool) {
         if !preserve_selection {
             self.selected_id = None;
+            self.selected_ids.clear();
+            self.selection_anchor = None;
             return;
         }
         if let Some(sel) = self.selected_id
@@ -685,6 +959,8 @@ impl CatalogEntity {
         {
             self.selected_id = None;
         }
+        self.selected_ids
+            .retain(|id| self.entries.iter().any(|e| e.item.id == *id));
     }
 }
 

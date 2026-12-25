@@ -14,7 +14,7 @@ pub use catalog::{
 };
 pub use inspector::{InspectorAction, InspectorEntity};
 pub use nav::{
-    NavDestination, NavEntity, ReviewSubfilter, SimilarAnchor, SimilarSeed, ToastMessage,
-    ViewLayoutMode,
+    BundleBrowseState, MosaicDensity, NavDestination, NavEntity, ReviewSubfilter, SimilarAnchor,
+    SimilarSeed, ToastMessage, ViewLayoutMode,
 };
 pub use telemetry::{ConnectionState, GpuControlAction, TelemetryEntity};

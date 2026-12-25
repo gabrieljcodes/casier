@@ -240,6 +240,27 @@ impl<T: Clone> LruThumbStore<T> {
         before.saturating_sub(self.entries.len())
     }
 
+    /// Evicts all cached textures whose `thumb_key` starts with `prefix` (e.g. `"child:"` when
+    /// exiting a bundle drill-down folder), returning every `Ready` handle for `cx.drop_image`.
+    pub fn clear_prefix(&mut self, prefix: &str) -> Vec<T> {
+        self.in_flight.retain(|k| !k.thumb_key.starts_with(prefix));
+        self.viewport_pinned
+            .retain(|k| !k.thumb_key.starts_with(prefix));
+        let keys: Vec<ThumbCacheKey> = self
+            .entries
+            .keys()
+            .filter(|k| k.thumb_key.starts_with(prefix))
+            .cloned()
+            .collect();
+        let mut dropped = Vec::new();
+        for key in keys {
+            if let Some(StoredEntry::Ready { value, .. }) = self.entries.remove(&key) {
+                dropped.push(value);
+            }
+        }
+        dropped
+    }
+
     /// Evicts all cached textures (e.g. on view/search switch or window hide), returning every
     /// `Ready` handle for explicit GPU `drop_image` release.
     pub fn clear_all(&mut self) -> Vec<T> {
@@ -403,6 +424,83 @@ impl ThumbCacheEntity {
         .detach();
 
         ThumbLookup::Loading
+    }
+
+    /// Looks up a thumbnail for a bundle child file (`child:<rel_path>`) or schedules a
+    /// deduplicated background fetch+decode via `GET /v1/items/{id}/child-preview`.
+    pub fn lookup_or_request_bundle_child(
+        &mut self,
+        bundle_id: Uuid,
+        rel_path: &str,
+        max_edge: u32,
+        bridge: Option<&Arc<DaemonBridge>>,
+        cx: &mut Context<Self>,
+    ) -> ThumbLookup<Arc<RenderImage>> {
+        let key = ThumbCacheKey::new(bundle_id, format!("child:{rel_path}"));
+        let (lookup, should_fetch) = self.store.lookup_or_begin(&key);
+        if !should_fetch {
+            return lookup;
+        }
+
+        let Some(bridge) = bridge else {
+            self.store.finish_transient_error(&key);
+            return ThumbLookup::Missing;
+        };
+
+        let cache_gen = self.generation;
+        let (op, rx) = bridge.fetch_bundle_child_preview_decoded(
+            bundle_id,
+            rel_path.to_owned(),
+            max_edge,
+            true,
+        );
+        self.in_flight_ops.insert(key.clone(), op);
+
+        cx.spawn(async move |this, cx| {
+            let outcome = rx.recv().await;
+            let _ = this.update(cx, |cache, cx| {
+                cache.in_flight_ops.remove(&key);
+                if cache.generation != cache_gen {
+                    if let Ok(Ok(img)) = outcome {
+                        cache.drop_single(img, None, cx);
+                    }
+                    return;
+                }
+                match outcome {
+                    Ok(Ok(img)) => {
+                        let evicted = cache.store.finish_ready(key, img);
+                        cache.drop_all(evicted, None, cx);
+                        cx.notify();
+                    }
+                    Ok(Err(ThumbFetchError::NotFound)) => {
+                        cache.store.finish_missing(key);
+                        cx.notify();
+                    }
+                    Ok(Err(ThumbFetchError::Transient(_))) | Err(_) => {
+                        cache.store.finish_transient_error(&key);
+                    }
+                }
+            });
+        })
+        .detach();
+
+        ThumbLookup::Loading
+    }
+
+    /// Releases all cached bundle-child textures (`"child:"`) via `cx.drop_image(...)` and
+    /// aborts in-flight child preview decodes when leaving a bundle folder or closing filmstrip.
+    pub fn clear_bundle_children(
+        &mut self,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        self.in_flight_ops
+            .retain(|k, _| !k.thumb_key.starts_with("child:"));
+        let evicted = self.store.clear_prefix("child:");
+        if !evicted.is_empty() {
+            self.drop_all(evicted, window, cx);
+            cx.notify();
+        }
     }
 
     /// Releases all cached GPU textures via `cx.drop_image(...)` and aborts in-flight decodes.

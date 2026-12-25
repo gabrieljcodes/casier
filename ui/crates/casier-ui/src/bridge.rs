@@ -17,18 +17,19 @@ use std::time::Duration;
 
 use casier_client::{CasierClient, ClientError};
 use casier_protocol::{
-    ConfigResponse, GpuActionResponse, GpuTelemetry, InboxRequest, InboxResponse, IngestRequest,
-    IngestResponse, ItemDetail, ListItemsQuery, ListItemsResponse, MetaResponse, MoveRequest,
-    MoveResponse, PatchConfigRequest, PinResponse, SearchQuery, SearchResponse, SimilarFileRequest,
-    SimilarQuery, SseEvent, StatusResponse, TestProfileRequest, TestProfileResponse,
-    TranscribeResponse, UndoRequest, UndoResponse, UpsertProfileRequest,
+    BundleChildrenResponse, ConfigResponse, GpuActionResponse, GpuTelemetry, InboxRequest,
+    InboxResponse, IngestRequest, IngestResponse, ItemDetail, ListItemsQuery, ListItemsResponse,
+    MetaResponse, MoveRequest, MoveResponse, PatchConfigRequest, PinResponse, SearchQuery,
+    SearchResponse, SimilarFileRequest, SimilarQuery, SseEvent, StatusResponse, TestProfileRequest,
+    TestProfileResponse, TranscribeResponse, UndoRequest, UndoResponse, UpsertProfileRequest,
 };
 use gpui::RenderImage;
 use tokio::sync::{Notify, Semaphore, watch};
 use uuid::Uuid;
 
 use crate::desktop::{
-    FileOpener, FileRevealer, OpenOutcome, RevealOutcome, XdgFileOpener, ZbusFileRevealer,
+    FileOpener, FileRevealer, OpenOutcome, RevealOutcome, UriClipboard, UriCopyOutcome,
+    WlCopyUriClipboard, XdgFileOpener, ZbusFileRevealer,
 };
 use crate::state::ConnectionState;
 use crate::thumbs::{decode_webp_preview_uncropped, decode_webp_to_render_image};
@@ -114,6 +115,7 @@ pub struct DaemonBridge {
     client: CasierClient,
     revealer: Arc<dyn FileRevealer>,
     opener: Arc<dyn FileOpener>,
+    uri_clipboard: Arc<dyn UriClipboard>,
     runtime: Option<tokio::runtime::Runtime>,
     shutdown_tx: watch::Sender<bool>,
     reconnect_notify: Arc<Notify>,
@@ -147,6 +149,22 @@ impl DaemonBridge {
         socket_path: impl Into<PathBuf>,
         revealer: Arc<dyn FileRevealer>,
         opener: Arc<dyn FileOpener>,
+    ) -> (Self, BridgeReceivers) {
+        Self::start_with_desktop_full(
+            socket_path,
+            revealer,
+            opener,
+            Arc::new(WlCopyUriClipboard),
+        )
+    }
+
+    /// Starts [`DaemonBridge`] with custom [`FileRevealer`], [`FileOpener`], and [`UriClipboard`].
+    #[must_use]
+    pub fn start_with_desktop_full(
+        socket_path: impl Into<PathBuf>,
+        revealer: Arc<dyn FileRevealer>,
+        opener: Arc<dyn FileOpener>,
+        uri_clipboard: Arc<dyn UriClipboard>,
     ) -> (Self, BridgeReceivers) {
         let socket_path = socket_path.into();
         let client = CasierClient::new(&socket_path);
@@ -182,6 +200,7 @@ impl DaemonBridge {
             client,
             revealer,
             opener,
+            uri_clipboard,
             runtime: Some(runtime),
             shutdown_tx,
             reconnect_notify,
@@ -411,6 +430,145 @@ impl DaemonBridge {
             };
             let decoded = tokio::task::spawn_blocking(move || {
                 decode_webp_preview_uncropped(&bytes, max_edge)
+            })
+            .await;
+            let res = match decoded {
+                Ok(Ok(img)) => Ok(img),
+                Ok(Err(err)) => Err(ThumbFetchError::Transient(err)),
+                Err(join_err) => Err(ThumbFetchError::Transient(join_err.to_string())),
+            };
+            let _ = tx.send(res).await;
+        });
+        (
+            CancellableOp {
+                abort: handle.abort_handle(),
+            },
+            rx,
+        )
+    }
+
+    /// Copies one or more local filesystem paths to the Wayland clipboard as `text/uri-list`
+    /// via the configured [`UriClipboard`] (non-blocking `wl-copy` in production).
+    #[must_use]
+    pub fn copy_files_uri_list(
+        &self,
+        paths: Vec<PathBuf>,
+    ) -> async_channel::Receiver<Result<UriCopyOutcome, String>> {
+        let (tx, rx) = async_channel::bounded(1);
+        let Some(ref rt) = self.runtime else {
+            let _ = tx.try_send(Err("daemon bridge stopped".to_owned()));
+            return rx;
+        };
+        let clip = self.uri_clipboard.clone();
+        rt.spawn(async move {
+            let res = clip.copy_files(paths).await;
+            let _ = tx.send(res).await;
+        });
+        rx
+    }
+
+    /// Executes an abortable `GET /v1/items/{id}/children` fetch for bundle drill-down or filmstrip.
+    #[must_use]
+    pub fn fetch_bundle_children(
+        &self,
+        item_id: Uuid,
+        subpath: Option<String>,
+        recursive_images: bool,
+    ) -> (
+        CancellableOp,
+        async_channel::Receiver<Result<BundleChildrenResponse, String>>,
+    ) {
+        let (tx, rx) = async_channel::bounded(1);
+        let Some(ref rt) = self.runtime else {
+            let _ = tx.try_send(Err("daemon bridge stopped".to_owned()));
+            let dummy = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .expect("dummy rt")
+                .spawn(async {});
+            return (
+                CancellableOp {
+                    abort: dummy.abort_handle(),
+                },
+                rx,
+            );
+        };
+        let client = self.client.clone();
+        let handle = rt.spawn(async move {
+            let res = client
+                .bundle_children(item_id, subpath.as_deref(), recursive_images)
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.send(res).await;
+        });
+        (
+            CancellableOp {
+                abort: handle.abort_handle(),
+            },
+            rx,
+        )
+    }
+
+    /// Fetches and decodes a `.webp` preview for a specific child file inside a bundle off the UI thread.
+    #[must_use]
+    pub fn fetch_bundle_child_preview_decoded(
+        &self,
+        item_id: Uuid,
+        rel_path: String,
+        max_edge: u32,
+        cropped: bool,
+    ) -> (
+        CancellableOp,
+        async_channel::Receiver<Result<Arc<RenderImage>, ThumbFetchError>>,
+    ) {
+        let (tx, rx) = async_channel::bounded(1);
+        let Some(ref rt) = self.runtime else {
+            let _ = tx.try_send(Err(ThumbFetchError::Transient(
+                "daemon bridge stopped".to_owned(),
+            )));
+            let dummy = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .expect("dummy rt")
+                .spawn(async {});
+            return (
+                CancellableOp {
+                    abort: dummy.abort_handle(),
+                },
+                rx,
+            );
+        };
+        let client = self.client.clone();
+        let sem = self.thumb_decode_sem.clone();
+        let handle = rt.spawn(async move {
+            let Ok(_permit) = sem.acquire_owned().await else {
+                let _ = tx
+                    .send(Err(ThumbFetchError::Transient(
+                        "preview decode semaphore closed".to_owned(),
+                    )))
+                    .await;
+                return;
+            };
+            let bytes = match client
+                .bundle_child_preview_bytes(item_id, &rel_path, Some(max_edge))
+                .await
+            {
+                Ok(b) => b,
+                Err(ClientError::Api { status, .. }) if status.as_u16() == 404 => {
+                    let _ = tx.send(Err(ThumbFetchError::NotFound)).await;
+                    return;
+                }
+                Err(err) => {
+                    let _ = tx
+                        .send(Err(ThumbFetchError::Transient(err.to_string())))
+                        .await;
+                    return;
+                }
+            };
+            let decoded = tokio::task::spawn_blocking(move || {
+                if cropped {
+                    decode_webp_to_render_image(&bytes, max_edge)
+                } else {
+                    decode_webp_preview_uncropped(&bytes, max_edge)
+                }
             })
             .await;
             let res = match decoded {

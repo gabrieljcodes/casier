@@ -485,6 +485,153 @@ impl FileOpener for MockFileOpener {
     }
 }
 
+/// Formats one or more local filesystem paths as an RFC 2483 `text/uri-list` payload (`\r\n`).
+#[must_use]
+pub fn paths_to_uri_list(paths: &[PathBuf]) -> Option<String> {
+    let mut lines = Vec::with_capacity(paths.len());
+    for p in paths {
+        if let Ok(uri) = path_to_file_uri(p) {
+            lines.push(uri);
+        }
+    }
+    if lines.is_empty() {
+        None
+    } else {
+        let mut payload = lines.join("\r\n");
+        payload.push_str("\r\n");
+        Some(payload)
+    }
+}
+
+/// Outcome of copying real files to the Wayland clipboard as `text/uri-list`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UriCopyOutcome {
+    /// `wl-copy --type text/uri-list` accepted the URI list cleanly.
+    Copied { count: usize },
+    /// `wl-copy` was unavailable (caller may fall back to plain GPUI text clipboard).
+    Unavailable { reason: String },
+}
+
+/// Boxed future returned by [`UriClipboard::copy_files`].
+pub type UriCopyFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<UriCopyOutcome, String>> + Send + 'a>>;
+
+/// Mockable Wayland `text/uri-list` file clipboard abstraction (`Ctrl+C`).
+pub trait UriClipboard: Send + Sync {
+    /// Copies `paths` as a real `text/uri-list` clipboard entry so browsers/Discord/Thunar accept `Ctrl+V`.
+    fn copy_files(&self, paths: Vec<PathBuf>) -> UriCopyFuture<'_>;
+}
+
+/// Production [`UriClipboard`] invoking non-blocking `wl-copy --type text/uri-list`.
+///
+/// Spawns `wl-copy`, writes the RFC 2483 `file://` URI list into its stdin, and closes stdin
+/// without waiting for `wl-copy` to exit (since `wl-copy` stays resident in the background to
+/// serve Wayland paste requests until another app owns the selection).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct WlCopyUriClipboard;
+
+impl UriClipboard for WlCopyUriClipboard {
+    fn copy_files(&self, paths: Vec<PathBuf>) -> UriCopyFuture<'_> {
+        Box::pin(async move {
+            let count = paths.len();
+            let Some(uri_list) = paths_to_uri_list(&paths) else {
+                return Err("no valid local paths to copy".to_owned());
+            };
+            tokio::task::spawn_blocking(move || {
+                use std::io::Write;
+                let mut child = match std::process::Command::new("wl-copy")
+                    .args(["--type", "text/uri-list"])
+                    .stdin(std::process::Stdio::piped())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn()
+                {
+                    Ok(c) => c,
+                    Err(err) => {
+                        tracing::warn!(error = %err, "wl-copy unavailable; falling back");
+                        return Ok(UriCopyOutcome::Unavailable {
+                            reason: format!("wl-copy unavailable: {err}"),
+                        });
+                    }
+                };
+                if let Some(mut stdin) = child.stdin.take()
+                    && let Err(err) = stdin.write_all(uri_list.as_bytes())
+                {
+                    return Err(format!("failed writing uri-list to wl-copy: {err}"));
+                }
+                // Intentionally do NOT wait() on wl-copy: Wayland clipboard daemonizes / serves
+                // paste requests in the background until selection ownership changes.
+                Ok(UriCopyOutcome::Copied { count })
+            })
+            .await
+            .map_err(|err| format!("wl-copy task panicked: {err}"))?
+        })
+    }
+}
+
+/// Deterministic offline [`UriClipboard`] for unit and headless UI tests.
+#[derive(Debug, Clone)]
+pub struct MockUriClipboard {
+    available: Arc<AtomicBool>,
+    copied: Arc<Mutex<Vec<Vec<PathBuf>>>>,
+}
+
+impl Default for MockUriClipboard {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MockUriClipboard {
+    /// Creates an available mock URI clipboard recording every copied batch.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            available: Arc::new(AtomicBool::new(true)),
+            copied: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    /// Creates a mock URI clipboard simulating missing `wl-copy`.
+    #[must_use]
+    pub fn unavailable() -> Self {
+        Self {
+            available: Arc::new(AtomicBool::new(false)),
+            copied: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    /// Returns all recorded batches copied via [`UriClipboard::copy_files`].
+    #[must_use]
+    pub fn copied(&self) -> Vec<Vec<PathBuf>> {
+        self.copied
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+}
+
+impl UriClipboard for MockUriClipboard {
+    fn copy_files(&self, paths: Vec<PathBuf>) -> UriCopyFuture<'_> {
+        Box::pin(async move {
+            if paths.is_empty() {
+                return Err("empty paths".to_owned());
+            }
+            if !self.available.load(Ordering::SeqCst) {
+                return Ok(UriCopyOutcome::Unavailable {
+                    reason: "wl-copy unavailable in test".to_owned(),
+                });
+            }
+            let count = paths.len();
+            self.copied
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(paths);
+            Ok(UriCopyOutcome::Copied { count })
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

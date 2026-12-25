@@ -13,7 +13,8 @@ pub use capture_modal::{
 };
 pub use gpu_popover::{GpuPillEvent, GpuPillView};
 pub use item_card::{
-    CARD_HEIGHT, CardCallbacks, LIST_ROW_HEIGHT, format_bytes, render_item_card,
+    BundleChildCallbacks, CARD_HEIGHT, CardCallbacks, DragPathsPayload, LIST_ROW_HEIGHT,
+    format_bytes, render_bundle_child_card, render_bundle_child_list_row, render_item_card,
     render_item_list_row,
 };
 pub use move_picker::{

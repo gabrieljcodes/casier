@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use casier_protocol::{ItemDetail, SseEvent, UndoRequest};
+use casier_protocol::{ItemDetail, ItemSort, MoveRequest, SseEvent, UndoRequest};
 use gpui::{
     App, ClipboardItem, Context, Entity, ExternalPaths, FocusHandle, Focusable, KeyBinding,
     StyleRefinement, Subscription, Task, Window, actions, div, prelude::*, px,
@@ -25,14 +25,14 @@ use crate::components::{
     TextInputEvent, infer_extension, register_text_input_keybindings,
 };
 use crate::desktop::{
-    DropPlan, OpenOutcome, RevealOutcome, classify_grid_drop, classify_search_drop,
-    select_clipboard_value, select_reveal_path,
+    DropPlan, OpenOutcome, RevealOutcome, UriCopyOutcome, classify_grid_drop, classify_search_drop,
+    paths_to_uri_list, select_clipboard_value, select_reveal_path,
 };
 use crate::i18n;
 use crate::single_instance::InstanceCommand;
 use crate::state::{
-    CatalogEntity, CatalogQueryKind, InspectorAction, InspectorEntity, NavDestination, NavEntity,
-    ReviewSubfilter, SimilarAnchor, TelemetryEntity, ToastMessage,
+    BundleBrowseState, CatalogEntity, CatalogQueryKind, InspectorAction, InspectorEntity,
+    NavDestination, NavEntity, ReviewSubfilter, SimilarAnchor, TelemetryEntity, ToastMessage,
 };
 use crate::theme::{FONT_MONO, FONT_SANS, Theme, font_size, layout};
 use crate::thumbs::{DEFAULT_THUMB_LRU_CAPACITY, ThumbCacheEntity};
@@ -62,6 +62,9 @@ actions!(
         FindSimilar,
         RevealInFileManager,
         CopySelectedItem,
+        CopyRealFiles,
+        SelectAllItems,
+        BundleStepUp,
         DismissOverlay,
         GridUp,
         GridDown,
@@ -90,6 +93,9 @@ pub fn register_shell_keybindings(cx: &mut App) {
         KeyBinding::new("s", FindSimilar, Some(SHELL_NON_INPUT_CONTEXT)),
         KeyBinding::new("o", RevealInFileManager, Some(SHELL_NON_INPUT_CONTEXT)),
         KeyBinding::new("ctrl-shift-c", CopySelectedItem, Some(SHELL_NON_INPUT_CONTEXT)),
+        KeyBinding::new("ctrl-c", CopyRealFiles, Some(SHELL_NON_INPUT_CONTEXT)),
+        KeyBinding::new("ctrl-a", SelectAllItems, Some(SHELL_NON_INPUT_CONTEXT)),
+        KeyBinding::new("backspace", BundleStepUp, Some(SHELL_NON_INPUT_CONTEXT)),
         KeyBinding::new("escape", DismissOverlay, Some(SHELL_KEY_CONTEXT)),
         KeyBinding::new("up", GridUp, Some(SHELL_NON_INPUT_CONTEXT)),
         KeyBinding::new("down", GridDown, Some(SHELL_NON_INPUT_CONTEXT)),
@@ -136,6 +142,7 @@ pub struct CasierShell {
     inactive_evict_task: Option<Task<()>>,
     pending_capture_clear: bool,
     pending_refocus_shell: bool,
+    pending_batch_move_ids: Vec<Uuid>,
     subs: Vec<Subscription>,
     render_counter: Option<Arc<AtomicUsize>>,
 }
@@ -153,6 +160,7 @@ struct NavQueryKey {
     active_tag: Option<String>,
     search_mode: casier_protocol::SearchMode,
     similar_source: Option<SimilarAnchor>,
+    sort_order: ItemSort,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -362,7 +370,7 @@ impl CasierShell {
             }
             iv
         });
-        let quick_look = cx.new(|_| QuickLookModal::new(nav.clone(), bridge.clone()));
+        let quick_look = cx.new(|_| QuickLookModal::new(nav.clone(), thumbs.clone(), bridge.clone()));
         let settings_modal = cx.new(|cx| SettingsModal::new(bridge.clone(), cx));
         let move_picker = cx.new(|cx| MovePicker::new(nav.clone(), bridge.clone(), cx));
         let capture_modal = cx.new(|cx| CaptureModal::new(bridge.clone(), cx));
@@ -411,10 +419,12 @@ impl CasierShell {
                 active_tag: st.active_tag.clone(),
                 search_mode: st.search_mode,
                 similar_source: st.similar_source.clone(),
+                sort_order: st.sort_order,
             }
         };
+        let mut last_browse_bundle: Option<BundleBrowseState> = nav.read(cx).browse_bundle.clone();
         subs.push(cx.observe(&nav, move |this, nav_entity, cx| {
-            let (next_chrome, next_key) = {
+            let (next_chrome, next_key, next_bundle) = {
                 let st = nav_entity.read(cx);
                 (
                     ShellChromeKey {
@@ -431,9 +441,29 @@ impl CasierShell {
                         active_tag: st.active_tag.clone(),
                         search_mode: st.search_mode,
                         similar_source: st.similar_source.clone(),
+                        sort_order: st.sort_order,
                     },
+                    st.browse_bundle.clone(),
                 )
             };
+            if next_bundle != last_browse_bundle {
+                let exited = last_browse_bundle.is_some() && next_bundle.is_none();
+                last_browse_bundle.clone_from(&next_bundle);
+                if let Some(b) = next_bundle {
+                    let bridge_ref = this.bridge.clone();
+                    this.catalog.update(cx, |cat, cx| {
+                        cat.load_bundle_children(b.item_id, b.subpath, bridge_ref.as_ref(), cx);
+                    });
+                } else if exited {
+                    this.catalog.update(cx, |cat, cx| {
+                        cat.clear_bundle_children();
+                        cx.notify();
+                    });
+                    // Explicitly drop every bundle-child GPU texture when exiting the folder.
+                    this.thumbs
+                        .update(cx, |cache, cx| cache.clear_bundle_children(None, cx));
+                }
+            }
             if next_key != last_query_key {
                 let scope_changed = next_key.destination != last_query_key.destination
                     || next_key.similar_source != last_query_key.similar_source
@@ -512,7 +542,7 @@ impl CasierShell {
             }),
         );
 
-        // Wire GridView events (selection, Quick Look double-click, tags, duplicates, Similar exit, inline inbox).
+        // Wire GridView events (selection, Quick Look, bundle drill-down, context menu, multi-select).
         subs.push(
             cx.subscribe(&grid, |this, _grid, event: &GridViewEvent, cx| match event {
                 GridViewEvent::ItemSelected(id) => {
@@ -527,11 +557,59 @@ impl CasierShell {
                 GridViewEvent::OpenQuickLook(id) => {
                     this.open_quick_look_for(*id, None, cx);
                 }
+                GridViewEvent::BrowseBundle {
+                    item_id,
+                    bundle_title,
+                    category_label,
+                } => {
+                    this.nav.update(cx, |nav, cx| {
+                        nav.enter_bundle(*item_id, bundle_title.clone(), category_label.clone());
+                        cx.notify();
+                    });
+                }
+                GridViewEvent::OpenBundleChildQuickLook {
+                    bundle_id,
+                    target_rel,
+                } => {
+                    this.open_bundle_child_quick_look(*bundle_id, target_rel.clone(), None, cx);
+                }
+                GridViewEvent::OpenExternal(target) => {
+                    this.trigger_open_external(target.clone(), cx);
+                }
+                GridViewEvent::CopyFiles(paths) => {
+                    this.trigger_copy_real_files(paths.clone(), cx);
+                }
+                GridViewEvent::OpenMovePicker(ids) => {
+                    if let Some((&first, rest)) = ids.split_first() {
+                        this.pending_batch_move_ids = rest.to_vec();
+                        this.open_move_picker_for(first, None, cx);
+                    }
+                }
+                GridViewEvent::TogglePinItems { ids, next_pinned } => {
+                    if ids.len() == 1 {
+                        this.trigger_toggle_pin(ids[0], *next_pinned, cx);
+                    } else {
+                        this.trigger_batch_pin(ids.clone(), *next_pinned, cx);
+                    }
+                }
+                GridViewEvent::FindSimilar { item_id, title } => {
+                    this.nav.update(cx, |nav, cx| {
+                        nav.enter_similar(*item_id, title.clone());
+                        cx.notify();
+                    });
+                }
                 GridViewEvent::TagClicked(tag) => {
                     this.nav.update(cx, |nav, cx| {
                         nav.toggle_tag_filter(tag);
                         cx.notify();
                     });
+                }
+                GridViewEvent::UndoItems(ids) => {
+                    if ids.len() == 1 {
+                        this.trigger_undo(Some(ids[0]), cx);
+                    } else {
+                        this.trigger_batch_undo(ids.clone(), cx);
+                    }
                 }
                 GridViewEvent::UndoItem(id) => {
                     this.trigger_undo(Some(*id), cx);
@@ -545,6 +623,13 @@ impl CasierShell {
                 GridViewEvent::ExitSimilar => {
                     this.nav.update(cx, |nav, cx| {
                         if nav.exit_similar() {
+                            cx.notify();
+                        }
+                    });
+                }
+                GridViewEvent::ExitBundle => {
+                    this.nav.update(cx, |nav, cx| {
+                        if nav.exit_bundle() {
                             cx.notify();
                         }
                     });
@@ -652,6 +737,17 @@ impl CasierShell {
                         cx.notify();
                     });
                 }
+                QuickLookEvent::BrowseBundle {
+                    item_id,
+                    bundle_title,
+                    category_label,
+                } => {
+                    this.close_quick_look(None, cx);
+                    this.nav.update(cx, |nav, cx| {
+                        nav.enter_bundle(*item_id, bundle_title.clone(), category_label.clone());
+                        cx.notify();
+                    });
+                }
             },
         ));
 
@@ -671,16 +767,30 @@ impl CasierShell {
                         insp.set_detail_direct((**item).clone());
                         cx.notify();
                     });
-                    this.show_toast(true, format!("Movido para {category_folder}"), cx);
-                    if let Some(ref bridge) = this.bridge {
-                        bridge.trigger_rehydrate();
+                    let remaining = std::mem::take(&mut this.pending_batch_move_ids);
+                    if !remaining.is_empty()
+                        && let Some(cat_slug) = item.item.category_slug.clone()
+                    {
+                        this.trigger_batch_move_remaining(
+                            remaining,
+                            cat_slug,
+                            category_folder.clone(),
+                            cx,
+                        );
+                    } else {
+                        this.show_toast(true, format!("Moved to {category_folder}"), cx);
+                        if let Some(ref bridge) = this.bridge {
+                            bridge.trigger_rehydrate();
+                        }
+                        this.trigger_catalog_reload(false, true, cx);
                     }
-                    this.trigger_catalog_reload(false, true, cx);
                 }
                 MovePickerEvent::EscapePressed => {
+                    this.pending_batch_move_ids.clear();
                     this.dismiss_top_overlay(None, cx);
                 }
                 MovePickerEvent::Cancelled => {
+                    this.pending_batch_move_ids.clear();
                     this.close_move_picker(cx);
                 }
             },
@@ -796,6 +906,7 @@ impl CasierShell {
             inactive_evict_task: None,
             pending_capture_clear: false,
             pending_refocus_shell: false,
+            pending_batch_move_ids: Vec::new(),
             subs,
             render_counter: counters.map(|c| c.root_renders),
         }
@@ -1203,12 +1314,217 @@ impl CasierShell {
         }
     }
 
-    fn step_quick_look(
+    fn open_bundle_child_quick_look(
         &mut self,
-        delta: isize,
+        bundle_id: Uuid,
+        target_rel: String,
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
+        let cached_detail = self.inspector_state.read(cx).detail.clone();
+        let siblings: Vec<casier_protocol::BundleChildEntry> = self
+            .catalog
+            .read(cx)
+            .bundle_children
+            .iter()
+            .filter(|c| !c.is_dir && c.kind == casier_protocol::BundleChildKind::Image)
+            .cloned()
+            .collect();
+        let filmstrip = if siblings.iter().any(|c| c.rel_path == target_rel) {
+            siblings
+        } else {
+            self.catalog
+                .read(cx)
+                .bundle_children
+                .iter()
+                .find(|c| c.rel_path == target_rel)
+                .cloned()
+                .into_iter()
+                .collect()
+        };
+        self.quick_look.update(cx, |ql, cx| {
+            ql.open_bundle_child(bundle_id, cached_detail, filmstrip, target_rel, window, cx);
+        });
+        self.nav.update(cx, |nav, cx| {
+            nav.open_quick_look(bundle_id);
+            cx.notify();
+        });
+    }
+
+    fn trigger_copy_real_files(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        if paths.is_empty() {
+            return;
+        }
+        let fallback_text = paths_to_uri_list(&paths).unwrap_or_default();
+        let Some(bridge) = self.bridge.clone() else {
+            if !fallback_text.is_empty() {
+                cx.write_to_clipboard(ClipboardItem::new_string(fallback_text));
+                let s = i18n::strings(self.nav.read(cx).locale);
+                self.show_toast(
+                    true,
+                    format!(
+                        "{} {} {}",
+                        s.toast_copied_files_prefix,
+                        paths.len(),
+                        s.toast_copied_files_suffix
+                    ),
+                    cx,
+                );
+            }
+            return;
+        };
+
+        let rx = bridge.copy_files_uri_list(paths);
+        cx.spawn(async move |this, cx| {
+            let outcome = rx.recv().await.unwrap_or(Err("clipboard channel closed".to_owned()));
+            let _ = this.update(cx, |shell, cx| {
+                let s = i18n::strings(shell.nav.read(cx).locale);
+                match outcome {
+                    Ok(UriCopyOutcome::Copied { count }) => {
+                        shell.show_toast(
+                            true,
+                            format!(
+                                "{} {count} {}",
+                                s.toast_copied_files_prefix, s.toast_copied_files_suffix
+                            ),
+                            cx,
+                        );
+                    }
+                    Ok(UriCopyOutcome::Unavailable { .. }) => {
+                        if !fallback_text.is_empty() {
+                            cx.write_to_clipboard(ClipboardItem::new_string(fallback_text));
+                            shell.show_toast(
+                                true,
+                                format!(
+                                    "{} {}",
+                                    s.toast_copied_files_prefix, s.toast_copied_files_suffix
+                                ),
+                                cx,
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        shell.show_toast(false, err, cx);
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn trigger_batch_move_remaining(
+        &mut self,
+        remaining: Vec<Uuid>,
+        category_slug: String,
+        category_folder: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(bridge) = self.bridge.clone() else {
+            return;
+        };
+        let total = remaining.len() + 1;
+        cx.spawn(async move |this, cx| {
+            let mut ok_count = 1_usize;
+            for id in remaining {
+                let req = MoveRequest {
+                    category_slug: category_slug.clone(),
+                    new_filename: None,
+                    reason: Some("ui_batch_move".to_owned()),
+                };
+                if let Ok(Ok(_)) = bridge.move_item(id, req).recv().await {
+                    ok_count += 1;
+                }
+            }
+            let _ = this.update(cx, |shell, cx| {
+                let s = i18n::strings(shell.nav.read(cx).locale);
+                shell.catalog.update(cx, |cat, cx| {
+                    cat.clear_multi_selection();
+                    cx.notify();
+                });
+                shell.show_toast(
+                    true,
+                    format!("{} {ok_count}/{total} → {category_folder}", s.toast_batch_moved_prefix),
+                    cx,
+                );
+                if let Some(ref b) = shell.bridge {
+                    b.trigger_rehydrate();
+                }
+                shell.trigger_catalog_reload(false, true, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn trigger_batch_pin(&mut self, ids: Vec<Uuid>, next_pinned: bool, cx: &mut Context<Self>) {
+        let Some(bridge) = self.bridge.clone() else {
+            return;
+        };
+        let total = ids.len();
+        cx.spawn(async move |this, cx| {
+            let mut ok_count = 0_usize;
+            for id in ids {
+                if let Ok(Ok(_)) = bridge.set_pin(id, next_pinned).recv().await {
+                    ok_count += 1;
+                }
+            }
+            let _ = this.update(cx, |shell, cx| {
+                let s = i18n::strings(shell.nav.read(cx).locale);
+                shell.show_toast(
+                    true,
+                    format!("{} {ok_count}/{total}", s.toast_batch_pinned_prefix),
+                    cx,
+                );
+                shell.trigger_catalog_reload(false, true, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn trigger_batch_undo(&mut self, ids: Vec<Uuid>, cx: &mut Context<Self>) {
+        let Some(bridge) = self.bridge.clone() else {
+            return;
+        };
+        let total = ids.len();
+        cx.spawn(async move |this, cx| {
+            let mut ok_count = 0_usize;
+            for id in ids {
+                let req = UndoRequest {
+                    batch_id: None,
+                    item_id: Some(id),
+                    last: false,
+                };
+                if let Ok(Ok(_)) = bridge.undo(req).recv().await {
+                    ok_count += 1;
+                }
+            }
+            let _ = this.update(cx, |shell, cx| {
+                let s = i18n::strings(shell.nav.read(cx).locale);
+                shell.show_toast(
+                    true,
+                    format!("{} {ok_count}/{total}", s.toast_batch_undone_prefix),
+                    cx,
+                );
+                if let Some(ref b) = shell.bridge {
+                    b.trigger_rehydrate();
+                }
+                shell.trigger_catalog_reload(false, true, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn step_quick_look(
+        &mut self,
+        delta: isize,
+        mut window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .quick_look
+            .update(cx, |ql, cx| ql.step_filmstrip(delta, window.as_deref_mut(), cx))
+        {
+            return;
+        }
         let next_id = self.catalog.update(cx, |cat, cx| {
             let _ = cat.move_selection(delta);
             cx.notify();
@@ -1227,12 +1543,14 @@ impl CasierShell {
 
     /// Deterministic `Esc` precedence chain:
     /// 1. Close `GpuPopover` (preserving `TextInput` focus)
-    /// 2. Close `SettingsModal`
-    /// 3. Close `MovePicker`
-    /// 4. Close `CaptureModal`
-    /// 5. Close `QuickLookModal` (explicit `drop_image`)
-    /// 6. Exit `Similares` mode
-    /// 7. Collapse `InspectorView`
+    /// 2. Close floating `GridView` right-click context menu
+    /// 3. Close `SettingsModal`
+    /// 4. Close `MovePicker`
+    /// 5. Close `CaptureModal`
+    /// 6. Close `QuickLookModal` (explicit `drop_image`)
+    /// 7. Clear multi-selection
+    /// 8. Exit `Similares` mode
+    /// 9. Collapse `InspectorView`
     pub fn dismiss_top_overlay(
         &mut self,
         window: Option<&mut Window>,
@@ -1242,7 +1560,11 @@ impl CasierShell {
         if self.gpu_pill.update(cx, GpuPillView::dismiss_popover) {
             return true;
         }
-        // Priority 2: SettingsModal
+        // Priority 2: Floating right-click context menu
+        if self.grid.update(cx, GridView::dismiss_context_menu) {
+            return true;
+        }
+        // Priority 3: SettingsModal
         let closed_settings = self.nav.update(cx, |nav, cx| {
             if nav.settings_open {
                 nav.settings_open = false;
@@ -1278,11 +1600,25 @@ impl CasierShell {
         if closed_capture {
             return true;
         }
-        // Priority 4: QuickLookModal (explicit VRAM drop_image)
+        // Priority 6: QuickLookModal (explicit VRAM drop_image)
         if self.close_quick_look(window, cx) {
             return true;
         }
-        // Priority 5: Similares mode
+        // Priority 7: Clear multi-selection
+        let cleared_sel = self.catalog.update(cx, |cat, cx| {
+            let a = cat.clear_multi_selection();
+            let b = cat.clear_child_multi_selection();
+            if a || b {
+                cx.notify();
+                true
+            } else {
+                false
+            }
+        });
+        if cleared_sel {
+            return true;
+        }
+        // Priority 8: Similares mode
         let exited_similar = self.nav.update(cx, |nav, cx| {
             if nav.exit_similar() {
                 cx.notify();
@@ -1653,6 +1989,21 @@ impl CasierShell {
             self.close_quick_look(Some(window), cx);
             return;
         }
+        if let Some(bundle) = self.nav.read(cx).browse_bundle.clone() {
+            let child_rel = {
+                let cat = self.catalog.read(cx);
+                cat.selected_child_rel.clone().or_else(|| {
+                    cat.bundle_children
+                        .iter()
+                        .find(|c| !c.is_dir)
+                        .map(|c| c.rel_path.clone())
+                })
+            };
+            if let Some(rel) = child_rel {
+                self.open_bundle_child_quick_look(bundle.item_id, rel, Some(window), cx);
+            }
+            return;
+        }
         let target_id = {
             let cat = self.catalog.read(cx);
             cat.selected_id
@@ -1669,22 +2020,41 @@ impl CasierShell {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.nav.read(cx).quick_look_item_id.is_none() {
+        if self.nav.read(cx).quick_look_item_id.is_some() {
+            let target = self.quick_look.read(cx).current_open_target().or_else(|| {
+                let id = self.nav.read(cx).quick_look_item_id?;
+                let cat = self.catalog.read(cx);
+                let entry = cat.entry_by_id(id)?;
+                entry
+                    .file
+                    .as_ref()
+                    .map(|f| f.current_path.clone())
+                    .or_else(|| entry.item.origin_url.clone())
+                    .or_else(|| entry.item.mirror_md_path.clone())
+            });
+            if let Some(t) = target {
+                self.trigger_open_external(t, cx);
+            }
             return;
         }
-        let target = self.quick_look.read(cx).current_open_target().or_else(|| {
-            let id = self.nav.read(cx).quick_look_item_id?;
-            let cat = self.catalog.read(cx);
-            let entry = cat.entry_by_id(id)?;
-            entry
-                .file
-                .as_ref()
-                .map(|f| f.current_path.clone())
-                .or_else(|| entry.item.origin_url.clone())
-                .or_else(|| entry.item.mirror_md_path.clone())
-        });
-        if let Some(t) = target {
-            self.trigger_open_external(t, cx);
+        // Outside Quick Look, Enter opens the selected bundle child in the default app (or drills into subfolder).
+        if self.nav.read(cx).browse_bundle.is_some() {
+            let selected = self
+                .catalog
+                .read(cx)
+                .effective_selected_children()
+                .into_iter()
+                .next();
+            if let Some(child) = selected {
+                if child.is_dir {
+                    self.nav.update(cx, |n, cx| {
+                        n.navigate_bundle_subpath(child.rel_path);
+                        cx.notify();
+                    });
+                } else {
+                    self.trigger_open_external(child.abs_path.to_string_lossy().into_owned(), cx);
+                }
+            }
         }
     }
 
@@ -1911,6 +2281,79 @@ impl CasierShell {
         }
     }
 
+    fn on_copy_real_files(
+        &mut self,
+        _: &CopyRealFiles,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let paths: Vec<PathBuf> = if self.nav.read(cx).browse_bundle.is_some() {
+            self.catalog
+                .read(cx)
+                .effective_selected_children()
+                .into_iter()
+                .map(|c| c.abs_path)
+                .collect()
+        } else {
+            let cat = self.catalog.read(cx);
+            cat.effective_selected_ids()
+                .into_iter()
+                .filter_map(|id| {
+                    cat.entry_by_id(id)
+                        .and_then(|e| e.file.as_ref())
+                        .map(|f| PathBuf::from(&f.current_path))
+                })
+                .collect()
+        };
+        if paths.is_empty() {
+            self.on_copy_selected_item(&CopySelectedItem, window, cx);
+        } else {
+            self.trigger_copy_real_files(paths, cx);
+        }
+    }
+
+    fn on_select_all_items(
+        &mut self,
+        _: &SelectAllItems,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.nav.read(cx).quick_look_item_id.is_some() {
+            return;
+        }
+        let in_bundle = self.nav.read(cx).browse_bundle.is_some();
+        self.catalog.update(cx, |cat, cx| {
+            if in_bundle {
+                cat.select_all_children();
+            } else {
+                cat.select_all_loaded();
+            }
+            cx.notify();
+        });
+    }
+
+    fn on_bundle_step_up(
+        &mut self,
+        _: &BundleStepUp,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.nav.read(cx).quick_look_item_id.is_some() {
+            return;
+        }
+        let exited = self.nav.update(cx, |n, cx| {
+            let (changed, exited) = n.step_up_bundle();
+            if changed {
+                cx.notify();
+            }
+            exited
+        });
+        if exited {
+            self.thumbs
+                .update(cx, |cache, cx| cache.clear_bundle_children(Some(window), cx));
+        }
+    }
+
     fn on_dismiss_overlay(
         &mut self,
         _: &DismissOverlay,
@@ -2012,6 +2455,9 @@ impl Render for CasierShell {
             .on_action(cx.listener(Self::on_find_similar))
             .on_action(cx.listener(Self::on_reveal_in_file_manager))
             .on_action(cx.listener(Self::on_copy_selected_item))
+            .on_action(cx.listener(Self::on_copy_real_files))
+            .on_action(cx.listener(Self::on_select_all_items))
+            .on_action(cx.listener(Self::on_bundle_step_up))
             .on_action(cx.listener(Self::on_dismiss_overlay))
             .on_action(cx.listener(Self::on_grid_up))
             .on_action(cx.listener(Self::on_grid_down))
@@ -3106,5 +3552,243 @@ mod tests {
         cx.simulate_keystrokes("escape");
         cx.run_until_parked();
         assert!(!nav.read_with(&cx, |n, _| n.inspector_open));
+    }
+
+    #[gpui::test]
+    #[allow(clippy::too_many_lines)]
+    fn explorer_multiselect_context_menu_bundle_drilldown_filmstrip_and_drop_image(
+        cx: &mut TestAppContext,
+    ) {
+        use casier_protocol::{BundleChildEntry, BundleChildKind};
+        use crate::desktop::paths_to_uri_list;
+        use crate::thumbs::{ThumbCacheKey, decode_webp_to_render_image};
+
+        let mut webp_buf = Vec::new();
+        {
+            let img = image::RgbaImage::from_pixel(16, 16, image::Rgba([245, 158, 11, 255]));
+            image::DynamicImage::ImageRgba8(img)
+                .write_to(
+                    &mut std::io::Cursor::new(&mut webp_buf),
+                    image::ImageFormat::WebP,
+                )
+                .unwrap();
+        }
+        let sample_img = decode_webp_to_render_image(&webp_buf, 64).unwrap();
+
+        let (shell, cx) = cx.add_window_view(|window, cx| {
+            register_shell_keybindings(cx);
+            let mut s = CasierShell::new_for_test(
+                PathBuf::from("/tmp/casier-explorer-test.sock"),
+                None,
+                ShellCounters::default(),
+                cx,
+            );
+            s.attach_window_lifecycle(window, cx);
+            s
+        });
+        cx.run_until_parked();
+
+        let (nav, catalog, grid, ql, thumbs) = shell.read_with(cx, |s, _| {
+            (
+                s.nav(),
+                s.catalog(),
+                s.grid.clone(),
+                s.quick_look.clone(),
+                s.thumbs(),
+            )
+        });
+
+        let entries = sample_entries();
+        let id0 = entries[0].item.id;
+        let id1 = entries[1].item.id;
+        catalog.update(cx, |cat, cx| {
+            let g = cat.bump_generation();
+            cat.apply_list_result(
+                g,
+                false,
+                Ok(ListItemsResponse {
+                    items: entries.clone(),
+                    next_cursor: None,
+                }),
+                false,
+            );
+            cx.notify();
+        });
+        cx.run_until_parked();
+
+        // 1) Multi-select: Ctrl+A selects all loaded, Esc clears multi-selection.
+        let shell_focus = shell.read_with(cx, Focusable::focus_handle);
+        cx.update(|window, app| window.focus(&shell_focus, app));
+        cx.run_until_parked();
+        cx.simulate_keystrokes("ctrl-a");
+        cx.run_until_parked();
+        assert_eq!(catalog.read_with(cx, |c, _| c.selected_ids.len()), 2);
+
+        // 2) Right-click context menu closes on Esc BEFORE clearing multi-selection.
+        grid.update(cx, |g, cx| {
+            g.open_context_menu_for_test(id0, gpui::point(px(120.0), px(120.0)), cx);
+        });
+        cx.run_until_parked();
+        assert!(grid.read_with(cx, |g, _| g.is_context_menu_open()));
+
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert!(!grid.read_with(cx, |g, _| g.is_context_menu_open()));
+        assert_eq!(catalog.read_with(cx, |c, _| c.selected_ids.len()), 2);
+
+        // Next Esc clears multi-selection.
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert!(catalog.read_with(cx, |c, _| c.selected_ids.is_empty()));
+
+        // Toggle & range selection helpers.
+        catalog.update(cx, |cat, cx| {
+            cat.select_id(id0);
+            cat.select_range_to(id1);
+            cx.notify();
+        });
+        assert_eq!(
+            catalog.read_with(cx, |c, _| c.effective_selected_ids()),
+            vec![id0, id1]
+        );
+
+        // 3) Bundle drill-down with breadcrumb + explicit cx.drop_image on exit via Backspace.
+        let thumb_drops = Arc::new(AtomicUsize::new(0));
+        let td = thumb_drops.clone();
+        thumbs.update(cx, |cache, _| {
+            *cache = std::mem::replace(cache, ThumbCacheEntity::new(32)).with_drop_hook(Arc::new(
+                move |_| {
+                    td.fetch_add(1, Ordering::SeqCst);
+                },
+            ));
+        });
+
+        let bundle_id = Uuid::now_v7();
+        nav.update(cx, |n, cx| {
+            n.enter_bundle(bundle_id, "ArtPack".to_owned(), "Art Packs".to_owned());
+            n.navigate_bundle_subpath("Sub".to_owned());
+            cx.notify();
+        });
+        thumbs.update(cx, |cache, cx| {
+            cache.insert_ready_for_test(
+                ThumbCacheKey::new(bundle_id, "child:Sub/01.png".to_owned()),
+                sample_img.clone(),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            nav.read_with(cx, |n, _| n.browse_bundle.as_ref().map(|b| b.subpath.clone())),
+            Some("Sub".to_owned())
+        );
+
+        // First Backspace steps up from Sub -> bundle root "".
+        cx.simulate_keystrokes("backspace");
+        cx.run_until_parked();
+        assert_eq!(
+            nav.read_with(cx, |n, _| n.browse_bundle.as_ref().map(|b| b.subpath.clone())),
+            Some(String::new())
+        );
+
+        // Second Backspace exits bundle and drops cached bundle-child GPU textures!
+        cx.simulate_keystrokes("backspace");
+        cx.run_until_parked();
+        assert!(nav.read_with(cx, |n, _| n.browse_bundle.is_none()));
+        assert!(
+            thumb_drops.load(Ordering::SeqCst) >= 1,
+            "exiting bundle drill-down must explicitly drop child textures via cx.drop_image"
+        );
+
+        // 4) Quick Look filmstrip gallery steps with arrows and drops high-res texture via drop_image.
+        let ql_drops = Arc::new(AtomicUsize::new(0));
+        let qd = ql_drops.clone();
+        ql.update(cx, |m, _| {
+            m.set_drop_hook(Arc::new(move |_| {
+                qd.fetch_add(1, Ordering::SeqCst);
+            }));
+        });
+        let bundle_detail = ItemDetail {
+            item: Item {
+                id: bundle_id,
+                kind: ItemKind::Bundle,
+                status: ItemStatus::Archived,
+                title: "ArtPack".to_owned(),
+                summary: "An anime pack.".to_owned(),
+                body_text: String::new(),
+                origin_url: None,
+                referrer_url: None,
+                origin_domain: None,
+                category_slug: Some("art-packs-collections".to_owned()),
+                ai_confidence: Some(0.95),
+                pinned: false,
+                mirror_md_path: None,
+                transcript_source: None,
+                transcript_lang: None,
+                metadata_json: serde_json::json!({}),
+                created_at: 100,
+                updated_at: 100,
+            },
+            file: None,
+            event: None,
+            tags: Vec::new(),
+            vectors: Vec::new(),
+            relations: Vec::new(),
+            ledger_ops: Vec::new(),
+            sidecars: Vec::new(),
+            transcript_source: None,
+            transcript_lang: None,
+            bundle_file_count: Some(2),
+            bundle_total_bytes: Some(2048),
+            bundle_archetype: Some(casier_protocol::BundleArchetype::MediaPack),
+            vlm_job_status: None,
+        };
+        let filmstrip = vec![
+            BundleChildEntry {
+                name: "01.png".to_owned(),
+                rel_path: "01.png".to_owned(),
+                abs_path: PathBuf::from("/tmp/pack/01.png"),
+                is_dir: false,
+                size_bytes: 1024,
+                ext: Some("png".to_owned()),
+                kind: BundleChildKind::Image,
+            },
+            BundleChildEntry {
+                name: "02.png".to_owned(),
+                rel_path: "02.png".to_owned(),
+                abs_path: PathBuf::from("/tmp/pack/02.png"),
+                is_dir: false,
+                size_bytes: 1024,
+                ext: Some("png".to_owned()),
+                kind: BundleChildKind::Image,
+            },
+        ];
+        ql.update(cx, |m, cx| {
+            m.set_filmstrip_for_test(bundle_id, bundle_detail, filmstrip, sample_img.clone(), cx);
+        });
+        nav.update(cx, |n, cx| {
+            n.open_quick_look(bundle_id);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert_eq!(ql.read_with(cx, |m, _| m.filmstrip_index()), 0);
+
+        cx.simulate_keystrokes("right");
+        cx.run_until_parked();
+        assert_eq!(ql.read_with(cx, |m, _| m.filmstrip_index()), 1);
+        assert!(
+            ql_drops.load(Ordering::SeqCst) >= 1,
+            "filmstrip step must drop previous high-res texture via cx.drop_image"
+        );
+
+        // 5) RFC 2483 text/uri-list formatting for Ctrl+C.
+        let uri_list = paths_to_uri_list(&[
+            PathBuf::from("/tmp/pack/01.png"),
+            PathBuf::from("/tmp/pack/foto #2.jpg"),
+        ])
+        .unwrap();
+        assert_eq!(
+            uri_list,
+            "file:///tmp/pack/01.png\r\nfile:///tmp/pack/foto%20%232.jpg\r\n"
+        );
     }
 }

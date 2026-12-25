@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 
 use casier_protocol::{
-    CategoryMeta, ListView, MetaResponse, SearchMode, TagMeta, UiLocale, ViewCounts,
+    CategoryMeta, ItemSort, ListView, MetaResponse, SearchMode, TagMeta, UiLocale, ViewCounts,
 };
 use uuid::Uuid;
 
@@ -17,6 +17,73 @@ pub enum ViewLayoutMode {
     Mosaic,
     /// Detailed single-column list rows with 2-line AI descriptions, clickable tags, and metadata.
     List,
+}
+
+/// Explorer thumbnail density / zoom level for Mosaic mode (`S | M | L`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum MosaicDensity {
+    /// Compact dense thumbnails (`S`).
+    Small,
+    /// Balanced default explorer cards (`M`).
+    #[default]
+    Medium,
+    /// Large media-first cards (`L`).
+    Large,
+}
+
+impl MosaicDensity {
+    /// Minimum card width used to compute responsive column count.
+    #[must_use]
+    pub const fn min_card_width(self) -> f32 {
+        match self {
+            Self::Small => 156.0,
+            Self::Medium => 208.0,
+            Self::Large => 272.0,
+        }
+    }
+
+    /// Fixed uniform outer height of every Mosaic card at this zoom level.
+    #[must_use]
+    pub const fn card_height(self) -> f32 {
+        match self {
+            Self::Small => 186.0,
+            Self::Medium => 236.0,
+            Self::Large => 292.0,
+        }
+    }
+
+    /// Fixed top visual thumbnail stage height (~75–80% of total card height).
+    #[must_use]
+    pub const fn stage_height(self) -> f32 {
+        match self {
+            Self::Small => 140.0,
+            Self::Medium => 184.0,
+            Self::Large => 236.0,
+        }
+    }
+
+    /// Compact toolbar button label.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Small => "S",
+            Self::Medium => "M",
+            Self::Large => "L",
+        }
+    }
+}
+
+/// Active drill-down navigation state when browsing inside a folder bundle in `GridView`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BundleBrowseState {
+    /// Parent bundle item UUID.
+    pub item_id: Uuid,
+    /// Display title of the bundle folder.
+    pub bundle_title: String,
+    /// Readable parent category folder name shown as the root breadcrumb segment.
+    pub category_label: String,
+    /// Normalized forward-slash relative path inside the bundle (`""` for bundle root).
+    pub subpath: String,
 }
 
 /// Active navigation destination in the left rail.
@@ -93,6 +160,9 @@ pub struct NavEntity {
     pub destination: NavDestination,
     pub review_subfilter: ReviewSubfilter,
     pub layout_mode: ViewLayoutMode,
+    pub mosaic_density: MosaicDensity,
+    pub sort_order: ItemSort,
+    pub browse_bundle: Option<BundleBrowseState>,
     pub active_tag: Option<String>,
     pub search_query: String,
     pub search_mode: SearchMode,
@@ -117,6 +187,9 @@ impl Default for NavEntity {
             destination: NavDestination::default(),
             review_subfilter: ReviewSubfilter::default(),
             layout_mode: ViewLayoutMode::default(),
+            mosaic_density: MosaicDensity::default(),
+            sort_order: ItemSort::Recent,
+            browse_bundle: None,
             active_tag: None,
             search_query: String::new(),
             search_mode: SearchMode::All,
@@ -156,18 +229,60 @@ impl NavEntity {
             .collect()
     }
 
-    /// Selects a workflow view or category destination, exiting any active Similar mode.
+    /// Selects a workflow view or category destination, exiting any active Similar or bundle drill-down mode.
     pub fn select(&mut self, destination: NavDestination) {
         self.destination = destination;
         self.similar_source = None;
+        self.browse_bundle = None;
     }
 
-    /// Sets or clears the active `#tag` filter, exiting any active Similar mode.
+    /// Enters drill-down explorer mode for a bundle folder.
+    pub fn enter_bundle(&mut self, item_id: Uuid, bundle_title: String, category_label: String) {
+        self.browse_bundle = Some(BundleBrowseState {
+            item_id,
+            bundle_title,
+            category_label,
+            subpath: String::new(),
+        });
+    }
+
+    /// Navigates to a relative subpath inside the currently browsed bundle (`""` for bundle root).
+    pub fn navigate_bundle_subpath(&mut self, subpath: String) {
+        if let Some(ref mut b) = self.browse_bundle {
+            b.subpath = subpath;
+        }
+    }
+
+    /// Steps up one directory level inside the browsed bundle, or exits the bundle if already at root.
+    /// Returns `true` when state changed, and `true` in the second tuple element if the bundle was exited.
+    pub fn step_up_bundle(&mut self) -> (bool, bool) {
+        let Some(ref mut b) = self.browse_bundle else {
+            return (false, false);
+        };
+        if b.subpath.is_empty() {
+            self.browse_bundle = None;
+            (true, true)
+        } else {
+            match b.subpath.rsplit_once('/') {
+                Some((parent, _)) => b.subpath = parent.to_owned(),
+                None => b.subpath.clear(),
+            }
+            (true, false)
+        }
+    }
+
+    /// Exits bundle drill-down mode completely. Returns `true` if a bundle was open.
+    pub fn exit_bundle(&mut self) -> bool {
+        self.browse_bundle.take().is_some()
+    }
+
+    /// Sets or clears the active `#tag` filter, exiting any active Similar or bundle mode.
     pub fn set_tag_filter(&mut self, tag: Option<String>) {
         self.active_tag = tag
             .map(|t| t.trim().trim_start_matches('#').to_owned())
             .filter(|t| !t.is_empty());
         self.similar_source = None;
+        self.browse_bundle = None;
     }
 
     /// Toggles `tag` as the active tag filter.
@@ -179,6 +294,7 @@ impl NavEntity {
             self.active_tag = Some(normalized.to_owned());
         }
         self.similar_source = None;
+        self.browse_bundle = None;
     }
 
     /// Resolves a category slug to its human-readable folder name from `/v1/meta`.
@@ -208,6 +324,7 @@ impl NavEntity {
 
     /// Enters `Similares` mode anchored on `item_id`.
     pub fn enter_similar(&mut self, item_id: Uuid, title: String) {
+        self.browse_bundle = None;
         self.similar_source = Some(SimilarAnchor {
             seed: SimilarSeed::Item(item_id),
             title,
@@ -216,6 +333,7 @@ impl NavEntity {
 
     /// Enters `Similares` mode anchored on an externally dropped local image file.
     pub fn enter_similar_file(&mut self, path: PathBuf, title: String) {
+        self.browse_bundle = None;
         self.similar_source = Some(SimilarAnchor {
             seed: SimilarSeed::File(path),
             title,

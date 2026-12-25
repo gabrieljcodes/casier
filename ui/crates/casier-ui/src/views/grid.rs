@@ -16,63 +16,119 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use casier_protocol::{ItemDetail, ListView};
+use casier_protocol::{
+    BundleChildEntry, BundleChildKind, ItemDetail, ItemKind, ItemSort, ListView,
+};
 use gpui::{
-    Context, Entity, EventEmitter, ScrollStrategy, SharedString, Subscription,
-    UniformListScrollHandle, Window, div, prelude::*, px, uniform_list,
+    AnyElement, Context, Entity, EventEmitter, Modifiers, Pixels, Point, ScrollStrategy,
+    SharedString, Subscription, UniformListScrollHandle, Window, anchored, deferred, div,
+    prelude::*, px, uniform_list,
 };
 use uuid::Uuid;
 
 use crate::bridge::DaemonBridge;
 use crate::components::{
-    CARD_HEIGHT, CardCallbacks, InboxComposerEvent, InboxInlineComposer, format_bytes,
-    render_item_card, render_item_list_row,
+    BundleChildCallbacks, CardCallbacks, InboxComposerEvent, InboxInlineComposer, format_bytes,
+    render_bundle_child_card, render_bundle_child_list_row, render_item_card,
+    render_item_list_row,
 };
 use crate::i18n;
 use crate::state::{
-    CatalogEntity, CatalogEntry, NavDestination, NavEntity, ReviewSubfilter, ViewLayoutMode,
+    BundleBrowseState, CatalogEntity, CatalogEntry, MosaicDensity, NavDestination, NavEntity,
+    ReviewSubfilter, ViewLayoutMode,
 };
 use crate::theme::{FONT_MONO, FONT_SANS, Theme, font_size, layout, tabular_nums};
 use crate::thumbs::{ThumbCacheEntity, ThumbCacheKey, ThumbLookup};
 
-const MIN_CARD_WIDTH: f32 = 236.0;
 const ROW_BOTTOM_GAP: f32 = layout::GRID_GAP;
 const DUPLICATE_ROW_HEIGHT: f32 = 104.0;
+const BUNDLE_CHILD_LIST_ROW_HEIGHT: f32 = 72.0;
+
+#[derive(Debug, Clone)]
+enum ContextMenuTarget {
+    CatalogItem(Uuid),
+    BundleChild(BundleChildEntry),
+}
+
+#[derive(Debug, Clone)]
+struct ContextMenuState {
+    target: ContextMenuTarget,
+    position: Point<Pixels>,
+}
 
 /// Events emitted by [`GridView`] up to [`crate::views::CasierShell`].
 #[derive(Debug, Clone)]
 pub enum GridViewEvent {
     /// User clicked a card or duplicate row to select `item_id`.
     ItemSelected(Uuid),
-    /// User double-clicked a card or list row to open Quick Look.
+    /// User double-clicked a non-bundle card or chose Quick Look.
     OpenQuickLook(Uuid),
-    /// User clicked a `#tag` chip on a card or list row to filter by tag.
+    /// User double-clicked a bundle card or chose "Browse folder".
+    BrowseBundle {
+        item_id: Uuid,
+        bundle_title: String,
+        category_label: String,
+    },
+    /// User opened Quick Look on a previewable child file inside a browsed bundle.
+    OpenBundleChildQuickLook {
+        bundle_id: Uuid,
+        target_rel: String,
+    },
+    /// User requested opening a path/URL in the default desktop app (`xdg-open`).
+    OpenExternal(String),
+    /// User requested copying real file(s) (`text/uri-list`) for specific paths or current selection.
+    CopyFiles(Vec<PathBuf>),
+    /// User requested `MovePicker` for one or multiple selected items.
+    OpenMovePicker(Vec<Uuid>),
+    /// User requested toggling pin on one or multiple items.
+    TogglePinItems { ids: Vec<Uuid>, next_pinned: bool },
+    /// User requested `Similares` anchored on an item.
+    FindSimilar { item_id: Uuid, title: String },
+    /// User clicked a `#tag` chip on a list row to filter by tag.
     TagClicked(String),
+    /// User requested `Undo` on one or multiple items.
+    UndoItems(Vec<Uuid>),
     /// User clicked `Desfazer` on a duplicate row.
     UndoItem(Uuid),
     /// User clicked `Abrir canônico` on a duplicate row (opens Inspector on canonical item).
     InspectCanonical(Uuid),
-    /// User clicked `Thunar` on a duplicate row to reveal the canonical file.
+    /// User clicked `Thunar` to reveal a local path.
     RevealPath(PathBuf),
     /// User clicked `"Voltar (Esc)"` on the contextual `Similares` banner.
     ExitSimilar,
+    /// User clicked `← Back` or root breadcrumb while browsing a bundle.
+    ExitBundle,
     /// Inline `Chat-Inbox` composer successfully captured an item.
     InboxCaptured(Box<ItemDetail>),
     /// User pressed `Escape` inside the inline `Chat-Inbox` composer input.
     EscapePressed,
 }
 
-/// Computes responsive grid column count (`1..=5`) from the available center pane width.
+/// Computes responsive grid column count from available width and [`MosaicDensity`].
 #[must_use]
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-pub fn compute_grid_columns(available_width_px: f32) -> usize {
-    let usable = (available_width_px - 32.0).max(MIN_CARD_WIDTH);
-    let cols = ((usable + layout::GRID_GAP) / (MIN_CARD_WIDTH + layout::GRID_GAP)).floor() as usize;
-    cols.clamp(1, 5)
+pub fn compute_grid_columns_for_density(available_width_px: f32, density: MosaicDensity) -> usize {
+    let min_w = density.min_card_width();
+    let max_cols = match density {
+        MosaicDensity::Small => 7,
+        MosaicDensity::Medium => 5,
+        MosaicDensity::Large => 4,
+    };
+    let usable = (available_width_px - 32.0).max(min_w);
+    let cols = ((usable + layout::GRID_GAP) / (min_w + layout::GRID_GAP)).floor() as usize;
+    cols.clamp(1, max_cols)
 }
 
-/// Real virtualized grid view displaying typed media & typographic cards, grouped duplicates,
-/// contextual `Similares` banner, and `Chat-Inbox` inline composer.
+/// Computes responsive grid column count for the default `Medium` density.
+#[must_use]
+pub fn compute_grid_columns(available_width_px: f32) -> usize {
+    compute_grid_columns_for_density(available_width_px, MosaicDensity::Medium)
+}
+
+/// Real virtualized explorer grid view displaying clean Mosaic cards (`S | M | L`),
+/// Detailed List rows, bundle folder drill-down with breadcrumb, multi-selection bar,
+/// right-click context menu, grouped duplicates, contextual `Similares` banner, and
+/// `Chat-Inbox` inline composer.
 pub struct GridView {
     nav: Entity<NavEntity>,
     catalog: Entity<CatalogEntity>,
@@ -82,6 +138,8 @@ pub struct GridView {
     scroll_handle: UniformListScrollHandle,
     list_scroll_handle: UniformListScrollHandle,
     dup_scroll_handle: UniformListScrollHandle,
+    bundle_scroll_handle: UniformListScrollHandle,
+    context_menu: Option<ContextMenuState>,
     last_columns: usize,
     theme: Theme,
     _subs: Vec<Subscription>,
@@ -126,6 +184,8 @@ impl GridView {
             scroll_handle: UniformListScrollHandle::new(),
             list_scroll_handle: UniformListScrollHandle::new(),
             dup_scroll_handle: UniformListScrollHandle::new(),
+            bundle_scroll_handle: UniformListScrollHandle::new(),
+            context_menu: None,
             last_columns: 3,
             theme: Theme::archival_dark(),
             _subs: subs,
@@ -182,22 +242,185 @@ impl GridView {
         }
     }
 
-    fn select_item(&mut self, id: Uuid, cx: &mut Context<Self>) {
+    /// Dismisses any open right-click context menu. Returns `true` if a menu was open.
+    pub fn dismiss_context_menu(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.context_menu.take().is_some() {
+            cx.notify();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Returns whether the floating right-click context menu is currently open.
+    #[cfg(test)]
+    #[must_use]
+    pub const fn is_context_menu_open(&self) -> bool {
+        self.context_menu.is_some()
+    }
+
+    /// Opens the right-click context menu programmatically in headless tests.
+    #[cfg(test)]
+    pub fn open_context_menu_for_test(
+        &mut self,
+        item_id: Uuid,
+        position: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_item_context_menu(item_id, position, cx);
+    }
+
+    fn select_item(&mut self, id: Uuid, modifiers: Modifiers, cx: &mut Context<Self>) {
+        self.context_menu = None;
         self.catalog.update(cx, |cat, cx| {
-            cat.select_id(id);
+            if modifiers.shift {
+                cat.select_range_to(id);
+            } else if modifiers.control || modifiers.platform {
+                cat.toggle_selected(id);
+            } else {
+                cat.select_id(id);
+            }
             cx.notify();
         });
         cx.emit(GridViewEvent::ItemSelected(id));
     }
 
-    #[allow(clippy::unused_self)]
-    fn open_quick_look(&mut self, id: Uuid, cx: &mut Context<Self>) {
-        cx.emit(GridViewEvent::OpenQuickLook(id));
+    fn activate_item(&mut self, id: Uuid, cx: &mut Context<Self>) {
+        self.context_menu = None;
+        let maybe_bundle = {
+            let cat = self.catalog.read(cx);
+            let nav = self.nav.read(cx);
+            cat.entry_by_id(id).and_then(|e| {
+                if e.item.kind == ItemKind::Bundle {
+                    let cat_label = e.item.category_slug.as_deref().map_or_else(
+                        || i18n::strings(nav.locale).ql_uncategorized.to_owned(),
+                        |slug| nav.category_folder_label(slug),
+                    );
+                    Some((e.item.title.clone(), cat_label))
+                } else {
+                    None
+                }
+            })
+        };
+        if let Some((bundle_title, category_label)) = maybe_bundle {
+            cx.emit(GridViewEvent::BrowseBundle {
+                item_id: id,
+                bundle_title,
+                category_label,
+            });
+        } else {
+            cx.emit(GridViewEvent::OpenQuickLook(id));
+        }
+    }
+
+    fn open_item_context_menu(&mut self, id: Uuid, pos: Point<Pixels>, cx: &mut Context<Self>) {
+        let already_selected = self.catalog.read(cx).is_selected(id);
+        if !already_selected {
+            self.catalog.update(cx, |cat, cx| {
+                cat.select_id(id);
+                cx.notify();
+            });
+            cx.emit(GridViewEvent::ItemSelected(id));
+        }
+        self.context_menu = Some(ContextMenuState {
+            target: ContextMenuTarget::CatalogItem(id),
+            position: pos,
+        });
+        cx.notify();
+    }
+
+    fn select_bundle_child(&mut self, rel: String, modifiers: Modifiers, cx: &mut Context<Self>) {
+        self.context_menu = None;
+        self.catalog.update(cx, |cat, cx| {
+            if modifiers.shift {
+                cat.select_child_range_to(&rel);
+            } else if modifiers.control || modifiers.platform {
+                cat.toggle_child_selected(rel);
+            } else {
+                cat.select_child_single(rel);
+            }
+            cx.notify();
+        });
+    }
+
+    fn activate_bundle_child(&mut self, child: BundleChildEntry, cx: &mut Context<Self>) {
+        self.context_menu = None;
+        if child.is_dir {
+            self.nav.update(cx, |n, cx| {
+                n.navigate_bundle_subpath(child.rel_path);
+                cx.notify();
+            });
+        } else if matches!(
+            child.kind,
+            BundleChildKind::Image | BundleChildKind::Video | BundleChildKind::Document
+        ) && let Some(bundle_id) = self.nav.read(cx).browse_bundle.as_ref().map(|b| b.item_id)
+        {
+            cx.emit(GridViewEvent::OpenBundleChildQuickLook {
+                bundle_id,
+                target_rel: child.rel_path,
+            });
+        } else {
+            cx.emit(GridViewEvent::OpenExternal(
+                child.abs_path.to_string_lossy().into_owned(),
+            ));
+        }
+    }
+
+    fn open_child_context_menu(
+        &mut self,
+        child: BundleChildEntry,
+        pos: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        let already = self.catalog.read(cx).is_child_selected(&child.rel_path);
+        if !already {
+            let rel = child.rel_path.clone();
+            self.catalog.update(cx, |cat, cx| {
+                cat.select_child_single(rel);
+                cx.notify();
+            });
+        }
+        self.context_menu = Some(ContextMenuState {
+            target: ContextMenuTarget::BundleChild(child),
+            position: pos,
+        });
+        cx.notify();
     }
 
     #[allow(clippy::unused_self)]
     fn click_tag(&mut self, tag: String, cx: &mut Context<Self>) {
         cx.emit(GridViewEvent::TagClicked(tag));
+    }
+
+    fn drag_paths_for_item(cat: &CatalogEntity, entry: &CatalogEntry) -> Vec<(PathBuf, bool)> {
+        if cat.selected_ids.len() > 1 && cat.selected_ids.contains(&entry.item.id) {
+            return cat
+                .entries
+                .iter()
+                .filter(|e| cat.selected_ids.contains(&e.item.id))
+                .filter_map(|e| {
+                    e.file
+                        .as_ref()
+                        .map(|f| (PathBuf::from(&f.current_path), e.item.kind == ItemKind::Bundle))
+                })
+                .collect();
+        }
+        entry
+            .file
+            .as_ref()
+            .map_or_default(|f| vec![(PathBuf::from(&f.current_path), entry.item.kind == ItemKind::Bundle)])
+    }
+
+    fn drag_paths_for_child(cat: &CatalogEntity, child: &BundleChildEntry) -> Vec<(PathBuf, bool)> {
+        if cat.selected_child_rels.len() > 1 && cat.selected_child_rels.contains(&child.rel_path) {
+            return cat
+                .bundle_children
+                .iter()
+                .filter(|c| cat.selected_child_rels.contains(&c.rel_path))
+                .map(|c| (c.abs_path.clone(), c.is_dir))
+                .collect();
+        }
+        vec![(child.abs_path.clone(), child.is_dir)]
     }
 
     #[allow(clippy::too_many_lines)]
@@ -293,8 +516,99 @@ impl GridView {
             }
         }
 
-        // View mode toggle: Mosaico | Lista Detalhada
+        // Sort selector (plain views, outside bundle drill-down)
+        if is_plain_view && nav.browse_bundle.is_none() {
+            let mut sort_group = div()
+                .flex()
+                .flex_row()
+                .bg(t.rail)
+                .border_1()
+                .border_color(t.border_hairline)
+                .rounded(Theme::radius_control())
+                .overflow_hidden();
+            for (idx, (sort_opt, label)) in [
+                (ItemSort::Recent, s.sort_recent),
+                (ItemSort::NameAsc, s.sort_name),
+                (ItemSort::SizeDesc, s.sort_size),
+                (ItemSort::TypeAsc, s.sort_type),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let active = nav.sort_order == sort_opt;
+                let mut btn = div()
+                    .id(SharedString::from(format!("grid-sort-{}", sort_opt.as_str())))
+                    .px(px(7.0))
+                    .py(px(3.0))
+                    .bg(if active { t.brass_subtle } else { t.rail })
+                    .font_family(FONT_MONO)
+                    .text_size(px(10.0))
+                    .text_color(if active { t.brass } else { t.text_muted })
+                    .hover(|st| st.bg(t.hover))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.nav.update(cx, |n, cx| {
+                            if n.sort_order != sort_opt {
+                                n.sort_order = sort_opt;
+                                cx.notify();
+                            }
+                        });
+                    }))
+                    .child(label);
+                if idx > 0 {
+                    btn = btn.border_l_1().border_color(t.border_hairline);
+                }
+                sort_group = sort_group.child(btn);
+            }
+            right_controls = right_controls.child(sort_group);
+        }
+
+        // Density / Zoom toggle (S | M | L) in Mosaic mode
         let is_mosaic = nav.layout_mode == ViewLayoutMode::Mosaic;
+        if is_mosaic {
+            let mut zoom_group = div()
+                .flex()
+                .flex_row()
+                .bg(t.rail)
+                .border_1()
+                .border_color(t.border_hairline)
+                .rounded(Theme::radius_control())
+                .overflow_hidden();
+            for (idx, dens) in [
+                MosaicDensity::Small,
+                MosaicDensity::Medium,
+                MosaicDensity::Large,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let active = nav.mosaic_density == dens;
+                let mut btn = div()
+                    .id(SharedString::from(format!("grid-zoom-{}", dens.label())))
+                    .px(px(6.0))
+                    .py(px(3.0))
+                    .bg(if active { t.card } else { t.rail })
+                    .font_family(FONT_MONO)
+                    .text_size(px(10.0))
+                    .text_color(if active { t.brass } else { t.text_muted })
+                    .hover(|st| st.bg(t.hover))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.nav.update(cx, |n, cx| {
+                            if n.mosaic_density != dens {
+                                n.mosaic_density = dens;
+                                cx.notify();
+                            }
+                        });
+                    }))
+                    .child(dens.label());
+                if idx > 0 {
+                    btn = btn.border_l_1().border_color(t.border_hairline);
+                }
+                zoom_group = zoom_group.child(btn);
+            }
+            right_controls = right_controls.child(zoom_group);
+        }
+
+        // View mode toggle: Mosaico | Lista Detalhada
         right_controls = right_controls
             .child(
                 div()
@@ -391,6 +705,34 @@ impl GridView {
                     .child(s.grid_inspector_btn),
             );
 
+        let left_title: AnyElement = if let Some(ref b) = nav.browse_bundle {
+            self.render_bundle_breadcrumb(b, shown_count, loading, s, cx)
+                .into_any_element()
+        } else {
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .font_family(FONT_MONO)
+                        .text_size(px(font_size::XS))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(t.text_secondary)
+                        .child(nav.active_heading()),
+                )
+                .child(
+                    div()
+                        .font_family(FONT_MONO)
+                        .text_size(px(font_size::XS))
+                        .text_color(t.text_muted)
+                        .font_features(tabular_nums())
+                        .child(meta_label),
+                )
+                .into_any_element()
+        };
+
         div()
             .flex()
             .flex_row()
@@ -400,30 +742,765 @@ impl GridView {
             .pb(px(10.0))
             .border_b_1()
             .border_color(t.border_hairline)
+            .child(left_title)
+            .child(right_controls)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn render_bundle_breadcrumb(
+        &self,
+        bundle: &BundleBrowseState,
+        child_count: usize,
+        loading: bool,
+        s: &i18n::Strings,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let t = self.theme;
+        let mut bar = div()
+            .min_w_0()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(6.0))
             .child(
                 div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(10.0))
-                    .child(
-                        div()
-                            .font_family(FONT_MONO)
-                            .text_size(px(font_size::XS))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(t.text_secondary)
-                            .child(nav.active_heading()),
-                    )
+                    .id("bundle-breadcrumb-back")
+                    .px(px(7.0))
+                    .py(px(3.0))
+                    .bg(t.card)
+                    .border_1()
+                    .border_color(t.border_strong)
+                    .rounded(Theme::radius_control())
+                    .font_family(FONT_MONO)
+                    .text_size(px(10.0))
+                    .text_color(t.text_primary)
+                    .hover(|st| st.bg(t.hover))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let exited = this.nav.update(cx, |n, cx| {
+                            let (changed, exited) = n.step_up_bundle();
+                            if changed {
+                                cx.notify();
+                            }
+                            exited
+                        });
+                        if exited {
+                            cx.emit(GridViewEvent::ExitBundle);
+                        }
+                    }))
+                    .child(s.bundle_back),
+            )
+            // Root category segment -> exits bundle back to catalog
+            .child(
+                div()
+                    .id("bundle-crumb-root")
+                    .font_family(FONT_MONO)
+                    .text_size(px(font_size::XS))
+                    .text_color(t.text_muted)
+                    .hover(|st| st.text_color(t.text_primary))
+                    .on_click(cx.listener(|_, _, _, cx| {
+                        cx.emit(GridViewEvent::ExitBundle);
+                    }))
+                    .child(bundle.category_label.clone()),
+            )
+            .child(
+                div()
+                    .font_family(FONT_MONO)
+                    .text_size(px(font_size::XS))
+                    .text_color(t.text_muted)
+                    .child("/"),
+            )
+            // Bundle root segment
+            .child(
+                div()
+                    .id("bundle-crumb-bundle")
+                    .font_family(FONT_MONO)
+                    .text_size(px(font_size::XS))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(if bundle.subpath.is_empty() {
+                        t.brass
+                    } else {
+                        t.text_secondary
+                    })
+                    .hover(|st| st.text_color(t.brass_hover))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.nav.update(cx, |n, cx| {
+                            n.navigate_bundle_subpath(String::new());
+                            cx.notify();
+                        });
+                    }))
+                    .child(bundle.bundle_title.clone()),
+            );
+
+        if !bundle.subpath.is_empty() {
+            let parts: Vec<&str> = bundle.subpath.split('/').filter(|p| !p.is_empty()).collect();
+            let mut acc = String::new();
+            for (idx, part) in parts.iter().enumerate() {
+                if !acc.is_empty() {
+                    acc.push('/');
+                }
+                acc.push_str(part);
+                let target_sub = acc.clone();
+                let is_last = idx + 1 == parts.len();
+                bar = bar
                     .child(
                         div()
                             .font_family(FONT_MONO)
                             .text_size(px(font_size::XS))
                             .text_color(t.text_muted)
-                            .font_features(tabular_nums())
-                            .child(meta_label),
-                    ),
+                            .child("/"),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("bundle-crumb-sub-{idx}")))
+                            .font_family(FONT_MONO)
+                            .text_size(px(font_size::XS))
+                            .font_weight(if is_last {
+                                gpui::FontWeight::SEMIBOLD
+                            } else {
+                                gpui::FontWeight::NORMAL
+                            })
+                            .text_color(if is_last { t.brass } else { t.text_secondary })
+                            .hover(|st| st.text_color(t.brass_hover))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.nav.update(cx, |n, cx| {
+                                    n.navigate_bundle_subpath(target_sub.clone());
+                                    cx.notify();
+                                });
+                            }))
+                            .child((*part).to_owned()),
+                    );
+            }
+        }
+
+        let count_text = if loading {
+            format!("{child_count} {} · {}", s.grid_items_suffix, s.grid_loading_suffix)
+        } else {
+            format!("{child_count} {}", s.grid_items_suffix)
+        };
+        bar.child(
+            div()
+                .pl(px(4.0))
+                .font_family(FONT_MONO)
+                .text_size(px(font_size::XS))
+                .text_color(t.text_muted)
+                .font_features(tabular_nums())
+                .child(count_text),
+        )
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn render_multi_select_bar(
+        &self,
+        in_bundle: bool,
+        count: usize,
+        locale: casier_protocol::UiLocale,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let t = self.theme;
+        let s = i18n::strings(locale);
+        let mut actions = div().flex().flex_row().items_center().gap(px(6.0));
+        if !in_bundle {
+            actions = actions.child(selection_bar_btn(
+                "sel-act-move",
+                s.sel_move,
+                true,
+                &t,
+                cx.listener(|this, _, _, cx| {
+                    let ids = this.catalog.read(cx).effective_selected_ids();
+                    if !ids.is_empty() {
+                        cx.emit(GridViewEvent::OpenMovePicker(ids));
+                    }
+                }),
+            ));
+        }
+        actions = actions.child(selection_bar_btn(
+            "sel-act-copy",
+            s.sel_copy,
+            false,
+            &t,
+            cx.listener(move |this, _, _, cx| {
+                let paths: Vec<PathBuf> = if in_bundle {
+                    this.catalog
+                        .read(cx)
+                        .effective_selected_children()
+                        .into_iter()
+                        .map(|c| c.abs_path)
+                        .collect()
+                } else {
+                    let cat = this.catalog.read(cx);
+                    cat.effective_selected_ids()
+                        .into_iter()
+                        .filter_map(|id| {
+                            cat.entry_by_id(id)
+                                .and_then(|e| e.file.as_ref())
+                                .map(|f| PathBuf::from(&f.current_path))
+                        })
+                        .collect()
+                };
+                if !paths.is_empty() {
+                    cx.emit(GridViewEvent::CopyFiles(paths));
+                }
+            }),
+        ));
+        if !in_bundle {
+            actions = actions
+                .child(selection_bar_btn(
+                    "sel-act-pin",
+                    s.sel_pin,
+                    false,
+                    &t,
+                    cx.listener(|this, _, _, cx| {
+                        let (ids, next_pinned) = {
+                            let cat = this.catalog.read(cx);
+                            let ids = cat.effective_selected_ids();
+                            let any_unpinned = ids
+                                .iter()
+                                .filter_map(|id| cat.entry_by_id(*id))
+                                .any(|e| !e.item.pinned);
+                            (ids, any_unpinned)
+                        };
+                        if !ids.is_empty() {
+                            cx.emit(GridViewEvent::TogglePinItems { ids, next_pinned });
+                        }
+                    }),
+                ))
+                .child(selection_bar_btn(
+                    "sel-act-undo",
+                    s.sel_undo,
+                    false,
+                    &t,
+                    cx.listener(|this, _, _, cx| {
+                        let ids = this.catalog.read(cx).effective_selected_ids();
+                        if !ids.is_empty() {
+                            cx.emit(GridViewEvent::UndoItems(ids));
+                        }
+                    }),
+                ));
+        }
+        actions = actions.child(selection_bar_btn(
+            "sel-act-clear",
+            s.sel_clear,
+            false,
+            &t,
+            cx.listener(move |this, _, _, cx| {
+                this.catalog.update(cx, |cat, cx| {
+                    if in_bundle {
+                        cat.clear_child_multi_selection();
+                    } else {
+                        cat.clear_multi_selection();
+                    }
+                    cx.notify();
+                });
+            }),
+        ));
+
+        div()
+            .px(px(10.0))
+            .py(px(6.0))
+            .bg(t.brass_subtle)
+            .border_1()
+            .border_color(t.brass)
+            .rounded(Theme::radius_panel())
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(10.0))
+            .child(
+                div()
+                    .font_family(FONT_MONO)
+                    .text_size(px(font_size::XS))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(t.brass)
+                    .font_features(tabular_nums())
+                    .child(format!("{count} {}", s.sel_count_suffix)),
             )
-            .child(right_controls)
+            .child(actions)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn render_context_menu(
+        &self,
+        menu: &ContextMenuState,
+        locale: casier_protocol::UiLocale,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let t = self.theme;
+        let s = i18n::strings(locale);
+        let mut panel = div()
+            .id("casier-grid-context-menu")
+            .w(px(210.0))
+            .p(px(4.0))
+            .bg(t.elevated)
+            .border_1()
+            .border_color(t.border_strong)
+            .rounded(Theme::radius_panel())
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .occlude()
+            .on_scroll(|_, _, cx| cx.stop_propagation())
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                this.dismiss_context_menu(cx);
+            }));
+
+        match &menu.target {
+            ContextMenuTarget::CatalogItem(item_id) => {
+                let id = *item_id;
+                let entry_opt = self.catalog.read(cx).entry_by_id(id).cloned();
+                let Some(entry) = entry_opt else {
+                    return div().into_any_element();
+                };
+                let is_bundle = entry.item.kind == ItemKind::Bundle;
+                let title = entry.item.title.clone();
+                let pinned = entry.item.pinned;
+                let cat_label = entry.item.category_slug.as_deref().map_or_else(
+                    || s.ql_uncategorized.to_owned(),
+                    |slug| self.nav.read(cx).category_folder_label(slug),
+                );
+                let open_target = entry
+                    .file
+                    .as_ref()
+                    .map(|f| f.current_path.clone())
+                    .or_else(|| entry.item.origin_url.clone())
+                    .or_else(|| entry.item.mirror_md_path.clone());
+                let reveal_path = entry
+                    .file
+                    .as_ref()
+                    .map(|f| PathBuf::from(&f.current_path))
+                    .or_else(|| entry.item.mirror_md_path.as_ref().map(PathBuf::from));
+                let copy_paths: Vec<PathBuf> = {
+                    let cat = self.catalog.read(cx);
+                    Self::drag_paths_for_item(cat, &entry)
+                        .into_iter()
+                        .map(|(p, _)| p)
+                        .collect()
+                };
+
+                if let Some(target) = open_target {
+                    panel = panel.child(ctx_menu_row(
+                        "ctx-open",
+                        s.ctx_open,
+                        &t,
+                        cx.listener(move |this, _, _, cx| {
+                            this.dismiss_context_menu(cx);
+                            cx.emit(GridViewEvent::OpenExternal(target.clone()));
+                        }),
+                    ));
+                }
+                panel = panel.child(ctx_menu_row(
+                    "ctx-ql",
+                    s.ctx_quick_look,
+                    &t,
+                    cx.listener(move |this, _, _, cx| {
+                        this.dismiss_context_menu(cx);
+                        cx.emit(GridViewEvent::OpenQuickLook(id));
+                    }),
+                ));
+                if is_bundle {
+                    let b_title = title.clone();
+                    let b_cat = cat_label.clone();
+                    panel = panel.child(ctx_menu_row(
+                        "ctx-browse",
+                        s.ctx_browse_folder,
+                        &t,
+                        cx.listener(move |this, _, _, cx| {
+                            this.dismiss_context_menu(cx);
+                            cx.emit(GridViewEvent::BrowseBundle {
+                                item_id: id,
+                                bundle_title: b_title.clone(),
+                                category_label: b_cat.clone(),
+                            });
+                        }),
+                    ));
+                }
+                if !copy_paths.is_empty() {
+                    panel = panel.child(ctx_menu_row(
+                        "ctx-copy",
+                        s.ctx_copy_file,
+                        &t,
+                        cx.listener(move |this, _, _, cx| {
+                            this.dismiss_context_menu(cx);
+                            cx.emit(GridViewEvent::CopyFiles(copy_paths.clone()));
+                        }),
+                    ));
+                }
+                panel = panel
+                    .child(div().h(px(1.0)).my(px(2.0)).bg(t.border_hairline))
+                    .child(ctx_menu_row(
+                        "ctx-move",
+                        s.ctx_move_to,
+                        &t,
+                        cx.listener(move |this, _, _, cx| {
+                            this.dismiss_context_menu(cx);
+                            let ids = {
+                                let cat = this.catalog.read(cx);
+                                if cat.selected_ids.len() > 1 && cat.selected_ids.contains(&id) {
+                                    cat.effective_selected_ids()
+                                } else {
+                                    vec![id]
+                                }
+                            };
+                            cx.emit(GridViewEvent::OpenMovePicker(ids));
+                        }),
+                    ))
+                    .child(ctx_menu_row(
+                        "ctx-similar",
+                        s.ctx_find_similar,
+                        &t,
+                        cx.listener(move |this, _, _, cx| {
+                            this.dismiss_context_menu(cx);
+                            cx.emit(GridViewEvent::FindSimilar {
+                                item_id: id,
+                                title: title.clone(),
+                            });
+                        }),
+                    ));
+                if let Some(rp) = reveal_path {
+                    panel = panel.child(ctx_menu_row(
+                        "ctx-reveal",
+                        s.ctx_reveal_thunar,
+                        &t,
+                        cx.listener(move |this, _, _, cx| {
+                            this.dismiss_context_menu(cx);
+                            cx.emit(GridViewEvent::RevealPath(rp.clone()));
+                        }),
+                    ));
+                }
+                panel = panel
+                    .child(div().h(px(1.0)).my(px(2.0)).bg(t.border_hairline))
+                    .child(ctx_menu_row(
+                        "ctx-pin",
+                        if pinned { s.ctx_unpin } else { s.ctx_pin },
+                        &t,
+                        cx.listener(move |this, _, _, cx| {
+                            this.dismiss_context_menu(cx);
+                            cx.emit(GridViewEvent::TogglePinItems {
+                                ids: vec![id],
+                                next_pinned: !pinned,
+                            });
+                        }),
+                    ))
+                    .child(ctx_menu_row(
+                        "ctx-undo",
+                        s.ctx_undo,
+                        &t,
+                        cx.listener(move |this, _, _, cx| {
+                            this.dismiss_context_menu(cx);
+                            cx.emit(GridViewEvent::UndoItems(vec![id]));
+                        }),
+                    ));
+            }
+            ContextMenuTarget::BundleChild(child) => {
+                let child = child.clone();
+                let copy_paths: Vec<PathBuf> = {
+                    let cat = self.catalog.read(cx);
+                    Self::drag_paths_for_child(cat, &child)
+                        .into_iter()
+                        .map(|(p, _)| p)
+                        .collect()
+                };
+                if child.is_dir {
+                    let sub_rel = child.rel_path.clone();
+                    panel = panel.child(ctx_menu_row(
+                        "ctx-child-browse",
+                        s.ctx_browse_folder,
+                        &t,
+                        cx.listener(move |this, _, _, cx| {
+                            this.dismiss_context_menu(cx);
+                            this.nav.update(cx, |n, cx| {
+                                n.navigate_bundle_subpath(sub_rel.clone());
+                                cx.notify();
+                            });
+                        }),
+                    ));
+                } else {
+                    let open_p = child.abs_path.to_string_lossy().into_owned();
+                    panel = panel.child(ctx_menu_row(
+                        "ctx-child-open",
+                        s.ctx_open,
+                        &t,
+                        cx.listener(move |this, _, _, cx| {
+                            this.dismiss_context_menu(cx);
+                            cx.emit(GridViewEvent::OpenExternal(open_p.clone()));
+                        }),
+                    ));
+                    if matches!(
+                        child.kind,
+                        BundleChildKind::Image | BundleChildKind::Video | BundleChildKind::Document
+                    ) && let Some(bundle_id) =
+                        self.nav.read(cx).browse_bundle.as_ref().map(|b| b.item_id)
+                    {
+                        let rel = child.rel_path.clone();
+                        panel = panel.child(ctx_menu_row(
+                            "ctx-child-ql",
+                            s.ctx_quick_look,
+                            &t,
+                            cx.listener(move |this, _, _, cx| {
+                                this.dismiss_context_menu(cx);
+                                cx.emit(GridViewEvent::OpenBundleChildQuickLook {
+                                    bundle_id,
+                                    target_rel: rel.clone(),
+                                });
+                            }),
+                        ));
+                    }
+                }
+                if !copy_paths.is_empty() {
+                    panel = panel.child(ctx_menu_row(
+                        "ctx-child-copy",
+                        s.ctx_copy_file,
+                        &t,
+                        cx.listener(move |this, _, _, cx| {
+                            this.dismiss_context_menu(cx);
+                            cx.emit(GridViewEvent::CopyFiles(copy_paths.clone()));
+                        }),
+                    ));
+                }
+                let rp = child.abs_path.clone();
+                panel = panel.child(ctx_menu_row(
+                    "ctx-child-reveal",
+                    s.ctx_reveal_thunar,
+                    &t,
+                    cx.listener(move |this, _, _, cx| {
+                        this.dismiss_context_menu(cx);
+                        cx.emit(GridViewEvent::RevealPath(rp.clone()));
+                    }),
+                ));
+            }
+        }
+
+        deferred(
+            anchored()
+                .position(menu.position)
+                .snap_to_window_with_margin(px(8.0))
+                .child(panel),
+        )
+        .with_priority(2)
+        .into_any_element()
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn render_bundle_children_body(
+        &self,
+        bundle: &BundleBrowseState,
+        cols: usize,
+        density: MosaicDensity,
+        is_list_mode: bool,
+        locale: casier_protocol::UiLocale,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let t = self.theme;
+        let s = i18n::strings(locale);
+        let (child_count, loading, error) = {
+            let cat = self.catalog.read(cx);
+            (cat.bundle_children.len(), cat.bundle_loading, cat.bundle_error.clone())
+        };
+        if loading && child_count == 0 {
+            return div()
+                .flex_1()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .font_family(FONT_MONO)
+                .text_size(px(font_size::SM))
+                .text_color(t.text_muted)
+                .child(s.bundle_loading)
+                .into_any_element();
+        }
+        if let Some(err) = error {
+            return div()
+                .flex_1()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .font_family(FONT_MONO)
+                .text_size(px(font_size::XS))
+                .text_color(t.status_error)
+                .child(err)
+                .into_any_element();
+        }
+        if child_count == 0 {
+            return div()
+                .flex_1()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .font_family(FONT_SANS)
+                .text_size(px(font_size::SM))
+                .text_color(t.text_muted)
+                .child(s.bundle_empty)
+                .into_any_element();
+        }
+
+        let bundle_id = bundle.item_id;
+        if is_list_mode {
+            let list = uniform_list(
+                "casier-bundle-child-list",
+                child_count,
+                cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
+                    let children = this.catalog.read(cx).bundle_children.clone();
+                    let nav_locale = this.nav.read(cx).locale;
+                    let mut pinned_keys = HashSet::new();
+                    for ch in &children[range.start.saturating_sub(2)..(range.end + 2).min(children.len())]
+                    {
+                        if matches!(ch.kind, BundleChildKind::Image | BundleChildKind::Video) {
+                            pinned_keys.insert(ThumbCacheKey::new(
+                                bundle_id,
+                                format!("child:{}", ch.rel_path),
+                            ));
+                        }
+                    }
+                    this.thumbs.update(cx, |cache, _| cache.set_viewport_keys(pinned_keys));
+
+                    let mut rows = Vec::with_capacity(range.len());
+                    for idx in range {
+                        let Some(ch) = children.get(idx) else {
+                            continue;
+                        };
+                        let (is_sel, drag_paths) = {
+                            let cat = this.catalog.read(cx);
+                            (
+                                cat.is_child_selected(&ch.rel_path),
+                                Self::drag_paths_for_child(cat, ch),
+                            )
+                        };
+                        let thumb_lookup = if matches!(
+                            ch.kind,
+                            BundleChildKind::Image | BundleChildKind::Video
+                        ) {
+                            let bridge_ref = this.bridge.clone();
+                            this.thumbs.update(cx, |cache, cx| {
+                                cache.lookup_or_request_bundle_child(
+                                    bundle_id,
+                                    &ch.rel_path,
+                                    256,
+                                    bridge_ref.as_ref(),
+                                    cx,
+                                )
+                            })
+                        } else {
+                            ThumbLookup::Missing
+                        };
+                        rows.push(render_bundle_child_list_row(
+                            ch,
+                            is_sel,
+                            thumb_lookup,
+                            drag_paths,
+                            &this.theme,
+                            nav_locale,
+                            BundleChildCallbacks {
+                                on_select: Self::select_bundle_child,
+                                on_activate: Self::activate_bundle_child,
+                                on_context_menu: Self::open_child_context_menu,
+                            },
+                            cx,
+                        ));
+                    }
+                    let _ = BUNDLE_CHILD_LIST_ROW_HEIGHT;
+                    rows
+                }),
+            )
+            .track_scroll(&self.bundle_scroll_handle)
+            .h_full()
+            .w_full();
+            return div().w_full().flex_1().min_h_0().child(list).into_any_element();
+        }
+
+        let row_count = child_count.div_ceil(cols);
+        let card_h = density.card_height();
+        let list = uniform_list(
+            "casier-bundle-child-grid",
+            row_count,
+            cx.processor(move |this, row_range: std::ops::Range<usize>, _window, cx| {
+                let children = this.catalog.read(cx).bundle_children.clone();
+                let nav_locale = this.nav.read(cx).locale;
+                let total_rows = children.len().div_ceil(cols);
+                let mut pinned_keys = HashSet::new();
+                for r in row_range.start.saturating_sub(1)..(row_range.end + 1).min(total_rows) {
+                    let s_idx = r * cols;
+                    let e_idx = (s_idx + cols).min(children.len());
+                    for ch in &children[s_idx..e_idx] {
+                        if matches!(ch.kind, BundleChildKind::Image | BundleChildKind::Video) {
+                            pinned_keys.insert(ThumbCacheKey::new(
+                                bundle_id,
+                                format!("child:{}", ch.rel_path),
+                            ));
+                        }
+                    }
+                }
+                this.thumbs.update(cx, |cache, _| cache.set_viewport_keys(pinned_keys));
+
+                let mut rows = Vec::with_capacity(row_range.len());
+                for row_idx in row_range {
+                    let s_idx = row_idx * cols;
+                    let e_idx = (s_idx + cols).min(children.len());
+                    let mut row_el = div()
+                        .w_full()
+                        .h(px(card_h + ROW_BOTTOM_GAP))
+                        .pb(px(ROW_BOTTOM_GAP))
+                        .flex()
+                        .flex_row()
+                        .gap(px(layout::GRID_GAP));
+
+                    for ch in &children[s_idx..e_idx] {
+                        let (is_sel, drag_paths) = {
+                            let cat = this.catalog.read(cx);
+                            (
+                                cat.is_child_selected(&ch.rel_path),
+                                Self::drag_paths_for_child(cat, ch),
+                            )
+                        };
+                        let thumb_lookup = if matches!(
+                            ch.kind,
+                            BundleChildKind::Image | BundleChildKind::Video
+                        ) {
+                            let bridge_ref = this.bridge.clone();
+                            this.thumbs.update(cx, |cache, cx| {
+                                cache.lookup_or_request_bundle_child(
+                                    bundle_id,
+                                    &ch.rel_path,
+                                    384,
+                                    bridge_ref.as_ref(),
+                                    cx,
+                                )
+                            })
+                        } else {
+                            ThumbLookup::Missing
+                        };
+                        row_el = row_el.child(render_bundle_child_card(
+                            ch,
+                            is_sel,
+                            density,
+                            thumb_lookup,
+                            drag_paths,
+                            &this.theme,
+                            nav_locale,
+                            BundleChildCallbacks {
+                                on_select: Self::select_bundle_child,
+                                on_activate: Self::activate_bundle_child,
+                                on_context_menu: Self::open_child_context_menu,
+                            },
+                            cx,
+                        ));
+                    }
+                    let rendered = e_idx.saturating_sub(s_idx);
+                    for _ in rendered..cols {
+                        row_el = row_el.child(div().flex_1().min_w_0());
+                    }
+                    rows.push(row_el);
+                }
+                rows
+            }),
+        )
+        .track_scroll(&self.bundle_scroll_handle)
+        .h_full()
+        .w_full();
+
+        div().w_full().flex_1().min_h_0().child(list).into_any_element()
     }
 
     fn render_similar_banner(&self, title: &str, cx: &mut Context<Self>) -> impl IntoElement {
@@ -604,7 +1681,7 @@ impl GridView {
                                     .gap(px(12.0))
                                     .hover(move |s| s.bg(t.hover))
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.select_item(item_id, cx);
+                                        this.select_item(item_id, Modifiers::none(), cx);
                                     }))
                                     // Left: quarantine duplicate info + canonical link
                                     .child(
@@ -876,10 +1953,27 @@ impl Render for GridView {
         } else {
             0.0
         };
-        let cols = compute_grid_columns(viewport_w - layout::RAIL_WIDTH - inspector_w);
+        let density = nav.mosaic_density;
+        let card_h = density.card_height();
+        let cols = compute_grid_columns_for_density(
+            viewport_w - layout::RAIL_WIDTH - inspector_w,
+            density,
+        );
         self.last_columns = cols;
 
-        let (entry_count, loading, has_settled, loading_more, has_more, error, took_ms) = {
+        let (
+            entry_count,
+            loading,
+            has_settled,
+            loading_more,
+            has_more,
+            error,
+            took_ms,
+            multi_sel_count,
+            bundle_child_count,
+            bundle_loading,
+            bundle_multi_sel_count,
+        ) = {
             let cat = self.catalog.read(cx);
             (
                 cat.entries.len(),
@@ -889,12 +1983,37 @@ impl Render for GridView {
                 cat.next_cursor.is_some(),
                 cat.error.clone(),
                 cat.last_took_ms,
+                cat.selected_ids.len(),
+                cat.bundle_children.len(),
+                cat.bundle_loading,
+                cat.selected_child_rels.len(),
             )
         };
 
         let row_count = entry_count.div_ceil(cols);
+        let in_bundle = nav.browse_bundle.is_some();
+        let header_count = if in_bundle {
+            bundle_child_count
+        } else {
+            entry_count
+        };
+        let header_loading = if in_bundle { bundle_loading } else { loading };
+        let active_multi_count = if in_bundle {
+            bundle_multi_sel_count
+        } else {
+            multi_sel_count
+        };
 
-        let body = if entry_count == 0 {
+        let body = if let Some(ref bundle) = nav.browse_bundle {
+            self.render_bundle_children_body(
+                bundle,
+                cols,
+                density,
+                nav.layout_mode == ViewLayoutMode::List,
+                nav.locale,
+                cx,
+            )
+        } else if entry_count == 0 {
             self.render_empty_state(&nav, loading, has_settled, error.as_deref())
                 .into_any_element()
         } else if is_duplicates {
@@ -905,7 +2024,6 @@ impl Render for GridView {
                 entry_count,
                 cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
                     let cat_entries = this.catalog.read(cx).entries.clone();
-                    let selected_id = this.catalog.read(cx).selected_id;
                     let nav_snapshot = this.nav.read(cx).clone();
 
                     // Protect visible list rows (+2 overscan) from LRU eviction.
@@ -936,7 +2054,13 @@ impl Render for GridView {
                         let Some(entry) = cat_entries.get(idx) else {
                             continue;
                         };
-                        let is_selected = selected_id == Some(entry.item.id);
+                        let (is_selected, drag_paths) = {
+                            let cat = this.catalog.read(cx);
+                            (
+                                cat.is_selected(entry.item.id),
+                                Self::drag_paths_for_item(cat, entry),
+                            )
+                        };
                         let category_label = entry
                             .item
                             .category_slug
@@ -963,11 +2087,13 @@ impl Render for GridView {
                             &category_label,
                             is_selected,
                             thumb_lookup,
+                            drag_paths,
                             &this.theme,
                             nav_snapshot.locale,
                             CardCallbacks {
                                 on_select: Self::select_item,
-                                on_quick_look: Self::open_quick_look,
+                                on_activate: Self::activate_item,
+                                on_context_menu: Self::open_item_context_menu,
                                 on_tag_click: Self::click_tag,
                             },
                             cx,
@@ -1012,7 +2138,6 @@ impl Render for GridView {
                 row_count,
                 cx.processor(move |this, row_range: std::ops::Range<usize>, _window, cx| {
                     let cat_entries = this.catalog.read(cx).entries.clone();
-                    let selected_id = this.catalog.read(cx).selected_id;
                     let nav_snapshot = this.nav.read(cx).clone();
                     let total_rows = cat_entries.len().div_ceil(cols);
 
@@ -1050,14 +2175,20 @@ impl Render for GridView {
                         let end_idx = (start_idx + cols).min(cat_entries.len());
                         let mut row_el = div()
                             .w_full()
-                            .h(px(CARD_HEIGHT + ROW_BOTTOM_GAP))
+                            .h(px(card_h + ROW_BOTTOM_GAP))
                             .pb(px(ROW_BOTTOM_GAP))
                             .flex()
                             .flex_row()
                             .gap(px(layout::GRID_GAP));
 
                         for entry in &cat_entries[start_idx..end_idx] {
-                            let is_selected = selected_id == Some(entry.item.id);
+                            let (is_selected, drag_paths) = {
+                                let cat = this.catalog.read(cx);
+                                (
+                                    cat.is_selected(entry.item.id),
+                                    Self::drag_paths_for_item(cat, entry),
+                                )
+                            };
                             let category_label = entry
                                 .item
                                 .category_slug
@@ -1083,12 +2214,15 @@ impl Render for GridView {
                                 entry,
                                 &category_label,
                                 is_selected,
+                                density,
                                 thumb_lookup,
+                                drag_paths,
                                 &this.theme,
                                 nav_snapshot.locale,
                                 CardCallbacks {
                                     on_select: Self::select_item,
-                                    on_quick_look: Self::open_quick_look,
+                                    on_activate: Self::activate_item,
+                                    on_context_menu: Self::open_item_context_menu,
                                     on_tag_click: Self::click_tag,
                                 },
                                 cx,
@@ -1137,6 +2271,11 @@ impl Render for GridView {
                 .into_any_element()
         };
 
+        let ctx_menu_el = self
+            .context_menu
+            .as_ref()
+            .map(|menu| self.render_context_menu(menu, nav.locale, cx));
+
         div()
             .size_full()
             .min_w_0()
@@ -1144,13 +2283,88 @@ impl Render for GridView {
             .flex()
             .flex_col()
             .p(px(16.0))
-            .gap(px(12.0))
+            .gap(px(10.0))
             .bg(t.canvas)
-            .child(self.render_header(&nav, entry_count, loading, took_ms, cx))
+            .child(self.render_header(&nav, header_count, header_loading, took_ms, cx))
+            .when(active_multi_count > 1, |el| {
+                el.child(self.render_multi_select_bar(
+                    in_bundle,
+                    active_multi_count,
+                    nav.locale,
+                    cx,
+                ))
+            })
             .when_some(nav.similar_source.as_ref(), |el, sim| {
                 el.child(self.render_similar_banner(&sim.title, cx))
             })
             .child(body)
-            .when(is_inbox, |el| el.child(self.inbox_composer.clone()))
+            .when(is_inbox && !in_bundle, |el| {
+                el.child(self.inbox_composer.clone())
+            })
+            .when_some(ctx_menu_el, gpui::ParentElement::child)
     }
+}
+
+fn selection_bar_btn(
+    id: &'static str,
+    label: &'static str,
+    accent: bool,
+    t: &Theme,
+    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+) -> impl IntoElement {
+    let theme = *t;
+    div()
+        .id(id)
+        .px(px(8.0))
+        .py(px(3.0))
+        .bg(if accent { theme.brass } else { theme.card })
+        .border_1()
+        .border_color(if accent {
+            theme.brass
+        } else {
+            theme.border_strong
+        })
+        .rounded(Theme::radius_control())
+        .font_family(FONT_MONO)
+        .text_size(px(10.0))
+        .font_weight(if accent {
+            gpui::FontWeight::SEMIBOLD
+        } else {
+            gpui::FontWeight::NORMAL
+        })
+        .text_color(if accent {
+            theme.text_inverse
+        } else {
+            theme.text_primary
+        })
+        .hover(move |s| {
+            s.bg(if accent {
+                theme.brass_hover
+            } else {
+                theme.hover
+            })
+        })
+        .on_click(on_click)
+        .child(label)
+}
+
+fn ctx_menu_row(
+    id: &'static str,
+    label: &'static str,
+    t: &Theme,
+    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+) -> impl IntoElement {
+    let theme = *t;
+    div()
+        .id(id)
+        .w_full()
+        .px(px(9.0))
+        .py(px(5.0))
+        .rounded(Theme::radius_control())
+        .font_family(FONT_SANS)
+        .text_size(px(font_size::SM))
+        .text_color(theme.text_primary)
+        .hover(move |s| s.bg(theme.hover).text_color(theme.brass))
+        .on_click(on_click)
+        .child(label)
 }
