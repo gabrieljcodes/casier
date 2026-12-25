@@ -27,6 +27,8 @@ pub struct CasierConfig {
     pub ai_gpu: AiGpuConfig,
     /// One-shot GPU-gated audio/video transcription configuration (`whisper-cli`).
     pub ai_audio: AiAudioConfig,
+    /// Opt-in local CPU ONNX face detection and people clustering configuration.
+    pub ai_faces: AiFacesConfig,
     /// Mirroring mode configuration.
     pub mirror: MirrorConfig,
     /// Chat-Inbox URL fetch, event, mirror, and reminder settings.
@@ -45,6 +47,7 @@ impl Default for CasierConfig {
             ai_cpu: AiCpuConfig::default(),
             ai_gpu: AiGpuConfig::default(),
             ai_audio: AiAudioConfig::default(),
+            ai_faces: AiFacesConfig::default(),
             mirror: MirrorConfig::default(),
             inbox: InboxConfig::default(),
             server: ServerConfig::default(),
@@ -85,6 +88,7 @@ impl CasierConfig {
         self.ai_cpu.validate()?;
         self.ai_gpu.validate()?;
         self.ai_audio.validate()?;
+        self.ai_faces.validate()?;
         self.inbox.validate()?;
         self.server.validate()?;
         Ok(())
@@ -262,6 +266,117 @@ impl AiAudioConfig {
             return Err(ProtocolError::validation(
                 "ai_audio.no_speech_thold",
                 "must be finite and in [0.0, 1.0]",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Default cosine similarity threshold for incremental face clustering (`Balanced = 0.50`).
+const fn default_faces_similarity_threshold() -> f32 {
+    0.50
+}
+
+/// Default minimum SCRFD face detection confidence score (`0.65`).
+const fn default_faces_min_det_score() -> f32 {
+    0.65
+}
+
+/// Default minimum face bounding-box side in pixels (`40`).
+const fn default_faces_min_face_px() -> u32 {
+    40
+}
+
+/// Default `InsightFace` recognizer profile (`"faces-fast"` = `w600k_mbf.onnx`).
+fn default_faces_model_profile() -> String {
+    "faces-fast".to_owned()
+}
+
+/// Opt-in local CPU ONNX face detection and people clustering settings (`[ai_faces]`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AiFacesConfig {
+    /// Strictly opt-in toggle (`false` by default). When `true` and models are installed,
+    /// eligible photos/keyframes are enqueued for low-priority `cpu_faces` jobs.
+    pub enabled: bool,
+    /// Skip items in art/anime categories or carrying illustration tags (`anime`, `illustration`,
+    /// `pixel-art`, `comics`, `character-design`) to prevent 2D character false clusters.
+    pub skip_illustrated: bool,
+    /// When `true`, also scan the 3 extracted video keyframes (`source_frame = 0..2`).
+    pub include_video_keyframes: bool,
+    /// Cosine similarity threshold (`Strict = 0.58`, `Balanced = 0.50`, `Loose = 0.42`).
+    pub similarity_threshold: f32,
+    /// Minimum face detector confidence score in `[0.10, 0.99]`.
+    pub min_det_score: f32,
+    /// Minimum face bounding-box width/height in pixels (`>= 16`).
+    pub min_face_px: u32,
+    /// Optional prefix prepended to auto-generated person tag slugs (e.g. `""` -> `#ana`,
+    /// `"person-"` -> `#person-ana`).
+    pub tag_prefix: String,
+    /// Face recognition model profile (`"faces-fast"` = `MobileFaceNet`, `"faces-quality"` = `ResNet50`).
+    pub model_profile: String,
+}
+
+impl Default for AiFacesConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            skip_illustrated: default_true(),
+            include_video_keyframes: default_true(),
+            similarity_threshold: default_faces_similarity_threshold(),
+            min_det_score: default_faces_min_det_score(),
+            min_face_px: default_faces_min_face_px(),
+            tag_prefix: String::new(),
+            model_profile: default_faces_model_profile(),
+        }
+    }
+}
+
+impl AiFacesConfig {
+    /// Validates `[ai_faces]` configuration values.
+    pub fn validate(&self) -> Result<(), ProtocolError> {
+        if !self.similarity_threshold.is_finite()
+            || self.similarity_threshold < 0.10
+            || self.similarity_threshold > 0.95
+        {
+            return Err(ProtocolError::validation(
+                "ai_faces.similarity_threshold",
+                "must be finite and in [0.10, 0.95]",
+            ));
+        }
+        if !self.min_det_score.is_finite()
+            || self.min_det_score < 0.10
+            || self.min_det_score > 0.99
+        {
+            return Err(ProtocolError::validation(
+                "ai_faces.min_det_score",
+                "must be finite and in [0.10, 0.99]",
+            ));
+        }
+        if self.min_face_px < 16 {
+            return Err(ProtocolError::validation(
+                "ai_faces.min_face_px",
+                "must be at least 16 pixels",
+            ));
+        }
+        if self.tag_prefix.len() > 32
+            || self
+                .tag_prefix
+                .chars()
+                .any(|c| c.is_control() || c.is_whitespace())
+        {
+            return Err(ProtocolError::validation(
+                "ai_faces.tag_prefix",
+                "must be <= 32 chars with no whitespace or control characters",
+            ));
+        }
+        if !matches!(self.model_profile.as_str(), "faces-fast" | "faces-quality") {
+            return Err(ProtocolError::validation(
+                "ai_faces.model_profile",
+                format!(
+                    "must be `faces-fast` or `faces-quality`, got `{}`",
+                    self.model_profile
+                ),
             ));
         }
         Ok(())

@@ -100,7 +100,7 @@ fn migration_v4_upgrades_legacy_db_preserving_rows_and_foreign_keys() {
     }
 
     let db = Database::open(&db_path).unwrap();
-    assert_eq!(db.schema_version().unwrap(), 4);
+    assert!(db.schema_version().unwrap() >= 4);
     let fk_errors: i64 = db
         .conn()
         .query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |r| {

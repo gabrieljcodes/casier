@@ -107,6 +107,9 @@ pub enum Command {
         id: String,
     },
 
+    /// Manage opt-in local CPU face detection & people scanning.
+    Faces(FacesArgs),
+
     /// Reveal an item UUID or local path in the desktop file manager.
     Reveal {
         /// Item UUID or local file path.
@@ -284,16 +287,39 @@ pub enum ModelsCommand {
 
     /// Download model files directly into `paths.models_dir`.
     Pull {
-        /// Specific model IDs to download (omit with `--all`).
+        /// Specific model IDs to download (omit with `--all` or `--faces`).
         ids: Vec<String>,
 
         /// Download all manifest models.
         #[arg(long)]
         all: bool,
 
+        /// Download the opt-in local CPU face detection & recognition models (`SCRFD` + `ArcFace`).
+        #[arg(long)]
+        faces: bool,
+
         /// Re-verify SHA-256 checksums of already-installed files.
         #[arg(long)]
         verify: bool,
+    },
+}
+
+/// Arguments for `casier faces`.
+#[derive(Debug, Clone, Args)]
+pub struct FacesArgs {
+    /// Face detection subcommand.
+    #[command(subcommand)]
+    pub command: FacesCommand,
+}
+
+/// Subcommands under `casier faces`.
+#[derive(Debug, Clone, Subcommand)]
+pub enum FacesCommand {
+    /// Enqueue retroactive local CPU face detection (`cpu_faces`) for existing eligible media.
+    Scan {
+        /// Maximum number of eligible items to enqueue (default 200, max 2000).
+        #[arg(long)]
+        limit: Option<usize>,
     },
 }
 

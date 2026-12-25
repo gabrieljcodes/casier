@@ -2541,3 +2541,214 @@ async fn explorer_sort_and_bundle_children_preview_enforce_strict_containment() 
     let _ = shutdown_tx.send(true);
     let _ = server.await;
 }
+
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn faces_scan_people_endpoints_crop_containment_and_config_toggle() {
+    use casier_client::CasierClient;
+    use casier_core::extract::faces::{FaceAiRuntime, MockFaceDetector, MockFaceEmbedder};
+    use casier_protocol::api::{
+        FacesScanRequest, ListItemsQuery, ListPeopleQuery, MergePeopleRequest, PatchConfigRequest,
+        PatchPersonRequest,
+    };
+    use casier_protocol::domain::FileEntry;
+    use uuid::Uuid;
+
+    let tmp = TempDir::new().unwrap();
+    let mut cfg = test_config(tmp.path());
+    cfg.ai_faces.enabled = false;
+    cfg.ai_faces.tag_prefix = "person-".to_owned();
+    let cfg_path = tmp.path().join("config.toml");
+    std::fs::write(&cfg_path, cfg.to_toml_string().unwrap()).unwrap();
+
+    // Create two portrait PNGs on disk.
+    let img_a = tmp.path().join("downloads/ana1.png");
+    let img_b = tmp.path().join("downloads/bob1.png");
+    std::fs::create_dir_all(img_a.parent().unwrap()).unwrap();
+    let mut rgb_a = image::RgbImage::new(200, 200);
+    for p in rgb_a.pixels_mut() {
+        *p = image::Rgb([220, 40, 40]);
+    }
+    rgb_a.save(&img_a).unwrap();
+    let mut rgb_b = image::RgbImage::new(200, 200);
+    for p in rgb_b.pixels_mut() {
+        *p = image::Rgb([30, 40, 230]);
+    }
+    rgb_b.save(&img_b).unwrap();
+
+    let sock_path = cfg.server.uds_path.clone();
+    let (base_state, shutdown_tx) = test_state(cfg.clone(), None);
+    let face_ai = Arc::new(FaceAiRuntime::with_mocks(
+        Arc::new(MockFaceDetector::single_centered()),
+        Arc::new(MockFaceEmbedder::default()),
+    ));
+    let state = base_state
+        .with_config_file(cfg_path, cfg.clone())
+        .with_face_ai(face_ai);
+    let db = state.db.clone();
+
+    let (listener, _uds_guard) = bind_uds_exclusively(&sock_path).expect("bind uds");
+    let app = build_router(state.clone());
+    let mut rx = shutdown_tx.subscribe();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app)
+            .with_graceful_shutdown(async move {
+                let _ = rx.changed().await;
+            })
+            .await;
+    });
+    let client = CasierClient::new(&sock_path);
+
+    // 1. Verify ai_faces is opt-in disabled by default, then enable via PATCH /v1/config.
+    let initial_cfg = client.get_config().await.unwrap();
+    assert!(!initial_cfg.faces_enabled);
+    assert!(initial_cfg.faces_models_ready);
+
+    let updated_cfg = client
+        .patch_config(&PatchConfigRequest {
+            faces_enabled: Some(true),
+            faces_similarity_threshold: Some(0.90),
+            ..PatchConfigRequest::default()
+        })
+        .await
+        .unwrap();
+    assert!(updated_cfg.faces_enabled);
+    assert!((updated_cfg.faces_similarity_threshold - 0.90).abs() < 1e-4);
+
+    // 2. Insert two archived photo items directly into DB and trigger POST /v1/faces/scan.
+    let id_a = Uuid::now_v7();
+    let id_b = Uuid::now_v7();
+    {
+        let db_guard = db.lock().unwrap();
+        for (id, name, path) in [(id_a, "ana1", &img_a), (id_b, "bob1", &img_b)] {
+            let item = Item {
+                id,
+                kind: ItemKind::File,
+                status: ItemStatus::Archived,
+                title: format!("{name}.png"),
+                summary: String::new(),
+                body_text: String::new(),
+                origin_url: None,
+                referrer_url: None,
+                origin_domain: None,
+                category_slug: Some("fotos-pessoas".to_owned()),
+                ai_confidence: Some(0.9),
+                pinned: false,
+                mirror_md_path: None,
+                transcript_source: None,
+                transcript_lang: None,
+                metadata_json: serde_json::json!({}),
+                created_at: 1_700_000_000,
+                updated_at: 1_700_000_000,
+            };
+            let fe = FileEntry {
+                item_id: id,
+                group_id: None,
+                is_sidecar_of: None,
+                original_filename: format!("{name}.png"),
+                suggested_filename: None,
+                current_path: path.to_string_lossy().into_owned(),
+                recent_symlink_path: None,
+                mirror_md_path: None,
+                mime_type: Some("image/png".to_owned()),
+                ext: Some("png".to_owned()),
+                size_bytes: 512,
+                blake3: Some(format!("{id:x}")),
+                phash: None,
+                dev_id: None,
+                inode: None,
+                thumb_key: None,
+                cooling_until: None,
+                archived_at: Some(1_700_000_000),
+            };
+            casier_core::db::repos::items::insert(db_guard.conn(), &item).unwrap();
+            casier_core::db::repos::files::upsert(db_guard.conn(), &fe).unwrap();
+        }
+    }
+
+    let scan = client
+        .scan_faces(&FacesScanRequest { limit: Some(10) })
+        .await
+        .unwrap();
+    assert_eq!(scan.enqueued, 2);
+
+    // Run both queued cpu_faces jobs via process_next_cpu_job.
+    assert!(casierd::worker::process_next_cpu_job(&state).await);
+    assert!(casierd::worker::process_next_cpu_job(&state).await);
+
+    // 3. Verify GET /v1/people returns 2 distinct unnamed clusters, crop serves WebP, and naming works.
+    let listed = client
+        .list_people(&ListPeopleQuery {
+            include_unnamed: Some(true),
+            include_ignored: Some(false),
+            min_faces: Some(1),
+            limit: Some(50),
+        })
+        .await
+        .unwrap();
+    assert_eq!(listed.people.len(), 2);
+    let p1 = listed.people[0].id;
+    let p2 = listed.people[1].id;
+    let cover1 = listed.people[0].cover_face_id.expect("cover face id");
+
+    let crop_bytes = client.face_crop_bytes(cover1).await.unwrap();
+    assert!(crop_bytes.starts_with(b"RIFF"), "expected WebP face crop");
+
+    // Corrupt a crop_key in DB to test traversal rejection on GET /v1/faces/{id}/crop.
+    {
+        let db_guard = db.lock().unwrap();
+        db_guard
+            .conn()
+            .execute(
+                "UPDATE faces SET crop_key = '../escape.webp' WHERE id = ?1",
+                [cover1.to_string()],
+            )
+            .unwrap();
+    }
+    assert!(client.face_crop_bytes(cover1).await.is_err());
+
+    let named = client
+        .patch_person(
+            p1,
+            &PatchPersonRequest {
+                name: Some("Ana".to_owned()),
+                ignored: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(named.tag_slug.as_deref(), Some("person-ana"));
+
+    // Filter GET /v1/items?person_id=p1 returns exactly 1 item.
+    let by_person = client
+        .list_items(&ListItemsQuery {
+            person_id: Some(p1),
+            ..ListItemsQuery::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(by_person.items.len(), 1);
+
+    // Merge p2 into p1 -> now 2 items belong to p1.
+    let merged = client
+        .merge_people(&MergePeopleRequest {
+            source_id: p2,
+            target_id: p1,
+        })
+        .await
+        .unwrap();
+    assert_eq!(merged.person.face_count, 2);
+
+    let by_person_after = client
+        .list_items(&ListItemsQuery {
+            person_id: Some(p1),
+            ..ListItemsQuery::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(by_person_after.items.len(), 2);
+
+    let _ = shutdown_tx.send(true);
+    let _ = server.await;
+}

@@ -111,8 +111,8 @@ fn doctor_reports_all_ok_with_exit_code_zero() {
     let (config, config_path, env) = healthy_fixture();
     let report = run_doctor(&config, &config_path, &env);
 
-    assert_eq!(report.checks.len(), 11);
-    assert_eq!(report.ok_count, 11);
+    assert_eq!(report.checks.len(), 12);
+    assert_eq!(report.ok_count, 12);
     assert_eq!(report.warn_count, 0);
     assert_eq!(report.fail_count, 0);
     assert_eq!(report.exit_code, 0);
@@ -249,7 +249,7 @@ fn real_doctor_env_validates_tempdir_sqlite_and_corrupt_file() {
     std::fs::write(&config_path, cfg.to_toml_string().unwrap()).unwrap();
 
     let report = run_doctor(&cfg, &config_path, &env);
-    assert_eq!(report.checks.len(), 11);
+    assert_eq!(report.checks.len(), 12);
     assert_eq!(find_check(&report, "sqlite").status, DoctorStatus::Ok);
     assert_eq!(find_check(&report, "config").status, DoctorStatus::Ok);
     assert!(Path::new(&cfg.paths.db_path).is_file());

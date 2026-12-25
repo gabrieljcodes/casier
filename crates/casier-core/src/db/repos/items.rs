@@ -41,6 +41,8 @@ pub struct ItemListFilter {
     pub category_slug: Option<String>,
     /// Restrict results to items carrying this tag slug.
     pub tag: Option<String>,
+    /// Restrict results to items containing a detected face assigned to this person UUID.
+    pub person_id: Option<Uuid>,
     /// Restrict results by pinned flag.
     pub pinned: Option<bool>,
     /// Restrict results to file items matching this exact `BLAKE3` digest.
@@ -199,6 +201,11 @@ pub fn delete(conn: &Connection, id: Uuid) -> CoreResult<()> {
         return Err(CoreError::NotFound(format!("item {id_str}")));
     }
 
+    let _ = crate::db::repos::people::clear_faces_for_item(
+        conn,
+        id,
+        crate::db::migrations::now_unix_secs(),
+    )?;
     conn.execute(
         "UPDATE tags
          SET usage_count = MAX(usage_count - 1, 0)
@@ -290,6 +297,7 @@ pub fn list(
     Ok((items, next_cursor))
 }
 
+#[allow(clippy::too_many_lines)]
 fn append_list_filters(sql: &mut String, bind: &mut Vec<Value>, filter: &ItemListFilter) {
     if let Some(kind) = filter.kind {
         sql.push_str(" AND i.kind = ?");
@@ -346,6 +354,16 @@ fn append_list_filters(sql: &mut String, bind: &mut Vec<Value>, filter: &ItemLis
             )",
         );
         bind.push(Value::Text(tag.clone()));
+    }
+    if let Some(person_id) = filter.person_id {
+        sql.push_str(
+            " AND EXISTS (
+                SELECT 1
+                FROM faces fc
+                WHERE fc.item_id = i.id AND fc.person_id = ?
+            )",
+        );
+        bind.push(Value::Text(person_id.to_string()));
     }
     if let Some(pinned) = filter.pinned {
         sql.push_str(" AND i.pinned = ?");

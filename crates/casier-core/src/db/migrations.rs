@@ -95,6 +95,85 @@ CREATE INDEX IF NOT EXISTS idx_items_created_at
     ON items (created_at DESC);
 ";
 
+const MIGRATION_V5_SQL: &str = "
+ALTER TABLE item_tags RENAME TO item_tags_old;
+CREATE TABLE item_tags (
+    item_id TEXT NOT NULL REFERENCES items (id) ON DELETE CASCADE,
+    tag_id INTEGER NOT NULL REFERENCES tags (id) ON DELETE CASCADE,
+    source TEXT NOT NULL CHECK (source IN ('user', 'rule', 'vlm', 'extractor', 'face')),
+    PRIMARY KEY (item_id, tag_id)
+);
+INSERT INTO item_tags (item_id, tag_id, source)
+SELECT item_id, tag_id, source FROM item_tags_old;
+DROP TABLE item_tags_old;
+CREATE INDEX IF NOT EXISTS idx_item_tags_tag_id
+    ON item_tags (tag_id);
+
+ALTER TABLE jobs RENAME TO jobs_old;
+CREATE TABLE jobs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    item_id TEXT NOT NULL REFERENCES items (id) ON DELETE CASCADE,
+    kind TEXT NOT NULL CHECK (
+        kind IN ('cpu_extract', 'cpu_ocr', 'cpu_embed', 'cpu_faces', 'gpu_vlm', 'audio_transcribe', 'url_fetch')
+    ),
+    status TEXT NOT NULL CHECK (
+        status IN ('queued', 'running', 'done', 'failed', 'cancelled')
+    ),
+    priority INTEGER NOT NULL DEFAULT 0,
+    attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+    max_attempts INTEGER NOT NULL DEFAULT 5 CHECK (max_attempts > 0),
+    run_after INTEGER NOT NULL,
+    last_error TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    UNIQUE (item_id, kind)
+);
+INSERT INTO jobs (
+    id, item_id, kind, status, priority, attempts, max_attempts,
+    run_after, last_error, created_at, updated_at
+)
+SELECT
+    id, item_id, kind, status, priority, attempts, max_attempts,
+    run_after, last_error, created_at, updated_at
+FROM jobs_old;
+DROP TABLE jobs_old;
+CREATE INDEX IF NOT EXISTS idx_jobs_poll
+    ON jobs (status, run_after, priority DESC, id ASC);
+
+CREATE TABLE IF NOT EXISTS people (
+    id TEXT PRIMARY KEY NOT NULL,
+    name TEXT,
+    tag_slug TEXT,
+    centroid_blob BLOB,
+    cover_face_id TEXT,
+    face_count INTEGER NOT NULL DEFAULT 0 CHECK (face_count >= 0),
+    ignored INTEGER NOT NULL DEFAULT 0 CHECK (ignored IN (0, 1)),
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_people_named_count
+    ON people (ignored, name, face_count DESC);
+
+CREATE TABLE IF NOT EXISTS faces (
+    id TEXT PRIMARY KEY NOT NULL,
+    item_id TEXT NOT NULL REFERENCES items (id) ON DELETE CASCADE,
+    person_id TEXT REFERENCES people (id) ON DELETE SET NULL,
+    bbox_x REAL NOT NULL,
+    bbox_y REAL NOT NULL,
+    bbox_w REAL NOT NULL,
+    bbox_h REAL NOT NULL,
+    det_score REAL NOT NULL,
+    embedding_blob BLOB NOT NULL,
+    crop_key TEXT NOT NULL,
+    source_frame INTEGER,
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_faces_item_id
+    ON faces (item_id);
+CREATE INDEX IF NOT EXISTS idx_faces_person_id
+    ON faces (person_id);
+";
+
 struct Migration {
     version: i64,
     name: &'static str,
@@ -125,6 +204,12 @@ const MIGRATIONS: &[Migration] = &[
         version: 4,
         name: "v4_items_bundle_kind",
         sql: MIGRATION_V4_SQL,
+        disable_foreign_keys: true,
+    },
+    Migration {
+        version: 5,
+        name: "v5_people_faces_and_face_tags",
+        sql: MIGRATION_V5_SQL,
         disable_foreign_keys: true,
     },
 ];

@@ -243,6 +243,45 @@ pub const DEFAULT_MODEL_ARTIFACTS: &[ModelArtifact] = &[
         size_bytes: Some(885_098),
         size_hint_mib: Some(1),
     },
+    // Local CPU face detector: InsightFace SCRFD 10G with 5 landmarks (verified 2026-12-25)
+    ModelArtifact {
+        id: "faces-det",
+        artifact_id: "faces/det_10g",
+        kind: ModelKind::FaceDetector,
+        repo_id: "immich-app/buffalo_l",
+        revision: "d09715916a0778919a770c343533641e250b8699",
+        remote_path: "detection/model.onnx",
+        local_rel_path: "faces/det_10g.onnx",
+        expected_sha256: Some("5838f7fe053675b1c7a08b633df49e7af5495cee0493c7dcf6697200b85b5b91"),
+        size_bytes: Some(16_923_827),
+        size_hint_mib: Some(16),
+    },
+    // Local CPU face recognizer (default fast): ArcFace MobileFaceNet w600k_mbf 512-d (verified 2026-12-25)
+    ModelArtifact {
+        id: "faces-fast",
+        artifact_id: "faces/w600k_mbf",
+        kind: ModelKind::FaceRecognizer,
+        repo_id: "immich-app/buffalo_s",
+        revision: "0ff1751885575e62e084dff70549ce24a11fa5dc",
+        remote_path: "recognition/model.onnx",
+        local_rel_path: "faces/w600k_mbf.onnx",
+        expected_sha256: Some("9cc6e4a75f0e2bf0b1aed94578f144d15175f357bdc05e815e5c4a02b319eb4f"),
+        size_bytes: Some(13_616_099),
+        size_hint_mib: Some(13),
+    },
+    // Local CPU face recognizer (optional quality): ArcFace ResNet50 w600k_r50 512-d (verified 2026-12-25)
+    ModelArtifact {
+        id: "faces-quality",
+        artifact_id: "faces/w600k_r50",
+        kind: ModelKind::FaceRecognizer,
+        repo_id: "immich-app/buffalo_l",
+        revision: "d09715916a0778919a770c343533641e250b8699",
+        remote_path: "recognition/model.onnx",
+        local_rel_path: "faces/w600k_r50.onnx",
+        expected_sha256: Some("4c06341c33c2ca1f86781dab0e829f88ad5b64be9fba56e56bc9ebdefc619e43"),
+        size_bytes: Some(174_383_860),
+        size_hint_mib: Some(166),
+    },
 ];
 
 /// Validates that a manifest relative path contains only safe normal components
@@ -322,6 +361,7 @@ pub fn select_artifacts<'a>(
         let needle = match raw.to_ascii_lowercase().as_str() {
             "fast" => "qwen3-vl-4b",
             "quality" => "qwen3-vl-8b",
+            "faces" => "faces-fast",
             _ => *raw,
         };
         let mut matched_any = false;
@@ -352,8 +392,41 @@ pub fn select_artifacts<'a>(
                 }
             }
         }
+        // Automatically bundle SCRFD detector when pulling either Face recognizer profile.
+        if matches!(needle, "faces-fast" | "faces-quality") {
+            for det in manifest.iter().filter(|a| a.id == "faces-det") {
+                if !selected
+                    .iter()
+                    .any(|s: &&ModelArtifact| s.artifact_id == det.artifact_id)
+                {
+                    selected.push(det);
+                }
+            }
+        }
     }
     Ok(selected)
+}
+
+/// Resolves the local ONNX paths for the SCRFD face detector and active `ArcFace` recognizer.
+#[must_use]
+pub fn face_model_paths(config: &CasierConfig) -> (PathBuf, PathBuf) {
+    let models_dir =
+        expand_path(&config.paths.models_dir).unwrap_or_else(|_| config.paths.models_dir.clone());
+    let det_path = models_dir.join("faces/det_10g.onnx");
+    let rec_rel = if config.ai_faces.model_profile == "faces-quality" {
+        "faces/w600k_r50.onnx"
+    } else {
+        "faces/w600k_mbf.onnx"
+    };
+    let rec_path = models_dir.join(rec_rel);
+    (det_path, rec_path)
+}
+
+/// Returns `true` when both the SCRFD detector and configured `ArcFace` recognizer exist on disk.
+#[must_use]
+pub fn face_models_ready(config: &CasierConfig) -> bool {
+    let (det_path, rec_path) = face_model_paths(config);
+    det_path.is_file() && rec_path.is_file()
 }
 
 /// Standalone atomic downloader for [`DEFAULT_MODEL_ARTIFACTS`] (works without `casierd`).

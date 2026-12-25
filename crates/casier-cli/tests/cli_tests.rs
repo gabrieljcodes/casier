@@ -81,6 +81,7 @@ fn sample_detail(id: Uuid) -> ItemDetail {
         bundle_total_bytes: None,
         bundle_archetype: None,
         vlm_job_status: None,
+        faces: Vec::new(),
         item: sample_item(id, "Lighting Reference", ItemStatus::Archived),
         file: Some(sample_file(id)),
         event: None,
@@ -252,7 +253,12 @@ fn cli_parses_similar_and_models_subcommands() {
     .expect("models pull ids");
     match models_pull.command {
         Command::Models(args) => match args.command {
-            ModelsCommand::Pull { ids, all, verify } => {
+            ModelsCommand::Pull {
+                ids,
+                all,
+                verify,
+                ..
+            } => {
                 assert_eq!(ids, vec!["siglip2-base-patch16-256"]);
                 assert!(!all);
                 assert!(verify);
@@ -268,7 +274,12 @@ fn cli_parses_similar_and_models_subcommands() {
         Cli::try_parse_from(["casier", "models", "pull", "--all"]).expect("models pull all");
     match models_all.command {
         Command::Models(args) => match args.command {
-            ModelsCommand::Pull { ids, all, verify } => {
+            ModelsCommand::Pull {
+                ids,
+                all,
+                verify,
+                ..
+            } => {
                 let empty: [String; 0] = [];
                 assert_eq!(ids, empty);
                 assert!(all);

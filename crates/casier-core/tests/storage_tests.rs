@@ -168,13 +168,13 @@ fn file_db_enables_wal_idempotent_migrations_and_cascade_delete() {
     let mut db = Database::open(&db_path).expect("open db");
     assert_eq!(db.journal_mode().expect("journal mode"), "wal");
     assert!(db.foreign_keys_enabled().expect("foreign keys"));
-    assert_eq!(db.schema_version().expect("schema version"), 4);
+    assert_eq!(db.schema_version().expect("schema version"), 5);
 
     // Re-running migrations and reopening is idempotent.
-    assert_eq!(db.migrate().expect("re-migrate"), 4);
+    assert_eq!(db.migrate().expect("re-migrate"), 5);
     drop(db);
     let mut db = Database::open(&db_path).expect("reopen db");
-    assert_eq!(db.schema_version().expect("schema version after reopen"), 4);
+    assert_eq!(db.schema_version().expect("schema version after reopen"), 5);
 
     let parent = make_item(ItemKind::File, ItemStatus::Archived, "Parent Image", 100);
     let sidecar = make_item(ItemKind::File, ItemStatus::Archived, "Sidecar Notes", 101);
@@ -1074,10 +1074,10 @@ fn migration_v2_upgrades_v1_db_and_stores_mirror_md_path_without_file_entry() {
         .expect("insert v1 link");
     }
 
-    // Opening with Database::open runs migrations through v4 idempotently.
+    // Opening with Database::open runs migrations through v5 idempotently.
     let mut db = Database::open(&db_path).expect("upgrade to latest schema");
-    assert_eq!(db.schema_version().unwrap(), 4);
-    assert_eq!(db.migrate().unwrap(), 4);
+    assert_eq!(db.schema_version().unwrap(), 5);
+    assert_eq!(db.migrate().unwrap(), 5);
 
     let upgraded = items::get(db.conn(), legacy_id).unwrap().unwrap();
     assert_eq!(upgraded.kind, ItemKind::Link);

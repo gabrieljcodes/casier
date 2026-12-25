@@ -157,6 +157,8 @@ string_enum! {
         Vlm => "vlm",
         /// Extracted deterministically by CPU parsers/OCR.
         Extractor => "extractor",
+        /// Automatically attached via local CPU face recognition & people clustering.
+        Face => "face",
     }
 }
 
@@ -203,6 +205,8 @@ string_enum! {
         CpuOcr => "cpu_ocr",
         /// CPU ONNX embedding generation (`SigLIP` 2 / `multilingual-e5-small`).
         CpuEmbed => "cpu_embed",
+        /// Opt-in low-priority CPU ONNX face detection & clustering (`SCRFD` + `ArcFace`).
+        CpuFaces => "cpu_faces",
         /// Preemptible local GPU VLM classification and naming.
         GpuVlm => "gpu_vlm",
         /// One-shot GPU-gated `whisper-cli` audio/video transcription.

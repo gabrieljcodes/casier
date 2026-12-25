@@ -208,6 +208,9 @@ impl CasierClient {
         if let Some(ref tag) = query.tag {
             pairs.push(("tag", tag.clone()));
         }
+        if let Some(person_id) = query.person_id {
+            pairs.push(("person_id", person_id.to_string()));
+        }
         if let Some(pinned) = query.pinned {
             pairs.push(("pinned", pinned.to_string()));
         }
@@ -418,6 +421,63 @@ impl CasierClient {
     ) -> Result<casier_protocol::TranscribeResponse, ClientError> {
         let path = format!("/v1/items/{item_id}/transcribe");
         self.request_json::<(), _>(Method::POST, &path, None).await
+    }
+
+    /// Queries `GET /v1/people`.
+    pub async fn list_people(
+        &self,
+        query: &casier_protocol::ListPeopleQuery,
+    ) -> Result<casier_protocol::ListPeopleResponse, ClientError> {
+        let mut pairs = Vec::new();
+        if let Some(v) = query.include_unnamed {
+            pairs.push(("include_unnamed", v.to_string()));
+        }
+        if let Some(v) = query.include_ignored {
+            pairs.push(("include_ignored", v.to_string()));
+        }
+        if let Some(v) = query.min_faces {
+            pairs.push(("min_faces", v.to_string()));
+        }
+        if let Some(v) = query.limit {
+            pairs.push(("limit", v.to_string()));
+        }
+        let target = format!("/v1/people{}", build_query(&pairs));
+        self.request_json::<(), _>(Method::GET, &target, None).await
+    }
+
+    /// Sends `PATCH /v1/people/{id}` to name, rename, or ignore a person cluster.
+    pub async fn patch_person(
+        &self,
+        person_id: Uuid,
+        req: &casier_protocol::PatchPersonRequest,
+    ) -> Result<casier_protocol::PersonSummary, ClientError> {
+        let path = format!("/v1/people/{person_id}");
+        self.request_json(Method::PATCH, &path, Some(req)).await
+    }
+
+    /// Sends `POST /v1/people/merge` to merge two person clusters.
+    pub async fn merge_people(
+        &self,
+        req: &casier_protocol::MergePeopleRequest,
+    ) -> Result<casier_protocol::MergePeopleResponse, ClientError> {
+        self.request_json(Method::POST, "/v1/people/merge", Some(req))
+            .await
+    }
+
+    /// Fetches raw `96×96` `.webp` face avatar bytes from `GET /v1/faces/{id}/crop`.
+    pub async fn face_crop_bytes(&self, face_id: Uuid) -> Result<Bytes, ClientError> {
+        let path = format!("/v1/faces/{face_id}/crop");
+        self.request_raw(Method::GET, &path, "image/webp", None, Bytes::new())
+            .await
+    }
+
+    /// Sends `POST /v1/faces/scan` to enqueue retroactive `cpu_faces` jobs for eligible items.
+    pub async fn scan_faces(
+        &self,
+        req: &casier_protocol::FacesScanRequest,
+    ) -> Result<casier_protocol::FacesScanResponse, ClientError> {
+        self.request_json(Method::POST, "/v1/faces/scan", Some(req))
+            .await
     }
 
     /// Streams Server-Sent Events from `GET /v1/events` on a dedicated UDS connection.

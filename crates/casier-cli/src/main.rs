@@ -5,7 +5,8 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use casier_cli::cli::{
-    Cli, Command, ConfigCommand, GpuCommand, ModelsCommand, SimilarArgs, ThunarCommand,
+    Cli, Command, ConfigCommand, FacesCommand, GpuCommand, ModelsCommand, SimilarArgs,
+    ThunarCommand,
 };
 use casier_cli::client::{CasierClient, CliError};
 use casier_cli::{
@@ -199,6 +200,23 @@ async fn run_client_command(
                 )
             })
         }
+        Command::Faces(faces_args) => match faces_args.command {
+            FacesCommand::Scan { limit } => {
+                let resp = client
+                    .scan_faces(&casier_protocol::FacesScanRequest { limit })
+                    .await?;
+                emit(&resp, json_output, |r| {
+                    format!(
+                        "faces scan enqueued={}  skipped_existing={}  skipped_illustrated={}  models_ready={}  {}",
+                        r.enqueued,
+                        r.skipped_existing,
+                        r.skipped_illustrated,
+                        r.models_ready,
+                        r.message
+                    )
+                })
+            }
+        },
         Command::Reveal { target } => run_reveal(client, &target, json_output).await,
         Command::Config(_) | Command::Models(_) | Command::Thunar(_) | Command::Doctor => {
             unreachable!("handled above")
@@ -360,10 +378,18 @@ async fn run_models_command(
             let resp = ModelStatusResponse { models };
             emit(&resp, json_output, format::format_models_status)
         }
-        ModelsCommand::Pull { ids, all, verify } => {
+        ModelsCommand::Pull {
+            mut ids,
+            all,
+            faces,
+            verify,
+        } => {
+            if faces {
+                ids.push("faces".to_owned());
+            }
             if ids.is_empty() && !all {
                 return Err(CliError::InvalidModelsArgs(
-                    "specify one or more model IDs or pass --all".to_owned(),
+                    "specify one or more model IDs or pass --all / --faces".to_owned(),
                 ));
             }
             let models_dir = expand_path(&config.paths.models_dir)?;

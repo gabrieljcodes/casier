@@ -239,6 +239,14 @@ impl CasierClient {
         Ok(self.inner.transcribe_item(id).await?)
     }
 
+    /// Sends `POST /v1/faces/scan`.
+    pub async fn scan_faces(
+        &self,
+        req: &casier_protocol::FacesScanRequest,
+    ) -> Result<casier_protocol::FacesScanResponse, CliError> {
+        Ok(self.inner.scan_faces(req).await?)
+    }
+
     /// Streams Server-Sent Events from `GET /v1/events`.
     pub async fn stream_events<F>(&self, on_event: F) -> Result<(), CliError>
     where

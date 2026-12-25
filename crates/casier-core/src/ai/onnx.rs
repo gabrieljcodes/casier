@@ -51,7 +51,7 @@ fn ensure_ort_initialized() -> CoreResult<()> {
     }
 }
 
-fn build_cpu_session(model_path: &Path, intra_op_threads: usize) -> CoreResult<Session> {
+pub(crate) fn build_cpu_session(model_path: &Path, intra_op_threads: usize) -> CoreResult<Session> {
     ensure_ort_initialized()?;
     let threads = intra_op_threads.max(1);
     Session::builder()

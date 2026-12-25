@@ -4,6 +4,7 @@ pub mod files;
 pub mod items;
 pub mod jobs;
 pub mod ledger;
+pub mod people;
 pub mod relations;
 pub mod tags;
 pub mod vectors;

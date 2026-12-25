@@ -11,7 +11,7 @@ use casier_core::CoreResult;
 use casier_core::ai::{E5_DIMS, LazyCpuAiManager, SIGLIP2_DIMS};
 use casier_core::audio::{AudioTranscriber, WhisperCliTranscriber};
 use casier_core::db::Database;
-use casier_core::extract::CpuExtractor;
+use casier_core::extract::{CpuExtractor, FaceAiRuntime};
 use casier_core::fs::guard::SelfWriteGuard;
 use casier_core::gpu::{GpuProbe, LlamaServerSupervisor, NvmlProbe, VlmBackend, VramGate};
 use casier_core::inbox::{Notifier, SafeUreqFetcher, UrlFetcher, ZbusNotifier};
@@ -203,6 +203,8 @@ pub struct AppState {
     pub text_arena: Arc<RwLock<VectorArena>>,
     /// Lazy-loaded CPU ONNX manager (supports offline mock injection in tests).
     pub cpu_ai: Arc<LazyCpuAiManager>,
+    /// Lazy-loaded opt-in CPU ONNX face detection & recognition runtime (0 MiB VRAM).
+    pub face_ai: Arc<FaceAiRuntime>,
     /// Shared semaphore-bounded Tier 1 CPU extractor coordinator.
     pub extractor: Arc<CpuExtractor>,
     /// Hardware or mock GPU telemetry probe for the Tier 2 VRAM gate.
@@ -245,6 +247,7 @@ impl AppState {
         let (events_tx, _) = broadcast::channel(DEFAULT_EVENT_CHANNEL_CAPACITY);
         let (_shutdown_tx, shutdown_rx) = watch::channel(false);
         let cpu_ai = Arc::new(LazyCpuAiManager::from_config(&config));
+        let face_ai = Arc::new(FaceAiRuntime::new(config.ai_cpu.intra_op_threads));
         let extractor = Arc::new(CpuExtractor::from_config(&config));
         let gpu_probe: Arc<dyn GpuProbe> = if config.ai_gpu.enabled {
             Arc::new(NvmlProbe::load())
@@ -306,6 +309,7 @@ impl AppState {
             visual_arena: Arc::new(RwLock::new(VectorArena::new(SIGLIP2_DIMS))),
             text_arena: Arc::new(RwLock::new(VectorArena::new(E5_DIMS))),
             cpu_ai,
+            face_ai,
             extractor,
             gpu_probe,
             vram_gate,
@@ -522,6 +526,13 @@ impl AppState {
     #[must_use]
     pub fn with_cpu_ai(mut self, cpu_ai: Arc<LazyCpuAiManager>) -> Self {
         self.cpu_ai = cpu_ai;
+        self
+    }
+
+    /// Replaces the CPU ONNX face runtime (used for offline mock detector/embedder injection).
+    #[must_use]
+    pub fn with_face_ai(mut self, face_ai: Arc<FaceAiRuntime>) -> Self {
+        self.face_ai = face_ai;
         self
     }
 

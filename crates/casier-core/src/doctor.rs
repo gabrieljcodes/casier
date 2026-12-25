@@ -24,7 +24,7 @@ use crate::gpu::probe::{GpuProbe, NvmlProbe};
 use crate::models::list_model_status;
 
 /// Expected `SQLite` schema version for this `casier` build.
-pub const EXPECTED_SCHEMA_VERSION: i64 = 4;
+pub const EXPECTED_SCHEMA_VERSION: i64 = 5;
 
 /// Required `tesseract` traineddata languages for EN + PT-BR OCR.
 pub const REQUIRED_TESSERACT_LANGS: &[&str] = &["eng", "por"];
@@ -393,7 +393,7 @@ impl DoctorEnv for MockDoctorEnv {
     }
 }
 
-/// Runs all 11 standalone `casier doctor` checks and returns a summarized report.
+/// Runs all 12 standalone `casier doctor` checks and returns a summarized report.
 #[must_use]
 pub fn run_doctor(config: &CasierConfig, config_path: &Path, env: &dyn DoctorEnv) -> DoctorReport {
     let checks = vec![
@@ -402,6 +402,7 @@ pub fn run_doctor(config: &CasierConfig, config_path: &Path, env: &dyn DoctorEnv
         check_sqlite_db(config, env),
         check_ort_dylib(env),
         check_models(config, env),
+        check_faces(config, env),
         check_nvml(env),
         check_llama_server(config, env),
         check_external_tools(config, env),
@@ -722,6 +723,54 @@ fn check_models(config: &CasierConfig, env: &dyn DoctorEnv) -> DoctorCheck {
             "core CPU models installed ({core_installed}/{core_total} core, {optional_installed}/{optional_total} GPU artifacts)"
         ),
         hint: None,
+    }
+}
+
+fn check_faces(config: &CasierConfig, env: &dyn DoctorEnv) -> DoctorCheck {
+    let entries = env.probe_models(config);
+    let det_installed = entries
+        .iter()
+        .any(|e| e.id == "faces-det" && e.installed);
+    let rec_id = if config.ai_faces.model_profile == "faces-quality" {
+        "faces-quality"
+    } else {
+        "faces-fast"
+    };
+    let rec_installed = entries.iter().any(|e| e.id == rec_id && e.installed);
+
+    if !config.ai_faces.enabled {
+        let status_note = if det_installed && rec_installed {
+            "disabled (opt-in; local CPU ONNX models installed)"
+        } else {
+            "disabled (opt-in; run `casier models pull --faces` before enabling)"
+        };
+        return DoctorCheck {
+            name: "faces".to_owned(),
+            status: DoctorStatus::Ok,
+            detail: status_note.to_owned(),
+            hint: None,
+        };
+    }
+
+    if det_installed && rec_installed {
+        DoctorCheck {
+            name: "faces".to_owned(),
+            status: DoctorStatus::Ok,
+            detail: format!(
+                "enabled (local CPU ONNX SCRFD + {rec_id}, threshold {:.2})",
+                config.ai_faces.similarity_threshold
+            ),
+            hint: None,
+        }
+    } else {
+        DoctorCheck {
+            name: "faces".to_owned(),
+            status: DoctorStatus::Warn,
+            detail: format!(
+                "enabled but face ONNX models missing (det={det_installed}, rec={rec_id}:{rec_installed})"
+            ),
+            hint: Some("Run `casier models pull --faces` to download SCRFD + ArcFace ONNX models.".to_owned()),
+        }
     }
 }
 

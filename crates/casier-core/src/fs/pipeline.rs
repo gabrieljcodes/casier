@@ -140,6 +140,7 @@ impl OrganizerService {
                 bundle_total_bytes: None,
                 bundle_archetype: None,
                 vlm_job_status: None,
+                faces: Vec::new(),
                 item: prepared.item,
                 file: Some(prepared.file_entry),
                 event: None,
@@ -330,6 +331,7 @@ impl OrganizerService {
                 bundle_total_bytes: Some(scan.total_bytes),
                 bundle_archetype: Some(scan.archetype),
                 vlm_job_status: None,
+                faces: Vec::new(),
                 item,
                 file: Some(file_entry),
                 event: None,
@@ -1282,6 +1284,7 @@ pub fn build_item_detail(conn: &Connection, item_id: Uuid) -> CoreResult<Option<
     let bmeta = bundle_meta_from_json(&item.metadata_json);
     let vlm_job_status: Option<JobStatus> =
         jobs::get_by_item_and_kind(conn, item_id, JobKind::GpuVlm)?.map(|j| j.status);
+    let faces = crate::db::repos::people::list_faces_for_item(conn, item_id)?;
     Ok(Some(ItemDetail {
         transcript_source: item.transcript_source,
         transcript_lang: item.transcript_lang.clone(),
@@ -1289,6 +1292,7 @@ pub fn build_item_detail(conn: &Connection, item_id: Uuid) -> CoreResult<Option<
         bundle_total_bytes: bmeta.total_bytes,
         bundle_archetype: bmeta.archetype,
         vlm_job_status,
+        faces,
         item,
         file,
         event,

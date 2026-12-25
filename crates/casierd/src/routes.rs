@@ -11,13 +11,14 @@ use axum::extract::{Path as AxumPath, Query, Request, State};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post, put};
+use axum::routing::{get, patch, post, put};
 use axum::{Json, Router};
 use casier_core::CoreError;
 use casier_core::ai::f32_to_f16_le_bytes;
 use casier_core::db::repos::items::{ItemCursor, ItemListFilter};
-use casier_core::db::repos::{files, items, tags};
+use casier_core::db::repos::{files, items, jobs, people, tags};
 use casier_core::extract::bundle::{list_bundle_children, resolve_contained_bundle_child};
+use casier_core::extract::faces::{is_safe_face_crop_key, should_skip_illustrated};
 use casier_core::extract::pdf::render_pdf_cover;
 use casier_core::extract::thumb::{
     DEFAULT_PREVIEW_MAX_EDGE, MAX_PREVIEW_EDGE, encode_webp_preview, load_bounded_image,
@@ -33,16 +34,17 @@ use casier_core::search::rrf::{
 };
 use casier_protocol::api::{
     ApiError, BundleChildPreviewQuery, BundleChildrenQuery, BundleChildrenResponse, CategoryMeta,
-    ConfigResponse, DryRunResponse, ErrorCode, GpuActionResponse, InboxRequest, InboxResponse,
-    IngestRequest, IngestResponse, ItemDetail, ItemSort, ItemSummary, ListItemsQuery,
-    ListItemsResponse, ListView, MetaResponse, ModelStatusResponse, MoveRequest, MoveResponse,
-    PatchConfigRequest, PinRequest, PinResponse, ProfileSummaryDto, RetriageRequest,
-    RetriageResponse, SearchQuery, SearchResponse, SimilarFileRequest, SimilarQuery, SseEvent,
-    StatusResponse, TagMeta, TestProfileRequest, TestProfileResponse, UndoRequest, UndoResponse,
-    UpsertProfileRequest, ViewCounts,
+    ConfigResponse, DryRunResponse, ErrorCode, FacesScanRequest, FacesScanResponse,
+    GpuActionResponse, InboxRequest, InboxResponse, IngestRequest, IngestResponse, ItemDetail,
+    ItemSort, ItemSummary, ListItemsQuery, ListItemsResponse, ListPeopleQuery, ListPeopleResponse,
+    ListView, MergePeopleRequest, MergePeopleResponse, MetaResponse, ModelStatusResponse,
+    MoveRequest, MoveResponse, PatchConfigRequest, PatchPersonRequest, PersonSummary, PinRequest,
+    PinResponse, ProfileSummaryDto, RetriageRequest, RetriageResponse, SearchQuery, SearchResponse,
+    SimilarFileRequest, SimilarQuery, SseEvent, StatusResponse, TagMeta, TestProfileRequest,
+    TestProfileResponse, UndoRequest, UndoResponse, UpsertProfileRequest, ViewCounts,
 };
 use casier_protocol::config::{VlmProfile, VlmProfileKind, expand_path};
-use casier_protocol::domain::{GpuState, ItemKind, ItemStatus, JobStatus, SearchMode};
+use casier_protocol::domain::{GpuState, ItemKind, ItemStatus, JobKind, JobStatus, SearchMode};
 use chrono::Utc;
 use futures_util::stream::{self, Stream, StreamExt};
 use http::{StatusCode, header};
@@ -88,6 +90,11 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/dry-run", get(get_dry_run))
         .route("/v1/items/{id}/move", post(move_item))
         .route("/v1/items/{id}/pin", post(pin_item))
+        .route("/v1/people", get(list_people))
+        .route("/v1/people/{id}", patch(patch_person))
+        .route("/v1/people/merge", post(merge_people))
+        .route("/v1/faces/{id}/crop", get(get_face_crop))
+        .route("/v1/faces/scan", post(scan_faces))
         .route("/v1/undo", post(undo_batch))
         .route("/v1/events", get(sse_events))
         .with_state(state)
@@ -1089,6 +1096,7 @@ async fn list_items(
         exclude_statuses: view_exclude_statuses,
         category_slug: query.category,
         tag: query.tag,
+        person_id: query.person_id,
         pinned: query.pinned,
         blake3,
         path_candidates,
@@ -1609,6 +1617,14 @@ async fn build_config_response(state: &AppState) -> Result<ConfigResponse, HttpA
         audio_model_profile: cfg.ai_audio.model_profile.clone(),
         audio_max_transcribe_secs: cfg.ai_audio.max_transcribe_secs,
         audio_language: cfg.ai_audio.language.clone(),
+        faces_enabled: cfg.ai_faces.enabled,
+        faces_skip_illustrated: cfg.ai_faces.skip_illustrated,
+        faces_include_video_keyframes: cfg.ai_faces.include_video_keyframes,
+        faces_similarity_threshold: cfg.ai_faces.similarity_threshold,
+        faces_min_det_score: cfg.ai_faces.min_det_score,
+        faces_min_face_px: cfg.ai_faces.min_face_px,
+        faces_tag_prefix: cfg.ai_faces.tag_prefix.clone(),
+        faces_models_ready: state.face_ai.is_ready(&cfg),
     })
 }
 
@@ -1683,6 +1699,27 @@ async fn patch_config(
     }
     if let Some(lang) = req.audio_language {
         lang.trim().clone_into(&mut next_cfg.ai_audio.language);
+    }
+    if let Some(enabled) = req.faces_enabled {
+        next_cfg.ai_faces.enabled = enabled;
+    }
+    if let Some(skip) = req.faces_skip_illustrated {
+        next_cfg.ai_faces.skip_illustrated = skip;
+    }
+    if let Some(include_kf) = req.faces_include_video_keyframes {
+        next_cfg.ai_faces.include_video_keyframes = include_kf;
+    }
+    if let Some(th) = req.faces_similarity_threshold {
+        next_cfg.ai_faces.similarity_threshold = th;
+    }
+    if let Some(score) = req.faces_min_det_score {
+        next_cfg.ai_faces.min_det_score = score;
+    }
+    if let Some(min_px) = req.faces_min_face_px {
+        next_cfg.ai_faces.min_face_px = min_px;
+    }
+    if let Some(prefix) = req.faces_tag_prefix {
+        prefix.trim().clone_into(&mut next_cfg.ai_faces.tag_prefix);
     }
 
     state
@@ -2077,4 +2114,240 @@ async fn compute_move_feedback_embedding(state: &AppState, item_id: Uuid) -> Opt
             None
         }
     }
+}
+
+async fn list_people(
+    State(state): State<AppState>,
+    query_res: Result<Query<ListPeopleQuery>, QueryRejection>,
+) -> Result<Json<ListPeopleResponse>, HttpApiError> {
+    let query = extract_query(query_res)?;
+    let include_unnamed = query.include_unnamed.unwrap_or(false);
+    let include_ignored = query.include_ignored.unwrap_or(false);
+    let min_faces = query.min_faces.unwrap_or(2);
+    let limit = query.limit.unwrap_or(200).clamp(1, 500);
+
+    let resp = run_db(&state, move |db| {
+        people::list_people(db.conn(), include_unnamed, include_ignored, min_faces, limit)
+    })
+    .await?;
+    Ok(Json(resp))
+}
+
+async fn patch_person(
+    State(state): State<AppState>,
+    AxumPath(raw_id): AxumPath<String>,
+    payload: Result<Json<PatchPersonRequest>, JsonRejection>,
+) -> Result<Json<PersonSummary>, HttpApiError> {
+    let id = parse_uuid_param(&raw_id)?;
+    let req = extract_json(payload)?;
+    let tag_prefix = state.config().ai_faces.tag_prefix.clone();
+    let now_secs = now_unix_secs();
+
+    let updated = run_db(&state, move |db| {
+        db.with_transaction(|tx| people::patch_person(tx, id, &req, &tag_prefix, now_secs))
+    })
+    .await?;
+
+    Ok(Json(updated))
+}
+
+async fn merge_people(
+    State(state): State<AppState>,
+    payload: Result<Json<MergePeopleRequest>, JsonRejection>,
+) -> Result<Json<MergePeopleResponse>, HttpApiError> {
+    let req = extract_json(payload)?;
+    let now_secs = now_unix_secs();
+
+    let resp = run_db(&state, move |db| {
+        db.with_transaction(|tx| people::merge_people(tx, req.source_id, req.target_id, now_secs))
+    })
+    .await?;
+
+    Ok(Json(resp))
+}
+
+async fn get_face_crop(
+    State(state): State<AppState>,
+    AxumPath(raw_id): AxumPath<String>,
+) -> Result<Response, HttpApiError> {
+    let id = parse_uuid_param(&raw_id)?;
+    let crop_key = run_db(&state, move |db| people::get_face_crop_key(db.conn(), id))
+        .await?
+        .filter(|k| !k.trim().is_empty())
+        .ok_or_else(|| HttpApiError::not_found(format!("face crop {id} not found")))?;
+
+    if !is_safe_face_crop_key(&crop_key) {
+        return Err(HttpApiError::new(
+            StatusCode::BAD_REQUEST,
+            ErrorCode::ValidationFailed,
+            "invalid face crop key",
+        ));
+    }
+
+    let faces_root = state.config().paths.cache_dir.join("faces");
+    let candidate = faces_root.join(&crop_key);
+    let bytes = tokio::task::spawn_blocking(move || {
+        let contained = validate_within_root(&candidate, &faces_root)?;
+        let meta = match std::fs::metadata(&contained) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                return Err(CoreError::NotFound(format!(
+                    "face crop file `{crop_key}` not found"
+                )));
+            }
+            Err(err) => return Err(CoreError::Io(err)),
+        };
+        if !meta.file_type().is_file() {
+            return Err(CoreError::SecurityViolation(
+                "face crop path is not a regular file".to_owned(),
+            ));
+        }
+        std::fs::read(&contained).map_err(CoreError::Io)
+    })
+    .await
+    .map_err(|err| HttpApiError::internal(format!("worker task panicked: {err}")))?
+    .map_err(HttpApiError::from)?;
+
+    let response = (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "image/webp"),
+            (header::CACHE_CONTROL, "private, max-age=3600"),
+        ],
+        bytes,
+    )
+        .into_response();
+    Ok(response)
+}
+
+#[allow(clippy::too_many_lines)]
+async fn scan_faces(
+    State(state): State<AppState>,
+    payload: Result<Json<FacesScanRequest>, JsonRejection>,
+) -> Result<Json<FacesScanResponse>, HttpApiError> {
+    let req = match payload {
+        Ok(Json(req)) => req,
+        Err(_) => FacesScanRequest::default(),
+    };
+    let limit = req.limit.unwrap_or(200).clamp(1, 2000);
+    let cfg = state.config();
+    let models_ready = state.face_ai.is_ready(&cfg);
+    if !models_ready {
+        return Ok(Json(FacesScanResponse {
+            enqueued: 0,
+            skipped_illustrated: 0,
+            skipped_existing: 0,
+            models_ready: false,
+            message: "Face ONNX models missing — run `casier models pull --faces` first."
+                .to_owned(),
+        }));
+    }
+
+    let cfg_owned = (*cfg).clone();
+    let now_secs = now_unix_secs();
+    let (enqueued, skipped_illustrated, skipped_existing) = run_db(&state, move |db| {
+        let mut stmt = db.conn().prepare(
+            "SELECT i.id, i.category_slug, f.mime_type, f.ext
+             FROM items i
+             JOIN file_entries f ON f.item_id = i.id
+             WHERE i.kind = 'file'
+               AND i.status NOT IN ('duplicate', 'missing', 'ignored')
+               AND f.is_sidecar_of IS NULL
+             ORDER BY i.created_at DESC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, Option<String>>(2)?,
+                row.get::<_, Option<String>>(3)?,
+            ))
+        })?;
+        let mut candidates = Vec::new();
+        for row in rows {
+            candidates.push(row?);
+        }
+        drop(stmt);
+
+        let mut enqueued = 0_usize;
+        let mut skipped_illustrated = 0_usize;
+        let mut skipped_existing = 0_usize;
+
+        for (id_str, category_slug, mime_opt, ext_opt) in candidates {
+            if enqueued >= limit {
+                break;
+            }
+            let Ok(item_id) = Uuid::parse_str(&id_str) else {
+                continue;
+            };
+            let mime = mime_opt.as_deref().unwrap_or("");
+            let ext = ext_opt.as_deref().unwrap_or("");
+            let is_image = crate::worker::is_face_image_candidate(mime, ext);
+            let is_video = cfg_owned.ai_faces.include_video_keyframes
+                && crate::worker::is_face_video_candidate(mime, ext);
+            if !is_image && !is_video {
+                continue;
+            }
+            if people::has_faces_for_item(db.conn(), item_id)? {
+                skipped_existing += 1;
+                continue;
+            }
+            if let Some(existing_job) =
+                jobs::get_by_item_and_kind(db.conn(), item_id, JobKind::CpuFaces)?
+                && matches!(
+                    existing_job.status,
+                    JobStatus::Done | JobStatus::Queued | JobStatus::Running
+                )
+            {
+                skipped_existing += 1;
+                continue;
+            }
+            let item_tags: Vec<String> = tags::list_for_item(db.conn(), item_id)?
+                .into_iter()
+                .map(|t| t.slug)
+                .collect();
+            if should_skip_illustrated(&cfg_owned, category_slug.as_deref(), &item_tags) {
+                skipped_illustrated += 1;
+                continue;
+            }
+
+            let _ = jobs::enqueue(
+                db.conn(),
+                &jobs::EnqueueJob {
+                    item_id,
+                    kind: JobKind::CpuFaces,
+                    priority: -1,
+                    max_attempts: 3,
+                    run_after: now_secs,
+                },
+                now_secs,
+            )?;
+            enqueued += 1;
+        }
+
+        Ok((enqueued, skipped_illustrated, skipped_existing))
+    })
+    .await?;
+
+    let message = if enqueued == 0 {
+        format!(
+            "No new eligible items queued (skipped {skipped_existing} existing, {skipped_illustrated} illustrated)."
+        )
+    } else if !cfg.ai_faces.enabled {
+        format!(
+            "Queued {enqueued} items for cpu_faces (enable People & Faces in Settings to process)."
+        )
+    } else {
+        format!(
+            "Queued {enqueued} items for local CPU face detection (skipped {skipped_existing} existing, {skipped_illustrated} illustrated)."
+        )
+    };
+
+    Ok(Json(FacesScanResponse {
+        enqueued,
+        skipped_illustrated,
+        skipped_existing,
+        models_ready,
+        message,
+    }))
 }

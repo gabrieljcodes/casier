@@ -50,6 +50,7 @@ where
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn domain_enum_strings_match_sqlite_checks() {
     assert_enum_roundtrip(ItemKind::ALL, &["file", "link", "note", "event", "bundle"]);
     assert_enum_roundtrip(
@@ -76,7 +77,7 @@ fn domain_enum_strings_match_sqlite_checks() {
             "missing",
         ],
     );
-    assert_enum_roundtrip(TagSource::ALL, &["user", "rule", "vlm", "extractor"]);
+    assert_enum_roundtrip(TagSource::ALL, &["user", "rule", "vlm", "extractor", "face"]);
     assert_enum_roundtrip(VectorSpace::ALL, &["visual_siglip2", "text_e5"]);
     assert_enum_roundtrip(RelationKind::ALL, &["semantic", "duplicate_near", "user"]);
     assert_enum_roundtrip(
@@ -85,6 +86,7 @@ fn domain_enum_strings_match_sqlite_checks() {
             "cpu_extract",
             "cpu_ocr",
             "cpu_embed",
+            "cpu_faces",
             "gpu_vlm",
             "audio_transcribe",
             "url_fetch",
@@ -147,7 +149,16 @@ fn domain_enum_strings_match_sqlite_checks() {
     );
     assert_enum_roundtrip(
         ModelKind::ALL,
-        &["visual", "text", "vlm", "mmproj", "asr", "vad"],
+        &[
+            "visual",
+            "text",
+            "vlm",
+            "mmproj",
+            "asr",
+            "vad",
+            "face_detector",
+            "face_recognizer",
+        ],
     );
     assert_enum_roundtrip(DoctorStatus::ALL, &["ok", "warn", "fail"]);
     assert_enum_roundtrip(ThunarActionMode::ALL, &["install", "uninstall"]);
@@ -573,6 +584,7 @@ fn status_search_and_detail_roundtrip_json() {
         bundle_total_bytes: None,
         bundle_archetype: None,
         vlm_job_status: None,
+        faces: vec![],
         item,
         file: Some(file),
         event: Some(EventEntry {
@@ -707,6 +719,7 @@ fn marco1_dtos_roundtrip_json() {
         bundle_total_bytes: None,
         bundle_archetype: None,
         vlm_job_status: None,
+        faces: vec![],
     };
     let op = LedgerOp {
         id: 1,
@@ -1009,6 +1022,7 @@ dry_run = false
         bundle_total_bytes: None,
         bundle_archetype: None,
         vlm_job_status: None,
+        faces: vec![],
     };
     let related = RelatedItemSummary {
         item_id: related_id,

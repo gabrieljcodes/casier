@@ -178,8 +178,37 @@ pub fn detach_by_source(
     Ok(removed)
 }
 
-/// Lists tags assigned to `item_id`, ordered by provenance relevance (`user` > `vlm` > `rule`
-/// > `extractor`), then usage count descending and slug ascending.
+/// Detaches a specific tag slug from `item_id` ONLY when its provenance matches `source`
+/// (e.g., removing an automated `TagSource::Face` tag without touching `TagSource::User`).
+pub fn detach_by_slug_and_source(
+    conn: &Connection,
+    item_id: Uuid,
+    raw_slug: &str,
+    source: TagSource,
+) -> CoreResult<bool> {
+    let slug = normalize_slug(raw_slug)?;
+    let Some(tag) = get_by_slug(conn, &slug)? else {
+        return Ok(false);
+    };
+    let item_id_str = item_id.to_string();
+    let deleted = conn.execute(
+        "DELETE FROM item_tags WHERE item_id = ?1 AND tag_id = ?2 AND source = ?3",
+        params![item_id_str, tag.id, source.as_str()],
+    )?;
+    if deleted == 1 {
+        conn.execute(
+            "UPDATE tags SET usage_count = MAX(usage_count - 1, 0) WHERE id = ?1",
+            params![tag.id],
+        )?;
+        sync_item_fts(conn, &item_id_str)?;
+        Ok(true)
+    } else {
+        Ok(false)
+    }
+}
+
+/// Lists tags assigned to `item_id`, ordered by provenance relevance (`user` > `face` > `vlm`
+/// > `rule` > `extractor`), then usage count descending and slug ascending.
 ///
 /// # Errors
 /// Returns `CoreError::Sqlite` or `CoreError::InvalidInput` on invalid stored `source`.
@@ -191,9 +220,10 @@ pub fn list_for_item(conn: &Connection, item_id: Uuid) -> CoreResult<Vec<TagAssi
          WHERE it.item_id = ?1
          ORDER BY CASE it.source
                     WHEN 'user' THEN 0
-                    WHEN 'vlm' THEN 1
-                    WHEN 'rule' THEN 2
-                    ELSE 3
+                    WHEN 'face' THEN 1
+                    WHEN 'vlm' THEN 2
+                    WHEN 'rule' THEN 3
+                    ELSE 4
                   END ASC,
                   t.usage_count DESC,
                   t.slug ASC",
@@ -242,9 +272,10 @@ pub fn list_tags_for_items_batch(
          ORDER BY it.item_id ASC,
                   CASE it.source
                     WHEN 'user' THEN 0
-                    WHEN 'vlm' THEN 1
-                    WHEN 'rule' THEN 2
-                    ELSE 3
+                    WHEN 'face' THEN 1
+                    WHEN 'vlm' THEN 2
+                    WHEN 'rule' THEN 3
+                    ELSE 4
                   END ASC,
                   t.usage_count DESC,
                   t.slug ASC"

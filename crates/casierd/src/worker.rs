@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 
 use casier_core::ai::f32_to_f16_le_bytes;
 use casier_core::db::repos::{events, files, items, jobs, tags, vectors};
+use casier_core::extract::faces::{process_item_faces, should_skip_illustrated};
 use casier_core::extract::pdf::render_pdf_cover;
 use casier_core::extract::thumb::load_bounded_image;
 use casier_core::extract::video::extract_video_keyframes;
@@ -458,7 +459,12 @@ pub async fn process_next_cpu_job(state: &AppState) -> bool {
         let mut db_guard = db.lock().unwrap_or_else(PoisonError::into_inner);
         jobs::claim_next(
             db_guard.conn_mut(),
-            &[JobKind::CpuExtract, JobKind::CpuOcr, JobKind::CpuEmbed],
+            &[
+                JobKind::CpuExtract,
+                JobKind::CpuOcr,
+                JobKind::CpuEmbed,
+                JobKind::CpuFaces,
+            ],
             now_secs,
         )
     })
@@ -488,6 +494,7 @@ pub async fn process_next_cpu_job(state: &AppState) -> bool {
         JobKind::CpuExtract => execute_cpu_extract(state, job.item_id).await,
         JobKind::CpuOcr => execute_cpu_ocr(state, job.item_id).await,
         JobKind::CpuEmbed => execute_cpu_embed(state, job.item_id).await,
+        JobKind::CpuFaces => execute_cpu_faces(state, job.item_id).await,
         JobKind::GpuVlm | JobKind::AudioTranscribe | JobKind::UrlFetch => Ok(None),
     };
 
@@ -687,7 +694,156 @@ async fn execute_cpu_extract(
     // Tier 1 zero-waste subtitle/audio cascade (sidecar -> embedded -> audio_transcribe).
     run_tier1_subtitle_cascade(state, item_id, &path, ext, probed_duration).await;
 
+    // Opt-in low-priority CPU face detection job when enabled and models are ready.
+    maybe_enqueue_cpu_faces(state, item_id, mime, ext).await;
+
     Ok(Some(item.status))
+}
+
+async fn maybe_enqueue_cpu_faces(state: &AppState, item_id: Uuid, mime: &str, ext: &str) {
+    let cfg = state.config();
+    if !cfg.ai_faces.enabled || !state.face_ai.is_ready(&cfg) {
+        return;
+    }
+    let is_image = is_face_image_candidate(mime, ext);
+    let is_video = cfg.ai_faces.include_video_keyframes && is_face_video_candidate(mime, ext);
+    if !is_image && !is_video {
+        return;
+    }
+    let db = state.db.clone();
+    let now_secs = now_unix_secs();
+    let _ = tokio::task::spawn_blocking(move || {
+        let db_guard = db.lock().unwrap_or_else(PoisonError::into_inner);
+        let _ = jobs::enqueue(
+            db_guard.conn(),
+            &jobs::EnqueueJob {
+                item_id,
+                kind: JobKind::CpuFaces,
+                priority: -1,
+                max_attempts: 3,
+                run_after: now_secs,
+            },
+            now_secs,
+        );
+    })
+    .await;
+}
+
+pub(crate) fn is_face_image_candidate(mime: &str, ext: &str) -> bool {
+    let m = mime.trim().to_ascii_lowercase();
+    let e = ext.trim().trim_start_matches('.').to_ascii_lowercase();
+    m.starts_with("image/")
+        || matches!(
+            e.as_str(),
+            "png" | "jpg" | "jpeg" | "webp" | "bmp" | "tif" | "tiff"
+        )
+}
+
+pub(crate) fn is_face_video_candidate(mime: &str, ext: &str) -> bool {
+    let m = mime.trim().to_ascii_lowercase();
+    let e = ext.trim().trim_start_matches('.').to_ascii_lowercase();
+    m.starts_with("video/")
+        || matches!(e.as_str(), "mp4" | "mkv" | "webm" | "mov" | "avi" | "m4v")
+}
+
+async fn execute_cpu_faces(
+    state: &AppState,
+    item_id: Uuid,
+) -> casier_core::CoreResult<Option<ItemStatus>> {
+    let cfg = state.config();
+    if !cfg.ai_faces.enabled {
+        return Ok(None);
+    }
+    if !state.face_ai.is_ready(&cfg) {
+        tracing::debug!(item_id = %item_id, "skipping cpu_faces job: face ONNX models missing");
+        return Ok(None);
+    }
+
+    let (Some(item), Some(file)) = load_item_and_file(state, item_id).await? else {
+        return Ok(None);
+    };
+    let path = PathBuf::from(&file.current_path);
+    if !path.is_file() {
+        return Ok(None);
+    }
+
+    // Check skip_illustrated before decoding media.
+    let item_tags = {
+        let db = state.db.clone();
+        tokio::task::spawn_blocking(move || {
+            let db_guard = db.lock().unwrap_or_else(PoisonError::into_inner);
+            tags::list_for_item(db_guard.conn(), item_id)
+                .map(|rows| rows.into_iter().map(|t| t.slug).collect::<Vec<_>>())
+        })
+        .await
+        .map_err(|err| casier_core::CoreError::Io(std::io::Error::other(err.to_string())))??
+    };
+    if should_skip_illustrated(&cfg, item.category_slug.as_deref(), &item_tags) {
+        return Ok(None);
+    }
+
+    let mime = file.mime_type.as_deref().unwrap_or("");
+    let ext = file.ext.as_deref().unwrap_or("");
+    let frames: Vec<(Option<u32>, DynamicImage)> = if is_face_image_candidate(mime, ext) {
+        let p = path.clone();
+        let img = tokio::task::spawn_blocking(move || load_bounded_image(&p))
+            .await
+            .map_err(|err| casier_core::CoreError::Io(std::io::Error::other(err.to_string())))??;
+        vec![(None, img)]
+    } else if cfg.ai_faces.include_video_keyframes && is_face_video_candidate(mime, ext) {
+        let timeout = Duration::from_secs(cfg.ai_cpu.subprocess_timeout_secs.max(1));
+        match extract_video_keyframes(&path, timeout).await {
+            Ok(kf) => kf
+                .into_iter()
+                .enumerate()
+                .map(|(idx, img)| (Some(u32::try_from(idx).unwrap_or(0)), img))
+                .collect(),
+            Err(err) => {
+                tracing::debug!(item_id = %item_id, error = %err, "cpu_faces keyframe extract failed");
+                Vec::new()
+            }
+        }
+    } else {
+        Vec::new()
+    };
+
+    if frames.is_empty() {
+        return Ok(None);
+    }
+
+    let permit = state
+        .cpu_ai
+        .inference_semaphore()
+        .acquire_owned()
+        .await
+        .map_err(|_| casier_core::CoreError::Conflict("cpu inference semaphore closed".to_owned()))?;
+    let face_ai = state.face_ai.clone();
+    let db = state.db.clone();
+    let cfg_owned = (*cfg).clone();
+    let now_secs = now_unix_secs();
+
+    let detected = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let (detector, embedder) = face_ai.get_or_load(&cfg_owned)?;
+        let mut db_guard = db.lock().unwrap_or_else(PoisonError::into_inner);
+        process_item_faces(
+            &mut db_guard,
+            &cfg_owned,
+            item_id,
+            detector.as_ref(),
+            embedder.as_ref(),
+            &frames,
+            now_secs,
+        )
+    })
+    .await
+    .map_err(|err| casier_core::CoreError::Io(std::io::Error::other(err.to_string())))??;
+
+    if detected.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(item.status))
+    }
 }
 
 #[allow(clippy::too_many_lines)]
@@ -1197,9 +1353,10 @@ fn run_idle_unload_sweep(state: &AppState) {
     if idle_secs == 0 {
         return;
     }
-    let _ = state
-        .cpu_ai
-        .unload_if_idle(Instant::now(), Duration::from_secs(idle_secs));
+    let now = Instant::now();
+    let idle = Duration::from_secs(idle_secs);
+    let _ = state.cpu_ai.unload_if_idle(now, idle);
+    let _ = state.face_ai.unload_if_idle(now, idle);
 }
 
 fn spawn_reminder_worker(state: AppState, mut shutdown: watch::Receiver<bool>) -> JoinHandle<()> {

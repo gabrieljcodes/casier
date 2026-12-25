@@ -4,6 +4,7 @@
 
 pub mod archive;
 pub mod bundle;
+pub mod faces;
 pub mod ocr;
 pub mod pdf;
 pub mod subprocess;
@@ -28,6 +29,12 @@ pub use bundle::{
     BUNDLE_HASH_PREFIX, BundleExtracted, BundleScanResult, MAX_BUNDLE_DEPTH, MAX_BUNDLE_ENTRIES,
     build_bundle_collage_2x2, build_bundle_manifest_text, default_category_for_archetype,
     extract_bundle, is_bundle_manifest_hash, scan_bundle_metadata, strip_bundle_hash_prefix,
+};
+pub use faces::{
+    ALIGNED_FACE_SIZE, ARCFACE_REF_112, ArcFaceOrtEmbedder, DetectedFace, FACE_CROP_SIZE,
+    FaceAiRuntime, FaceDetector, FaceEmbedder, MockFaceDetector, MockFaceEmbedder,
+    ScrfdOrtDetector, Similarity2D, align_face_112x112, estimate_similarity_5pt,
+    is_safe_face_crop_key, process_item_faces, should_skip_illustrated, write_face_crop_webp,
 };
 pub use ocr::run_tesseract_ocr;
 pub use pdf::{extract_pdf_text, render_pdf_cover};

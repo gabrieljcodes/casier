@@ -401,6 +401,10 @@ pub enum ModelKind {
     Asr,
     /// Voice Activity Detection GGML model (`ggml-silero-*.bin`).
     Vad,
+    /// Local CPU face detection ONNX model (`SCRFD`).
+    FaceDetector,
+    /// Local CPU face recognition ONNX model (`ArcFace`).
+    FaceRecognizer,
 }
 
 impl ModelKind {
@@ -412,6 +416,8 @@ impl ModelKind {
         Self::Mmproj,
         Self::Asr,
         Self::Vad,
+        Self::FaceDetector,
+        Self::FaceRecognizer,
     ];
 
     /// Returns the canonical `snake_case` identifier.
@@ -424,6 +430,8 @@ impl ModelKind {
             Self::Mmproj => "mmproj",
             Self::Asr => "asr",
             Self::Vad => "vad",
+            Self::FaceDetector => "face_detector",
+            Self::FaceRecognizer => "face_recognizer",
         }
     }
 }
@@ -445,6 +453,8 @@ impl FromStr for ModelKind {
             "mmproj" => Ok(Self::Mmproj),
             "asr" => Ok(Self::Asr),
             "vad" => Ok(Self::Vad),
+            "face_detector" => Ok(Self::FaceDetector),
+            "face_recognizer" => Ok(Self::FaceRecognizer),
             other => Err(ProtocolError::InvalidEnumValue {
                 enum_name: "ModelKind",
                 value: other.to_owned(),
@@ -745,6 +755,8 @@ pub struct ListItemsQuery {
     pub category: Option<String>,
     /// Optional filter by canonical tag slug.
     pub tag: Option<String>,
+    /// Optional filter by detected person UUID (`faces.person_id`).
+    pub person_id: Option<Uuid>,
     /// Optional filter by pinned flag.
     pub pinned: Option<bool>,
     /// Optional filter by exact `BLAKE3` digest (for duplicate grouping/inspection).
@@ -860,6 +872,146 @@ pub struct ItemDetail {
     /// Current lifecycle status of this item's `gpu_vlm` background job, if any.
     #[serde(default)]
     pub vlm_job_status: Option<JobStatus>,
+    /// Detected faces attached to this item (photos and/or video keyframes).
+    #[serde(default)]
+    pub faces: Vec<FaceSummary>,
+}
+
+/// Detected face summary exposed on [`ItemDetail`] and face management routes.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FaceSummary {
+    /// Face record `UUIDv7`.
+    pub id: Uuid,
+    /// Owning item `UUIDv7`.
+    pub item_id: Uuid,
+    /// Assigned person cluster `UUIDv7`, if clustered.
+    #[serde(default)]
+    pub person_id: Option<Uuid>,
+    /// Display name of the assigned person, when named.
+    #[serde(default)]
+    pub person_name: Option<String>,
+    /// Canonical tag slug propagated for this person, when named.
+    #[serde(default)]
+    pub person_tag_slug: Option<String>,
+    /// Normalized or pixel bounding box X origin.
+    pub bbox_x: f32,
+    /// Normalized or pixel bounding box Y origin.
+    pub bbox_y: f32,
+    /// Bounding box width.
+    pub bbox_w: f32,
+    /// Bounding box height.
+    pub bbox_h: f32,
+    /// Face detector confidence score in `[0.0, 1.0]`.
+    pub det_score: f32,
+    /// Safe face crop key under `<cache_dir>/faces/` (e.g. `"<uuid>.webp"`).
+    pub crop_key: String,
+    /// Optional video keyframe index (`0..=2`) when detected on a video keyframe.
+    #[serde(default)]
+    pub source_frame: Option<u32>,
+}
+
+/// Person cluster summary returned by `GET /v1/people` and `PATCH /v1/people/{id}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersonSummary {
+    /// Person cluster `UUIDv7`.
+    pub id: Uuid,
+    /// Human-assigned name (`None` while unnamed).
+    #[serde(default)]
+    pub name: Option<String>,
+    /// Canonical tag slug applied when named (e.g. `"ana"` or `"person-ana"`).
+    #[serde(default)]
+    pub tag_slug: Option<String>,
+    /// Representative face `UUIDv7` used to fetch `/v1/faces/{id}/crop`.
+    #[serde(default)]
+    pub cover_face_id: Option<Uuid>,
+    /// Number of faces assigned to this person cluster.
+    pub face_count: u64,
+    /// Whether this cluster is hidden/ignored.
+    pub ignored: bool,
+    /// Unix epoch timestamp (seconds) when created.
+    pub created_at: i64,
+    /// Unix epoch timestamp (seconds) when last updated.
+    pub updated_at: i64,
+}
+
+/// Query parameters for `GET /v1/people`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ListPeopleQuery {
+    /// Include unnamed clusters (`name IS NULL`).
+    pub include_unnamed: Option<bool>,
+    /// Include ignored clusters (`ignored = 1`).
+    pub include_ignored: Option<bool>,
+    /// Minimum number of faces required for unnamed clusters (default `1` or `2`).
+    pub min_faces: Option<u64>,
+    /// Optional maximum clusters returned.
+    pub limit: Option<usize>,
+}
+
+/// Response payload for `GET /v1/people`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListPeopleResponse {
+    /// Matching person clusters ordered named-first then by `face_count DESC`.
+    pub people: Vec<PersonSummary>,
+    /// Total non-ignored named people in the database.
+    pub named_count: usize,
+    /// Total non-ignored unnamed clusters meeting `min_faces`.
+    pub unnamed_count: usize,
+    /// Total ignored clusters in the database.
+    pub ignored_count: usize,
+}
+
+/// Request payload for `PATCH /v1/people/{id}`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PatchPersonRequest {
+    /// Set or update the person's display name (empty string clears name & removes face tags).
+    pub name: Option<String>,
+    /// Mark or unmark the cluster as ignored (ignoring also strips its auto face tags).
+    pub ignored: Option<bool>,
+}
+
+/// Request payload for `POST /v1/people/merge`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MergePeopleRequest {
+    /// Cluster whose faces will be moved into `target_id` and then deleted.
+    pub source_id: Uuid,
+    /// Surviving destination cluster.
+    pub target_id: Uuid,
+}
+
+/// Response payload for `POST /v1/people/merge`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MergePeopleResponse {
+    /// Updated surviving destination person cluster.
+    pub person: PersonSummary,
+    /// Number of faces reassigned from `source_id` to `target_id`.
+    pub moved_faces: usize,
+    /// Number of distinct items whose tags/FTS were updated.
+    pub updated_items: usize,
+}
+
+/// Request payload for `POST /v1/faces/scan` (`casier faces scan`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FacesScanRequest {
+    /// Maximum number of eligible items to enqueue for `cpu_faces` (default `200`, max `2000`).
+    pub limit: Option<usize>,
+}
+
+/// Response payload for `POST /v1/faces/scan`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FacesScanResponse {
+    /// Number of `cpu_faces` jobs newly queued or re-queued.
+    pub enqueued: usize,
+    /// Number of candidate items skipped because they matched `skip_illustrated`.
+    pub skipped_illustrated: usize,
+    /// Number of candidate items skipped because they already had completed `cpu_faces` or faces.
+    pub skipped_existing: usize,
+    /// Whether required local ONNX face models (`SCRFD` + `ArcFace`) are installed.
+    pub models_ready: bool,
+    /// Human-readable summary message.
+    pub message: String,
 }
 
 /// Optional calendar event metadata supplied via [`InboxRequest`].
@@ -1338,7 +1490,8 @@ pub struct ProfileSummaryDto {
 }
 
 /// Redacted runtime configuration snapshot returned by `GET /v1/config`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ConfigResponse {
     /// Whether `dry_run` simulation mode is active.
     pub dry_run: bool,
@@ -1387,6 +1540,30 @@ pub struct ConfigResponse {
     /// Default transcription language (`"auto"`, `"pt"`, `"en"`, ...).
     #[serde(default = "default_audio_lang")]
     pub audio_language: String,
+    /// Opt-in local CPU face detection & people clustering toggle (`[ai_faces].enabled`).
+    #[serde(default)]
+    pub faces_enabled: bool,
+    /// Whether illustrated/anime items are skipped during face detection.
+    #[serde(default = "default_faces_true")]
+    pub faces_skip_illustrated: bool,
+    /// Whether video keyframes are scanned for faces.
+    #[serde(default = "default_faces_true")]
+    pub faces_include_video_keyframes: bool,
+    /// Cosine similarity clustering threshold (`0.58` strict / `0.50` balanced / `0.42` loose).
+    #[serde(default = "default_faces_threshold")]
+    pub faces_similarity_threshold: f32,
+    /// Minimum face detector confidence score.
+    #[serde(default = "default_faces_det_score")]
+    pub faces_min_det_score: f32,
+    /// Minimum face bounding-box side in pixels.
+    #[serde(default = "default_faces_min_px")]
+    pub faces_min_face_px: u32,
+    /// Optional prefix applied to auto-generated person tag slugs.
+    #[serde(default)]
+    pub faces_tag_prefix: String,
+    /// Whether the required local CPU ONNX face models (`SCRFD` + `ArcFace`) are installed.
+    #[serde(default)]
+    pub faces_models_ready: bool,
 }
 
 const fn default_audio_enabled() -> bool {
@@ -1405,8 +1582,24 @@ fn default_audio_lang() -> String {
     "auto".to_owned()
 }
 
+const fn default_faces_true() -> bool {
+    true
+}
+
+const fn default_faces_threshold() -> f32 {
+    0.50
+}
+
+const fn default_faces_det_score() -> f32 {
+    0.65
+}
+
+const fn default_faces_min_px() -> u32 {
+    40
+}
+
 /// Partial update payload accepted by `PATCH /v1/config`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct PatchConfigRequest {
     /// Switch active VLM profile in runtime (with automatic local/remote hot-swap).
     #[serde(default)]
@@ -1453,6 +1646,27 @@ pub struct PatchConfigRequest {
     /// Update `ai_audio.language`.
     #[serde(default)]
     pub audio_language: Option<String>,
+    /// Update `ai_faces.enabled`.
+    #[serde(default)]
+    pub faces_enabled: Option<bool>,
+    /// Update `ai_faces.skip_illustrated`.
+    #[serde(default)]
+    pub faces_skip_illustrated: Option<bool>,
+    /// Update `ai_faces.include_video_keyframes`.
+    #[serde(default)]
+    pub faces_include_video_keyframes: Option<bool>,
+    /// Update `ai_faces.similarity_threshold`.
+    #[serde(default)]
+    pub faces_similarity_threshold: Option<f32>,
+    /// Update `ai_faces.min_det_score`.
+    #[serde(default)]
+    pub faces_min_det_score: Option<f32>,
+    /// Update `ai_faces.min_face_px`.
+    #[serde(default)]
+    pub faces_min_face_px: Option<u32>,
+    /// Update `ai_faces.tag_prefix`.
+    #[serde(default)]
+    pub faces_tag_prefix: Option<String>,
 }
 
 /// Response payload for `POST /v1/items/{id}/transcribe` (`casier transcribe`).
