@@ -1,18 +1,19 @@
 //! Swiss Brutalism `PeopleModal` for reviewing unnamed face clusters, naming people,
 //! merging duplicate clusters, ignoring false positives, and filtering the catalog by person.
 //!
-//! Strictly Thin Client: fetches clusters and `96×96` `.webp` crops exclusively through
-//! [`DaemonBridge`] and drops face crop GPU textures via `ThumbCacheEntity::clear_face_crops`
-//! (`cx.drop_image`) whenever closed.
+//! Virtualized with `gpui::uniform_list` (4 cards per row, uniform row height) so even
+//! hundreds of clusters only fetch and decode the ~20–24 face crops currently visible in
+//! the viewport — zero LRU thrashing and explicit `cx.drop_image` on close.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use casier_protocol::{
     ListPeopleQuery, MergePeopleRequest, PatchPersonRequest, PersonSummary, UiLocale,
 };
 use gpui::{
-    Context, Entity, EventEmitter, Focusable, ObjectFit, SharedString, Subscription, Window, div,
-    img, prelude::*, px,
+    AnyElement, Context, Entity, EventEmitter, Focusable, ObjectFit, SharedString, Subscription,
+    UniformListScrollHandle, Window, div, img, prelude::*, px, uniform_list,
 };
 use uuid::Uuid;
 
@@ -21,12 +22,15 @@ use crate::components::{TextInput, TextInputEvent};
 use crate::i18n;
 use crate::state::NavEntity;
 use crate::theme::{FONT_MONO, FONT_SANS, Theme, font_size, tabular_nums};
-use crate::thumbs::{ThumbCacheEntity, ThumbLookup};
+use crate::thumbs::{ThumbCacheEntity, ThumbCacheKey, ThumbLookup};
+
+const PEOPLE_COLS: usize = 4;
+const PEOPLE_ROW_HEIGHT: f32 = 128.0;
 
 /// Active filter tab inside [`PeopleModal`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum PeopleTab {
-    /// Unnamed clusters with `>= 2` faces awaiting human naming.
+    /// Unnamed clusters awaiting human naming.
     #[default]
     Unnamed,
     /// Named people actively propagating `TagSource::Face` tags.
@@ -50,13 +54,15 @@ pub enum PeopleModalEvent {
     Toast { ok: bool, text: String },
 }
 
-/// Broad Swiss Brutalism modal displaying `96×96` face avatar clusters for People & Faces.
+/// Broad Swiss Brutalism modal displaying virtualized `96×96` face avatar clusters for People & Faces.
 pub struct PeopleModal {
     bridge: Option<Arc<DaemonBridge>>,
     nav: Entity<NavEntity>,
     thumbs: Entity<ThumbCacheEntity>,
     theme: Theme,
+    scroll_handle: UniformListScrollHandle,
     active_tab: PeopleTab,
+    show_singletons: bool,
     people: Vec<PersonSummary>,
     named_count: usize,
     unnamed_count: usize,
@@ -64,7 +70,7 @@ pub struct PeopleModal {
     loading: bool,
     busy: bool,
     feedback: Option<Result<String, String>>,
-    /// Cluster currently being named/renamed using `name_input`.
+    /// Cluster currently being named/renamed using the top inline `name_input` bar.
     editing_person_id: Option<Uuid>,
     /// Cluster currently selected as the `source_id` of an in-progress merge.
     merging_source_id: Option<Uuid>,
@@ -85,24 +91,27 @@ impl PeopleModal {
         let name_input = cx.new(|cx| TextInput::new("Person name...", cx));
         let nav_sub = cx.observe(&nav, |_, _, cx| cx.notify());
         let thumbs_sub = cx.observe(&thumbs, |_, _, cx| cx.notify());
-        let input_sub = cx.subscribe(&name_input, |this, _, event: &TextInputEvent, cx| match event {
-            TextInputEvent::Submitted(_) => this.submit_inline_name(cx),
-            TextInputEvent::Escaped => {
-                if this.editing_person_id.take().is_some() {
-                    cx.notify();
-                } else {
-                    cx.emit(PeopleModalEvent::EscapePressed);
+        let input_sub =
+            cx.subscribe(&name_input, |this, _, event: &TextInputEvent, cx| match event {
+                TextInputEvent::Submitted(_) => this.submit_inline_name(cx),
+                TextInputEvent::Escaped => {
+                    if this.editing_person_id.take().is_some() {
+                        cx.notify();
+                    } else {
+                        cx.emit(PeopleModalEvent::EscapePressed);
+                    }
                 }
-            }
-            TextInputEvent::Changed(_) => {}
-        });
+                TextInputEvent::Changed(_) => {}
+            });
 
         Self {
             bridge,
             nav,
             thumbs,
             theme: Theme::archival_dark(),
+            scroll_handle: UniformListScrollHandle::new(),
             active_tab: PeopleTab::Unnamed,
+            show_singletons: false,
             people: Vec::new(),
             named_count: 0,
             unnamed_count: 0,
@@ -148,7 +157,7 @@ impl PeopleModal {
         cx.notify();
     }
 
-    /// Loads all named, unnamed (`min_faces = 1` so single-face items can also be named),
+    /// Loads named, unnamed (`min_faces = 2` by default, or `1` when `show_singletons`),
     /// and ignored clusters from `GET /v1/people`.
     pub fn refresh_from_daemon(&mut self, cx: &mut Context<Self>) {
         let Some(ref bridge) = self.bridge else {
@@ -158,10 +167,11 @@ impl PeopleModal {
         self.feedback = None;
         cx.notify();
 
+        let min_faces = if self.show_singletons { 1 } else { 2 };
         let rx = bridge.fetch_people(ListPeopleQuery {
             include_unnamed: Some(true),
             include_ignored: Some(true),
-            min_faces: Some(1),
+            min_faces: Some(min_faces),
             limit: Some(300),
         });
         cx.spawn(async move |this, cx| {
@@ -377,6 +387,217 @@ impl PeopleModal {
             .cloned()
             .collect()
     }
+
+    #[allow(clippy::too_many_lines)]
+    fn render_person_card(
+        &self,
+        person: &PersonSummary,
+        locale: UiLocale,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let t = self.theme;
+        let s = i18n::strings(locale);
+        let person_id = person.id;
+        let merging_source = self.merging_source_id;
+        let is_merging_src = merging_source == Some(person_id);
+        let is_merge_target = merging_source.is_some_and(|src| src != person_id);
+        let is_editing = self.editing_person_id == Some(person_id);
+
+        let avatar_img = person.cover_face_id.and_then(|fid| {
+            let bridge_ref = self.bridge.as_ref();
+            let lookup = self.thumbs.update(cx, |cache, cx| {
+                cache.lookup_or_request_face_crop(fid, bridge_ref, cx)
+            });
+            match lookup {
+                ThumbLookup::Ready(im) => Some(im),
+                ThumbLookup::Loading | ThumbLookup::Missing => None,
+            }
+        });
+
+        let display_name = person
+            .name
+            .clone()
+            .unwrap_or_else(|| s.people_unnamed_label.to_owned());
+        let count_label = format!("{} {}", person.face_count, s.people_faces_unit);
+        let person_for_edit = person.clone();
+        let person_for_filter = person.clone();
+
+        let mut actions = div().flex().flex_row().flex_wrap().gap(px(4.0));
+        if is_merge_target {
+            let src = merging_source.unwrap_or(person_id);
+            actions = actions.child(modal_btn(
+                SharedString::from(format!("ppl-merge-pick-{person_id}")),
+                s.people_btn_merge_pick,
+                true,
+                self.busy,
+                &t,
+                cx.listener(move |this, _, _, cx| {
+                    this.merge_into(src, person_id, cx);
+                }),
+            ));
+        } else {
+            actions = actions.child(modal_btn(
+                SharedString::from(format!("ppl-name-{person_id}")),
+                if person.name.is_some() {
+                    s.set_edit_btn
+                } else {
+                    s.people_btn_save_name
+                },
+                person.name.is_none(),
+                self.busy,
+                &t,
+                cx.listener(move |this, _, window, cx| {
+                    this.begin_inline_name(&person_for_edit, window, cx);
+                }),
+            ));
+            if person.name.is_some() && !person.ignored {
+                actions = actions.child(modal_btn(
+                    SharedString::from(format!("ppl-filter-{person_id}")),
+                    s.people_btn_filter,
+                    false,
+                    self.busy,
+                    &t,
+                    cx.listener(move |_, _, _, cx| {
+                        cx.emit(PeopleModalEvent::FilterByPerson(person_for_filter.clone()));
+                    }),
+                ));
+            }
+            actions = actions.child(modal_btn(
+                SharedString::from(format!("ppl-merge-{person_id}")),
+                if is_merging_src {
+                    s.people_btn_merge_cancel
+                } else {
+                    s.people_btn_merge
+                },
+                is_merging_src,
+                self.busy,
+                &t,
+                cx.listener(move |this, _, _, cx| {
+                    this.merging_source_id = if this.merging_source_id == Some(person_id) {
+                        None
+                    } else {
+                        Some(person_id)
+                    };
+                    cx.notify();
+                }),
+            ));
+            let next_ignored = !person.ignored;
+            actions = actions.child(modal_btn(
+                SharedString::from(format!("ppl-ignore-{person_id}")),
+                if person.ignored {
+                    s.people_btn_restore
+                } else {
+                    s.people_btn_ignore
+                },
+                false,
+                self.busy,
+                &t,
+                cx.listener(move |this, _, _, cx| {
+                    this.set_person_ignored(person_id, next_ignored, cx);
+                }),
+            ));
+        }
+
+        div()
+            .id(SharedString::from(format!("ppl-card-{person_id}")))
+            .flex_1()
+            .min_w_0()
+            .h(px(116.0))
+            .p(px(10.0))
+            .bg(t.card)
+            .border_1()
+            .border_color(if is_merging_src || is_editing {
+                t.brass
+            } else {
+                t.border_hairline
+            })
+            .rounded(Theme::radius_panel())
+            .flex()
+            .flex_col()
+            .justify_between()
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .w(px(64.0))
+                            .h(px(64.0))
+                            .flex_shrink_0()
+                            .bg(t.canvas)
+                            .border_1()
+                            .border_color(t.border_hairline)
+                            .rounded(Theme::radius_control())
+                            .overflow_hidden()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .map(|box_el| {
+                                if let Some(im) = avatar_img {
+                                    box_el.child(
+                                        img(im)
+                                            .w(px(64.0))
+                                            .h(px(64.0))
+                                            .object_fit(ObjectFit::Cover),
+                                    )
+                                } else {
+                                    box_el.child(
+                                        div()
+                                            .font_family(FONT_MONO)
+                                            .text_size(px(font_size::SM))
+                                            .text_color(t.text_muted)
+                                            .child("?"),
+                                    )
+                                }
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.0))
+                            .child(
+                                div()
+                                    .font_family(FONT_SANS)
+                                    .text_size(px(font_size::SM))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(if person.name.is_some() {
+                                        t.text_primary
+                                    } else {
+                                        t.text_secondary
+                                    })
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .child(display_name),
+                            )
+                            .child(
+                                div()
+                                    .font_family(FONT_MONO)
+                                    .text_size(px(font_size::XS))
+                                    .text_color(t.brass)
+                                    .font_features(tabular_nums())
+                                    .child(count_label),
+                            )
+                            .when_some(person.tag_slug.clone(), |el, slug| {
+                                el.child(
+                                    div()
+                                        .font_family(FONT_MONO)
+                                        .text_size(px(10.0))
+                                        .text_color(t.text_muted)
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .child(format!("#{slug}")),
+                                )
+                            }),
+                    ),
+            )
+            .child(actions)
+            .into_any_element()
+    }
 }
 
 impl Render for PeopleModal {
@@ -386,256 +607,81 @@ impl Render for PeopleModal {
         let locale: UiLocale = self.nav.read(cx).locale;
         let s = i18n::strings(locale);
         let visible = self.filtered_people();
-        let merging_source = self.merging_source_id;
-        let editing_id = self.editing_person_id;
+        let row_count = visible.len().div_ceil(PEOPLE_COLS);
 
-        let mut grid = div().flex().flex_row().flex_wrap().gap(px(10.0));
-        if visible.is_empty() && !self.loading {
-            grid = grid.child(
-                div()
-                    .w_full()
-                    .py(px(28.0))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .font_family(FONT_MONO)
-                    .text_size(px(font_size::XS))
-                    .text_color(t.text_muted)
-                    .child(s.people_empty),
-            );
+        let editing_person = self
+            .editing_person_id
+            .and_then(|eid| self.people.iter().find(|p| p.id == eid).cloned());
+
+        let body: AnyElement = if visible.is_empty() && !self.loading {
+            div()
+                .flex_1()
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .font_family(FONT_MONO)
+                .text_size(px(font_size::XS))
+                .text_color(t.text_muted)
+                .child(s.people_empty)
+                .into_any_element()
         } else {
-            for person in visible {
-                let person_id = person.id;
-                let is_merging_src = merging_source == Some(person_id);
-                let is_merge_target = merging_source.is_some_and(|src| src != person_id);
-                let is_editing = editing_id == Some(person_id);
-
-                let avatar_img = person.cover_face_id.and_then(|fid| {
-                    let bridge_ref = self.bridge.as_ref();
-                    let lookup = self.thumbs.update(cx, |cache, cx| {
-                        cache.lookup_or_request_face_crop(fid, bridge_ref, cx)
+            let visible_arc = Arc::new(visible);
+            let list = uniform_list(
+                "casier-people-list",
+                row_count,
+                cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
+                    // Protect only the currently visible rows' cover faces in the dedicated face LRU.
+                    let mut viewport_keys = HashSet::new();
+                    for row_idx in range.clone() {
+                        let start = row_idx * PEOPLE_COLS;
+                        let end = (start + PEOPLE_COLS).min(visible_arc.len());
+                        for p in &visible_arc[start..end] {
+                            if let Some(fid) = p.cover_face_id {
+                                viewport_keys
+                                    .insert(ThumbCacheKey::new(fid, "face:crop".to_owned()));
+                            }
+                        }
+                    }
+                    this.thumbs.update(cx, |cache, _| {
+                        cache.set_face_viewport_keys(viewport_keys);
                     });
-                    match lookup {
-                        ThumbLookup::Ready(im) => Some(im),
-                        ThumbLookup::Loading | ThumbLookup::Missing => None,
-                    }
-                });
 
-                let display_name = person
-                    .name
-                    .clone()
-                    .unwrap_or_else(|| s.people_unnamed_label.to_owned());
-                let count_label = format!("{} {}", person.face_count, s.people_faces_unit);
-                let person_for_edit = person.clone();
-                let person_for_filter = person.clone();
-
-                let mut actions = div().flex().flex_row().flex_wrap().gap(px(4.0));
-                if is_merge_target {
-                    let src = merging_source.unwrap_or(person_id);
-                    actions = actions.child(modal_btn(
-                        SharedString::from(format!("ppl-merge-pick-{person_id}")),
-                        s.people_btn_merge_pick,
-                        true,
-                        self.busy,
-                        &t,
-                        cx.listener(move |this, _, _, cx| {
-                            this.merge_into(src, person_id, cx);
-                        }),
-                    ));
-                } else {
-                    actions = actions.child(modal_btn(
-                        SharedString::from(format!("ppl-name-{person_id}")),
-                        if person.name.is_some() {
-                            s.set_edit_btn
-                        } else {
-                            s.people_btn_save_name
-                        },
-                        person.name.is_none(),
-                        self.busy,
-                        &t,
-                        cx.listener(move |this, _, window, cx| {
-                            this.begin_inline_name(&person_for_edit, window, cx);
-                        }),
-                    ));
-                    if person.name.is_some() && !person.ignored {
-                        actions = actions.child(modal_btn(
-                            SharedString::from(format!("ppl-filter-{person_id}")),
-                            s.people_btn_filter,
-                            false,
-                            self.busy,
-                            &t,
-                            cx.listener(move |_, _, _, cx| {
-                                cx.emit(PeopleModalEvent::FilterByPerson(person_for_filter.clone()));
-                            }),
-                        ));
-                    }
-                    actions = actions.child(modal_btn(
-                        SharedString::from(format!("ppl-merge-{person_id}")),
-                        if is_merging_src {
-                            s.people_btn_merge_cancel
-                        } else {
-                            s.people_btn_merge
-                        },
-                        is_merging_src,
-                        self.busy,
-                        &t,
-                        cx.listener(move |this, _, _, cx| {
-                            this.merging_source_id = if this.merging_source_id == Some(person_id) {
-                                None
-                            } else {
-                                Some(person_id)
-                            };
-                            cx.notify();
-                        }),
-                    ));
-                    actions = actions.child(modal_btn(
-                        SharedString::from(format!("ppl-ignore-{person_id}")),
-                        if person.ignored {
-                            s.people_btn_restore
-                        } else {
-                            s.people_btn_ignore
-                        },
-                        false,
-                        self.busy,
-                        &t,
-                        cx.listener(move |this, _, _, cx| {
-                            this.set_person_ignored(person_id, !person.ignored, cx);
-                        }),
-                    ));
-                }
-
-                let mut card = div()
-                    .id(SharedString::from(format!("ppl-card-{person_id}")))
-                    .w(px(210.0))
-                    .p(px(10.0))
-                    .bg(t.card)
-                    .border_1()
-                    .border_color(if is_merging_src || is_editing {
-                        t.brass
-                    } else {
-                        t.border_hairline
-                    })
-                    .rounded(Theme::radius_panel())
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.0))
-                    .child(
-                        div()
+                    let mut rows = Vec::with_capacity(range.len());
+                    for row_idx in range {
+                        let start = row_idx * PEOPLE_COLS;
+                        let end = (start + PEOPLE_COLS).min(visible_arc.len());
+                        let slice = &visible_arc[start..end];
+                        let mut row_el = div()
+                            .w_full()
+                            .h(px(PEOPLE_ROW_HEIGHT))
+                            .pb(px(12.0))
                             .flex()
                             .flex_row()
-                            .items_center()
-                            .gap(px(10.0))
-                            .child(
-                                div()
-                                    .w(px(64.0))
-                                    .h(px(64.0))
-                                    .flex_shrink_0()
-                                    .bg(t.canvas)
-                                    .border_1()
-                                    .border_color(t.border_hairline)
-                                    .rounded(Theme::radius_control())
-                                    .overflow_hidden()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .map(|box_el| {
-                                        if let Some(im) = avatar_img {
-                                            box_el.child(
-                                                img(im)
-                                                    .w(px(64.0))
-                                                    .h(px(64.0))
-                                                    .object_fit(ObjectFit::Cover),
-                                            )
-                                        } else {
-                                            box_el.child(
-                                                div()
-                                                    .font_family(FONT_MONO)
-                                                    .text_size(px(font_size::SM))
-                                                    .text_color(t.text_muted)
-                                                    .child("?"),
-                                            )
-                                        }
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(3.0))
-                                    .child(
-                                        div()
-                                            .font_family(FONT_SANS)
-                                            .text_size(px(font_size::SM))
-                                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                                            .text_color(if person.name.is_some() {
-                                                t.text_primary
-                                            } else {
-                                                t.text_secondary
-                                            })
-                                            .overflow_hidden()
-                                            .whitespace_nowrap()
-                                            .child(display_name),
-                                    )
-                                    .child(
-                                        div()
-                                            .font_family(FONT_MONO)
-                                            .text_size(px(font_size::XS))
-                                            .text_color(t.brass)
-                                            .font_features(tabular_nums())
-                                            .child(count_label),
-                                    )
-                                    .when_some(person.tag_slug.clone(), |el, slug| {
-                                        el.child(
-                                            div()
-                                                .font_family(FONT_MONO)
-                                                .text_size(px(10.0))
-                                                .text_color(t.text_muted)
-                                                .overflow_hidden()
-                                                .whitespace_nowrap()
-                                                .child(format!("#{slug}")),
-                                        )
-                                    }),
-                            ),
-                    )
-                    .child(actions);
+                            .gap(px(10.0));
+                        for p in slice {
+                            row_el = row_el.child(this.render_person_card(p, locale, cx));
+                        }
+                        for _ in slice.len()..PEOPLE_COLS {
+                            row_el = row_el.child(div().flex_1().min_w_0());
+                        }
+                        rows.push(row_el);
+                    }
+                    rows
+                }),
+            )
+            .track_scroll(&self.scroll_handle)
+            .h_full()
+            .w_full();
 
-                if is_editing {
-                    card = card.child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(6.0))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .h(px(26.0))
-                                    .px(px(6.0))
-                                    .bg(t.canvas)
-                                    .border_1()
-                                    .border_color(t.brass)
-                                    .rounded(Theme::radius_control())
-                                    .flex()
-                                    .items_center()
-                                    .child(self.name_input.clone()),
-                            )
-                            .child(modal_btn(
-                                SharedString::from(format!("ppl-save-{person_id}")),
-                                s.people_btn_save_name,
-                                true,
-                                self.busy,
-                                &t,
-                                cx.listener(|this, _, _, cx| this.submit_inline_name(cx)),
-                            )),
-                    );
-                }
-
-                grid = grid.child(card);
-            }
-        }
+            div()
+                .w_full()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .child(list)
+                .into_any_element()
+        };
 
         let unnamed_btn = tab_chip(
             "ppl-tab-unnamed",
@@ -658,6 +704,20 @@ impl Render for PeopleModal {
             &t,
             cx.listener(|this, _, _, cx| this.set_tab(PeopleTab::Ignored, cx)),
         );
+        let singleton_btn = tab_chip(
+            "ppl-toggle-singletons",
+            if self.show_singletons {
+                "1+ faces".to_owned()
+            } else {
+                "2+ faces".to_owned()
+            },
+            self.show_singletons,
+            &t,
+            cx.listener(|this, _, _, cx| {
+                this.show_singletons = !this.show_singletons;
+                this.refresh_from_daemon(cx);
+            }),
+        );
 
         div()
             .id("casier-people-backdrop")
@@ -678,7 +738,7 @@ impl Render for PeopleModal {
                     .id("casier-people-dialog")
                     .w_full()
                     .h_full()
-                    .max_w(px(940.0))
+                    .max_w(px(960.0))
                     .max_h(px(680.0))
                     .bg(t.canvas)
                     .border_1()
@@ -717,7 +777,8 @@ impl Render for PeopleModal {
                                     )
                                     .child(unnamed_btn)
                                     .child(named_btn)
-                                    .child(ignored_btn),
+                                    .child(ignored_btn)
+                                    .child(singleton_btn),
                             )
                             .child(modal_btn(
                                 SharedString::from("ppl-close-btn"),
@@ -730,18 +791,74 @@ impl Render for PeopleModal {
                                 }),
                             )),
                     )
-                    // Scrollable cluster grid
+                    // Inline rename bar docked cleanly above the virtualized list
+                    .when_some(editing_person, |el, person| {
+                        let count_label = format!("{} {}", person.face_count, s.people_faces_unit);
+                        el.child(
+                            div()
+                                .flex_shrink_0()
+                                .px(px(16.0))
+                                .py(px(8.0))
+                                .bg(t.elevated)
+                                .border_b_1()
+                                .border_color(t.brass)
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(10.0))
+                                .child(
+                                    div()
+                                        .font_family(FONT_MONO)
+                                        .text_size(px(font_size::XS))
+                                        .text_color(t.brass)
+                                        .font_features(tabular_nums())
+                                        .child(format!("NAME CLUSTER ({count_label}):")),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .h(px(28.0))
+                                        .px(px(8.0))
+                                        .bg(t.canvas)
+                                        .border_1()
+                                        .border_color(t.brass)
+                                        .rounded(Theme::radius_control())
+                                        .flex()
+                                        .items_center()
+                                        .child(self.name_input.clone()),
+                                )
+                                .child(modal_btn(
+                                    SharedString::from("ppl-inline-save"),
+                                    s.people_btn_save_name,
+                                    true,
+                                    self.busy,
+                                    &t,
+                                    cx.listener(|this, _, _, cx| this.submit_inline_name(cx)),
+                                ))
+                                .child(modal_btn(
+                                    SharedString::from("ppl-inline-cancel"),
+                                    s.set_cancel_edit,
+                                    false,
+                                    false,
+                                    &t,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.editing_person_id = None;
+                                        cx.notify();
+                                    }),
+                                )),
+                        )
+                    })
+                    // Feedback banner + virtualized list container
                     .child(
                         div()
-                            .id("casier-people-scroll")
                             .flex_1()
                             .min_h_0()
                             .w_full()
-                            .overflow_y_scroll()
                             .p(px(16.0))
                             .flex()
                             .flex_col()
-                            .gap(px(12.0))
+                            .gap(px(10.0))
                             .when_some(self.feedback.as_ref(), |el, fb| {
                                 let (col, msg) = match fb {
                                     Ok(m) => (t.status_ok, m.clone()),
@@ -749,6 +866,7 @@ impl Render for PeopleModal {
                                 };
                                 el.child(
                                     div()
+                                        .flex_shrink_0()
                                         .px(px(10.0))
                                         .py(px(6.0))
                                         .bg(t.card)
@@ -761,7 +879,7 @@ impl Render for PeopleModal {
                                         .child(msg),
                                 )
                             })
-                            .child(grid),
+                            .child(body),
                     ),
             )
     }

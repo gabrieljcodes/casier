@@ -15,6 +15,10 @@ use crate::bridge::{CancellableOp, DaemonBridge, ThumbFetchError};
 /// Default maximum number of decoded BGRA thumbnails retained in GPU sprite atlas (~35–45 MiB).
 pub const DEFAULT_THUMB_LRU_CAPACITY: usize = 72;
 
+/// Dedicated LRU capacity for `96×96` BGRA face avatar crops (`160 × 36 KiB ≈ 5.6 MiB` max),
+/// kept separate from grid thumbnails so `PeopleModal` never thrashes or evicts main grid cards.
+pub const DEFAULT_FACE_CROP_LRU_CAPACITY: usize = 160;
+
 /// Longest edge (pixels) decoded for grid card thumbnails to bound VRAM footprint.
 pub const GRID_THUMB_MAX_EDGE: u32 = 384;
 
@@ -308,6 +312,9 @@ pub struct ThumbCacheEntity {
     store: LruThumbStore<Arc<RenderImage>>,
     in_flight_ops: HashMap<ThumbCacheKey, CancellableOp>,
     generation: u64,
+    face_store: LruThumbStore<Arc<RenderImage>>,
+    face_in_flight: HashMap<ThumbCacheKey, CancellableOp>,
+    face_generation: u64,
     drop_hook: Option<DropHook>,
 }
 
@@ -319,6 +326,9 @@ impl ThumbCacheEntity {
             store: LruThumbStore::new(capacity),
             in_flight_ops: HashMap::new(),
             generation: 0,
+            face_store: LruThumbStore::new(DEFAULT_FACE_CROP_LRU_CAPACITY),
+            face_in_flight: HashMap::new(),
+            face_generation: 0,
             drop_hook: None,
         }
     }
@@ -343,19 +353,28 @@ impl ThumbCacheEntity {
         image: Arc<RenderImage>,
         cx: &mut Context<Self>,
     ) {
-        let _ = self.store.finish_ready(key, image);
+        if key.thumb_key.starts_with("face:") {
+            let _ = self.face_store.finish_ready(key, image);
+        } else {
+            let _ = self.store.finish_ready(key, image);
+        }
         cx.notify();
     }
 
     /// Number of decoded textures currently held in the LRU cache.
     #[must_use]
     pub fn ready_len(&self) -> usize {
-        self.store.ready_len()
+        self.store.ready_len() + self.face_store.ready_len()
     }
 
     /// Updates protected viewport keys so visible thumbnails are never evicted mid-scroll.
     pub fn set_viewport_keys(&mut self, keys: HashSet<ThumbCacheKey>) {
         self.store.set_viewport_keys(keys);
+    }
+
+    /// Updates protected viewport keys for visible `PeopleModal` / `SidebarView` face crops.
+    pub fn set_face_viewport_keys(&mut self, keys: HashSet<ThumbCacheKey>) {
+        self.face_store.set_viewport_keys(keys);
     }
 
     /// Invalidates any cached 404 (`Missing`) entry for `item_id` and notifies observers so
@@ -509,7 +528,7 @@ impl ThumbCacheEntity {
     }
 
     /// Looks up a cached `96×96` face avatar crop (`GET /v1/faces/{id}/crop`) or starts a
-    /// deduplicated background decode off the UI thread.
+    /// deduplicated background decode off the UI thread inside the dedicated `face_store` LRU.
     pub fn lookup_or_request_face_crop(
         &mut self,
         face_id: Uuid,
@@ -517,25 +536,25 @@ impl ThumbCacheEntity {
         cx: &mut Context<Self>,
     ) -> ThumbLookup<Arc<RenderImage>> {
         let key = ThumbCacheKey::new(face_id, "face:crop".to_owned());
-        let (lookup, should_fetch) = self.store.lookup_or_begin(&key);
+        let (lookup, should_fetch) = self.face_store.lookup_or_begin(&key);
         if !should_fetch {
             return lookup;
         }
 
         let Some(bridge) = bridge else {
-            self.store.finish_transient_error(&key);
+            self.face_store.finish_transient_error(&key);
             return ThumbLookup::Missing;
         };
 
-        let cache_gen = self.generation;
+        let face_gen = self.face_generation;
         let (op, rx) = bridge.fetch_face_crop_decoded(face_id);
-        self.in_flight_ops.insert(key.clone(), op);
+        self.face_in_flight.insert(key.clone(), op);
 
         cx.spawn(async move |this, cx| {
             let outcome = rx.recv().await;
             let _ = this.update(cx, |cache, cx| {
-                cache.in_flight_ops.remove(&key);
-                if cache.generation != cache_gen {
+                cache.face_in_flight.remove(&key);
+                if cache.face_generation != face_gen {
                     if let Ok(Ok(img)) = outcome {
                         cache.drop_single(img, None, cx);
                     }
@@ -543,16 +562,16 @@ impl ThumbCacheEntity {
                 }
                 match outcome {
                     Ok(Ok(img)) => {
-                        let evicted = cache.store.finish_ready(key, img);
+                        let evicted = cache.face_store.finish_ready(key, img);
                         cache.drop_all(evicted, None, cx);
                         cx.notify();
                     }
                     Ok(Err(ThumbFetchError::NotFound)) => {
-                        cache.store.finish_missing(key);
+                        cache.face_store.finish_missing(key);
                         cx.notify();
                     }
                     Ok(Err(ThumbFetchError::Transient(_))) | Err(_) => {
-                        cache.store.finish_transient_error(&key);
+                        cache.face_store.finish_transient_error(&key);
                     }
                 }
             });
@@ -569,9 +588,9 @@ impl ThumbCacheEntity {
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
-        self.in_flight_ops
-            .retain(|k, _| !k.thumb_key.starts_with("face:"));
-        let evicted = self.store.clear_prefix("face:");
+        self.face_generation = self.face_generation.saturating_add(1);
+        self.face_in_flight.clear();
+        let evicted = self.face_store.clear_all();
         if !evicted.is_empty() {
             self.drop_all(evicted, window, cx);
             cx.notify();
@@ -583,9 +602,12 @@ impl ThumbCacheEntity {
     /// Invoked when switching views/searches or hiding the window.
     pub fn clear_all(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
         self.generation = self.generation.saturating_add(1);
+        self.face_generation = self.face_generation.saturating_add(1);
         // Dropping CancellableOp values aborts all in-flight Tokio fetch/decode tasks.
         self.in_flight_ops.clear();
-        let evicted = self.store.clear_all();
+        self.face_in_flight.clear();
+        let mut evicted = self.store.clear_all();
+        evicted.extend(self.face_store.clear_all());
         self.drop_all(evicted, window, cx);
         cx.notify();
     }
