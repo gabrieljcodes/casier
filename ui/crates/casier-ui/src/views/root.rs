@@ -2550,9 +2550,9 @@ impl Render for CasierShell {
             .on_action(cx.listener(Self::on_grid_left))
             .on_action(cx.listener(Self::on_grid_right))
             .on_drag_move::<DragPathsPayload>(cx.listener(
-                |_this, ev: &gpui::DragMoveEvent<DragPathsPayload>, _window, cx| {
+                |_this, ev: &gpui::DragMoveEvent<DragPathsPayload>, window, cx| {
                     if maybe_promote_wayland_drag(ev.drag(cx), ev.event.position) {
-                        cx.notify();
+                        cx.stop_active_drag(window);
                     }
                 },
             ))

@@ -523,6 +523,21 @@ struct DragIcon {
     surface: wl_surface::WlSurface,
     buffer: wl_buffer::WlBuffer,
     pool: wl_shm_pool::WlShmPool,
+    width: i32,
+    height: i32,
+}
+
+impl DragIcon {
+    /// Attaches and commits the pre-rendered buffer onto the icon surface.
+    ///
+    /// Must be called **after** `wl_data_device.start_drag` so compositors such as Hyprland
+    /// (which attach their `dndSurfaceCommit` map listener inside `initiateDrag`) observe
+    /// the commit and map the icon surface immediately.
+    fn commit(&self) {
+        self.surface.attach(Some(&self.buffer), 0, 0);
+        self.surface.damage_buffer(0, 0, self.width, self.height);
+        self.surface.commit();
+    }
 }
 
 impl Drop for DragIcon {
@@ -537,7 +552,18 @@ pub(crate) struct ExternalDrag {
     source: wl_data_source::WlDataSource,
     bytes: Vec<u8>,
     window: WaylandWindowStatePtr,
+    self_offer: Option<wl_data_offer::WlDataOffer>,
     _icon: Option<DragIcon>,
+}
+
+impl ExternalDrag {
+    fn cleanup(mut self) {
+        if let Some(offer) = self.self_offer.take() {
+            offer.destroy();
+        }
+        self.source.destroy();
+        drop(self._icon);
+    }
 }
 
 thread_local! {
@@ -692,14 +718,13 @@ fn create_drag_icon_surface(
         (),
     );
     let surface = compositor.create_surface(qh, ());
-    surface.attach(Some(&buffer), 0, 0);
-    surface.damage_buffer(0, 0, W as i32, H as i32);
-    surface.commit();
 
     Some(DragIcon {
         surface,
         buffer,
         pool,
+        width: W as i32,
+        height: H as i32,
     })
 }
 
@@ -892,6 +917,11 @@ impl WaylandClientStatePtr {
             icon.as_ref().map(|i| &i.surface),
             serial.as_raw(),
         );
+        // Commit the icon surface AFTER `start_drag` so Hyprland's `dndSurfaceCommit`
+        // listener (installed inside `initiateDrag`) receives the commit and maps the icon.
+        if let Some(ref icon) = icon {
+            icon.commit();
+        }
         if let Some(backend) = surface.backend().upgrade() {
             let _ = backend.flush();
         }
@@ -900,6 +930,7 @@ impl WaylandClientStatePtr {
             source,
             bytes: uri_list.into_bytes(),
             window,
+            self_offer: None,
             _icon: icon,
         });
         true
@@ -2736,6 +2767,11 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                 // Record presses only. Requests referencing this serial (popup grabs,
                 // interactive moves) are declined when given a release serial.
                 if button_state == wl_pointer::ButtonState::Pressed {
+                    // A fresh pointer press means no compositor DnD grab is active; clean up any
+                    // stale outbound drag (e.g. XWayland drops where Hyprland omits `dnd_finished`).
+                    if let Some(stale) = state.external_drag.take() {
+                        stale.cleanup();
+                    }
                     let focused_surface = state
                         .mouse_focused_window
                         .as_ref()
@@ -3097,6 +3133,12 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandClientStatePtr {
         match event {
             // Clipboard
             wl_data_device::Event::DataOffer { id: data_offer } => {
+                // While we own an active outbound drag, self-drag offers are tracked in
+                // `external_drag.self_offer` on `Enter`; keeping them out of `data_offers`
+                // avoids premature eviction calling `offer.destroy()` while alive.
+                if state.external_drag.is_some() {
+                    return;
+                }
                 state.data_offers.push(DataOffer::new(data_offer));
                 if state.data_offers.len() > 2 {
                     // At most we store a clipboard offer and a drag and drop offer.
@@ -3127,11 +3169,20 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandClientStatePtr {
                 state.serial_tracker.update(SerialKind::DataDevice, serial);
                 // Ignore self-drop offers while we are the active outbound drag source so
                 // releasing over casier-ui cancels cleanly without re-ingesting our own files.
-                if state.external_drag.is_some() {
+                //
+                // CRITICAL (Hyprland `~CWLDataOfferResource`): NEVER call `offer.destroy()` here
+                // during `Enter`! Destroying a live (non-dead) DnD offer causes Hyprland to emit
+                // `wl_data_source.dnd_finished` immediately, aborting the entire drag right after
+                // `start_drag`. Instead, reject it (`accept(None)`, `DndAction::None`) and keep
+                // the proxy alive until `wl_data_device.leave` (when Hyprland has already marked
+                // the offer `m_dead = true`) or `dnd_finished`/`cancelled`.
+                if let Some(ext) = state.external_drag.as_mut() {
                     if let Some(offer) = data_offer {
                         offer.accept(serial, None);
                         offer.set_actions(DndAction::None, DndAction::None);
-                        offer.destroy();
+                        if let Some(prev) = ext.self_offer.replace(offer) {
+                            prev.destroy();
+                        }
                     }
                     return;
                 }
@@ -3223,6 +3274,11 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandClientStatePtr {
                 drag_window.handle_input(input);
             }
             wl_data_device::Event::Leave => {
+                if let Some(ext) = state.external_drag.as_mut()
+                    && let Some(self_offer) = ext.self_offer.take()
+                {
+                    self_offer.destroy();
+                }
                 let input = state.drag.handle_leave();
                 drop(state);
                 if let Some((drag_window, input)) = input {
@@ -3258,8 +3314,8 @@ impl Dispatch<wl_data_offer::WlDataOffer, ()> for WaylandClientStatePtr {
         let mut state = client.borrow_mut();
 
         if let wl_data_offer::Event::Offer { mime_type } = event {
-            // Drag and drop
-            if mime_type == FILE_LIST_MIME_TYPE {
+            // Drag and drop: never auto-accept our own outbound self-drag offer.
+            if state.external_drag.is_none() && mime_type == FILE_LIST_MIME_TYPE {
                 let serial = state.serial_tracker.get(SerialKind::DataDevice);
                 let mime_type = mime_type.clone();
                 data_offer.accept(serial.as_raw(), Some(mime_type));
@@ -3310,10 +3366,8 @@ impl Dispatch<wl_data_source::WlDataSource, DataSourceKind> for WaylandClientSta
                 let Some(external_drag) = state.external_drag.take() else {
                     return;
                 };
-                external_drag.source.destroy();
-                drop(external_drag._icon);
-
-                let win = external_drag.window;
+                let win = external_drag.window.clone();
+                external_drag.cleanup();
                 drop(state);
                 // Dispatch Exited + Ended so both GPUI's `active_drag` (if early-promoted) and
                 // `platform_drag` are always cleared cleanly without firing a synthetic click.
