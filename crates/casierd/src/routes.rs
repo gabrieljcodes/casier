@@ -1067,6 +1067,7 @@ async fn ingest_file(
             suggested_filename: req.suggested_filename,
             tags: req.tags,
             category_slug: req.category_slug,
+            ..IngestOptions::default()
         };
         let resp = OrganizerService::ingest_path_with_opts(
             db,

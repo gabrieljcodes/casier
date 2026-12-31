@@ -8,11 +8,12 @@ use casier_core::extract::pdf::render_pdf_cover;
 use casier_core::extract::thumb::load_bounded_image;
 use casier_core::extract::video::extract_video_keyframes;
 use casier_core::fs::inspect::hash_file_blake3;
-use casier_core::fs::pipeline::OrganizerService;
+use casier_core::fs::pipeline::{IngestOptions, OrganizerService};
 use casier_core::fs::symlinks::gc_recent_symlinks;
 use casier_core::inbox::NotifyOutcome;
 use casier_core::watch::{DownloadsWatcher, LibraryReconciler, ReconcileOutcome, WatchConfig};
 use casier_protocol::api::SseEvent;
+use casier_protocol::config::WatchMode;
 use casier_protocol::domain::{
     FileEntry, Item, ItemStatus, Job, JobKind, JobStatus, VectorRecord, VectorSpace,
 };
@@ -159,7 +160,7 @@ fn spawn_downloads_worker(
                 _ = tick.tick() => {
                     let ready = watcher_sm.poll_stabilized(Instant::now());
                     for stabilized in ready {
-                        ingest_stabilized_file(&state, stabilized.path).await;
+                        ingest_stabilized_file(&state, stabilized.path, stabilized.mode).await;
                     }
                 }
             }
@@ -170,7 +171,7 @@ fn spawn_downloads_worker(
     (true, Some(handle))
 }
 
-async fn ingest_stabilized_file(state: &AppState, path: PathBuf) {
+async fn ingest_stabilized_file(state: &AppState, path: PathBuf, mode: WatchMode) {
     let db = state.db.clone();
     let config = state.config();
     let guard = state.guard.clone();
@@ -180,8 +181,19 @@ async fn ingest_stabilized_file(state: &AppState, path: PathBuf) {
         let mut db_guard = db.lock().unwrap_or_else(PoisonError::into_inner);
         let path_str = path.to_string_lossy();
         let existed = files::find_by_current_path(db_guard.conn(), &path_str)?.is_some();
-        let resp =
-            OrganizerService::ingest_path(&mut db_guard, &config, &guard, &path, false, false)?;
+        let opts = IngestOptions {
+            index_only: mode == WatchMode::IndexOnly,
+            ..IngestOptions::default()
+        };
+        let resp = OrganizerService::ingest_path_with_opts(
+            &mut db_guard,
+            &config,
+            &guard,
+            &path,
+            false,
+            false,
+            &opts,
+        )?;
         Ok::<_, casier_core::CoreError>((existed, resp))
     })
     .await;

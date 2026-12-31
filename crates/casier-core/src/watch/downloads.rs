@@ -1,10 +1,11 @@
-//! Non-recursive `~/Downloads` watcher with download-stabilization debouncing.
+//! Multi-directory watcher with download-stabilization debouncing and safety guards.
 
 use std::collections::{BTreeMap, HashMap};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::mpsc;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
+use casier_protocol::config::{WatchDirConfig, WatchMode};
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use notify::event::{AccessKind, AccessMode, ModifyKind, RenameMode};
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
@@ -22,15 +23,41 @@ const TEMP_EXTENSIONS: &[&str] = &[
     "opdownload",
 ];
 
+/// Directory names never entered or indexed during recursive watches.
+const PROTECTED_DIRS: &[&str] = &[
+    ".git",
+    ".hg",
+    ".svn",
+    ".ssh",
+    ".gnupg",
+    "node_modules",
+    "target",
+    ".venv",
+    "venv",
+    "__pycache__",
+    "dist",
+    "build",
+    ".next",
+    ".cache",
+];
+
+/// Secret file extensions always ignored regardless of `ignore_globs`.
+const SECRET_EXTENSIONS: &[&str] = &["pem", "key", "pfx", "p12"];
+
+/// Allowed non-secret `.env` template filenames.
+const ALLOWED_ENV_TEMPLATES: &[&str] = &[".env.example", ".env.sample", ".env.template"];
+
 /// Soft cap before stale (deleted) entries are pruned from the emitted signature cache.
 const MAX_EMITTED_CACHE: usize = 4096;
 
-/// A top-level regular file in `downloads_dir` whose size and mtime stayed unchanged
+/// A regular file inside a watched directory whose size and mtime stayed unchanged
 /// for the configured `quiet_window`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StabilizedFile {
     /// Path to the stabilized regular file.
     pub path: PathBuf,
+    /// Watch policy (`Organize` or `IndexOnly`) inherited from the matching watch root.
+    pub mode: WatchMode,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,54 +70,117 @@ struct FileSignature {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct PendingEntry {
     signature: FileSignature,
+    mode: WatchMode,
     last_change_at: Instant,
 }
 
-/// Non-recursive watcher and stabilization state machine for `downloads_dir`.
+struct CompiledWatchRoot {
+    path: PathBuf,
+    canonical_path: Option<PathBuf>,
+    mode: WatchMode,
+    recursive: bool,
+    ignore_globs: GlobSet,
+}
+
+impl CompiledWatchRoot {
+    fn matches_path(&self, path: &Path) -> bool {
+        let relative = path
+            .strip_prefix(&self.path)
+            .ok()
+            .or_else(|| {
+                self.canonical_path
+                    .as_deref()
+                    .and_then(|canon| path.strip_prefix(canon).ok())
+            });
+        let Some(rel) = relative else {
+            return false;
+        };
+        if rel.as_os_str().is_empty() {
+            return false;
+        }
+        if !self.recursive {
+            return rel.components().count() == 1;
+        }
+        // Reject files nested inside protected directory names.
+        let mut components = rel.components().peekable();
+        while let Some(comp) = components.next() {
+            if components.peek().is_some()
+                && let Component::Normal(name) = comp
+                && let Some(name_str) = name.to_str()
+                && is_protected_dir_name(name_str)
+            {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// Multi-directory watcher and stabilization state machine.
 ///
 /// The OS watch setup (`start_watcher`) is decoupled from the deterministic state
 /// machine (`initial_scan`, `handle_notify_event`, `poll_stabilized`) so tests can
 /// drive stabilization transitions with synthetic `Instant` clocks and no flaky sleeps.
 pub struct DownloadsWatcher {
     downloads_dir: PathBuf,
-    canonical_downloads_dir: Option<PathBuf>,
+    roots: Vec<CompiledWatchRoot>,
     recent_symlinks_dir: PathBuf,
     canonical_recent_dir: Option<PathBuf>,
-    ignore_globs: GlobSet,
     quiet_window: Duration,
     pending: BTreeMap<PathBuf, PendingEntry>,
     emitted: HashMap<PathBuf, FileSignature>,
 }
 
 impl DownloadsWatcher {
-    /// Creates a new `DownloadsWatcher` and compiles `config.ignore_globs`.
+    /// Creates a new `DownloadsWatcher` and compiles global + per-directory `ignore_globs`.
     pub fn new(config: &WatchConfig) -> CoreResult<Self> {
-        let ignore_globs = compile_ignore_globs(&config.ignore_globs)?;
-        let downloads_dir = config.downloads_dir.clone();
-        let canonical_downloads_dir = std::fs::canonicalize(&downloads_dir)
-            .ok()
-            .filter(|c| c != &downloads_dir);
+        let effective_dirs: Vec<WatchDirConfig> = if config.watch_dirs.is_empty() {
+            vec![WatchDirConfig {
+                path: config.downloads_dir.clone(),
+                mode: WatchMode::Organize,
+                recursive: false,
+                ignore_globs: Vec::new(),
+            }]
+        } else {
+            config.watch_dirs.clone()
+        };
+
+        let mut roots = Vec::with_capacity(effective_dirs.len());
+        for entry in effective_dirs {
+            let mut merged_globs = config.ignore_globs.clone();
+            merged_globs.extend(entry.ignore_globs);
+            let ignore_globs = compile_ignore_globs(&merged_globs)?;
+            let canonical_path = std::fs::canonicalize(&entry.path)
+                .ok()
+                .filter(|c| c != &entry.path);
+            roots.push(CompiledWatchRoot {
+                path: entry.path,
+                canonical_path,
+                mode: entry.mode,
+                recursive: entry.recursive,
+                ignore_globs,
+            });
+        }
+
         let recent_symlinks_dir = config.recent_symlinks_dir.clone();
         let canonical_recent_dir = std::fs::canonicalize(&recent_symlinks_dir)
             .ok()
             .filter(|c| c != &recent_symlinks_dir);
 
         Ok(Self {
-            downloads_dir,
-            canonical_downloads_dir,
+            downloads_dir: config.downloads_dir.clone(),
+            roots,
             recent_symlinks_dir,
             canonical_recent_dir,
-            ignore_globs,
             quiet_window: config.quiet_window,
             pending: BTreeMap::new(),
             emitted: HashMap::new(),
         })
     }
 
-    /// Starts a non-recursive `notify::RecommendedWatcher` on `downloads_dir`.
+    /// Starts a `notify::RecommendedWatcher` covering all existing configured watch directories.
     ///
-    /// Events are forwarded to `tx`; the caller must keep the returned watcher alive
-    /// for as long as events should be delivered.
+    /// Missing extra directories are logged and skipped rather than aborting startup.
     pub fn start_watcher(
         &self,
         tx: mpsc::Sender<notify::Result<Event>>,
@@ -102,43 +192,101 @@ impl DownloadsWatcher {
             CoreError::InvalidInput(format!("failed to create downloads watcher: {err}"))
         })?;
 
-        watcher
-            .watch(&self.downloads_dir, RecursiveMode::NonRecursive)
-            .map_err(|err| {
+        let mut watched_count = 0usize;
+        for root in &self.roots {
+            if !root.path.exists() {
+                tracing::warn!(
+                    path = %root.path.display(),
+                    mode = ?root.mode,
+                    "skipping non-existent watch directory"
+                );
+                continue;
+            }
+            let rec_mode = if root.recursive {
+                RecursiveMode::Recursive
+            } else {
+                RecursiveMode::NonRecursive
+            };
+            watcher.watch(&root.path, rec_mode).map_err(|err| {
                 CoreError::InvalidInput(format!(
-                    "failed to watch downloads dir {}: {err}",
-                    self.downloads_dir.display()
+                    "failed to watch directory {}: {err}",
+                    root.path.display()
                 ))
             })?;
+            watched_count += 1;
+            tracing::info!(
+                path = %root.path.display(),
+                mode = ?root.mode,
+                recursive = root.recursive,
+                quiet_window_ms = self.quiet_window.as_millis(),
+                "started directory watcher"
+            );
+        }
 
-        tracing::info!(
-            downloads_dir = %self.downloads_dir.display(),
-            quiet_window_ms = self.quiet_window.as_millis(),
-            "started non-recursive downloads watcher"
-        );
+        if watched_count == 0 {
+            return Err(CoreError::InvalidInput(
+                "no configured watch directory exists".to_owned(),
+            ));
+        }
+
         Ok(watcher)
     }
 
-    /// Scans top-level entries of `downloads_dir` (never descending into subdirectories)
-    /// and enqueues eligible regular files into the stabilization state machine.
-    ///
-    /// Returns the number of newly observed or refreshed pending entries.
+    /// Scans all configured watch directories (never following symlinks and pruning
+    /// protected directories when `recursive` is enabled) and enqueues eligible regular files.
     pub fn initial_scan(&mut self, now: Instant) -> CoreResult<usize> {
-        let read_dir = match std::fs::read_dir(&self.downloads_dir) {
+        let scan_specs: Vec<(PathBuf, bool)> = self
+            .roots
+            .iter()
+            .map(|r| (r.path.clone(), r.recursive))
+            .collect();
+
+        let mut observed = 0usize;
+        for (root_path, recursive) in scan_specs {
+            self.scan_dir(&root_path, recursive, now, &mut observed)?;
+        }
+        Ok(observed)
+    }
+
+    fn scan_dir(
+        &mut self,
+        dir: &Path,
+        recursive: bool,
+        now: Instant,
+        observed: &mut usize,
+    ) -> CoreResult<()> {
+        let read_dir = match std::fs::read_dir(dir) {
             Ok(iter) => iter,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(err) => return Err(CoreError::Io(err)),
         };
 
-        let mut observed = 0usize;
         for entry_res in read_dir {
             let entry = entry_res?;
             let path = entry.path();
-            if self.observe_path(&path, now) {
-                observed += 1;
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            let ft = meta.file_type();
+            if ft.is_symlink() {
+                continue;
+            }
+            if ft.is_dir() {
+                if recursive
+                    && path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|name| !is_protected_dir_name(name))
+                {
+                    self.scan_dir(&path, true, now, observed)?;
+                }
+                continue;
+            }
+            if ft.is_file() && self.observe_path(&path, now) {
+                *observed += 1;
             }
         }
-        Ok(observed)
+        Ok(())
     }
 
     /// Processes a single `notify::Event` against the stabilization state machine.
@@ -178,10 +326,10 @@ impl DownloadsWatcher {
         let mut refresh_updates = Vec::new();
 
         for (path, entry) in &self.pending {
-            if !self.is_eligible_path(path) {
+            let Some(mode) = self.eligible_mode_for_path(path) else {
                 drop_paths.push(path.clone());
                 continue;
-            }
+            };
 
             let Ok(meta) = std::fs::symlink_metadata(path) else {
                 drop_paths.push(path.clone());
@@ -194,34 +342,35 @@ impl DownloadsWatcher {
 
             let current_sig = signature_from_metadata(&meta);
             if current_sig != entry.signature {
-                refresh_updates.push((path.clone(), current_sig));
+                refresh_updates.push((path.clone(), current_sig, mode));
                 continue;
             }
 
             if now.saturating_duration_since(entry.last_change_at) >= self.quiet_window {
-                ready.push((path.clone(), current_sig));
+                ready.push((path.clone(), current_sig, mode));
             }
         }
 
         for path in drop_paths {
             self.forget_path(&path);
         }
-        for (path, sig) in refresh_updates {
+        for (path, sig, mode) in refresh_updates {
             self.emitted.remove(&path);
             self.pending.insert(
                 path,
                 PendingEntry {
                     signature: sig,
+                    mode,
                     last_change_at: now,
                 },
             );
         }
 
         let mut emitted_now = Vec::with_capacity(ready.len());
-        for (path, sig) in ready {
+        for (path, sig, mode) in ready {
             self.pending.remove(&path);
             self.emitted.insert(path.clone(), sig);
-            emitted_now.push(StabilizedFile { path });
+            emitted_now.push(StabilizedFile { path, mode });
         }
 
         if self.emitted.len() > MAX_EMITTED_CACHE {
@@ -244,7 +393,7 @@ impl DownloadsWatcher {
             .min()
     }
 
-    /// Returns the configured downloads directory.
+    /// Returns the configured primary downloads directory.
     pub fn downloads_dir(&self) -> &Path {
         &self.downloads_dir
     }
@@ -256,10 +405,10 @@ impl DownloadsWatcher {
     }
 
     fn observe_path(&mut self, path: &Path, now: Instant) -> bool {
-        if !self.is_eligible_path(path) {
+        let Some(mode) = self.eligible_mode_for_path(path) else {
             self.forget_path(path);
             return false;
-        }
+        };
 
         let Ok(meta) = std::fs::symlink_metadata(path) else {
             self.forget_path(path);
@@ -276,10 +425,11 @@ impl DownloadsWatcher {
         }
 
         match self.pending.get_mut(path) {
-            Some(entry) if entry.signature == sig => false,
+            Some(entry) if entry.signature == sig && entry.mode == mode => false,
             Some(entry) => {
                 self.emitted.remove(path);
                 entry.signature = sig;
+                entry.mode = mode;
                 entry.last_change_at = now;
                 true
             }
@@ -289,6 +439,7 @@ impl DownloadsWatcher {
                     path.to_path_buf(),
                     PendingEntry {
                         signature: sig,
+                        mode,
                         last_change_at: now,
                     },
                 );
@@ -297,34 +448,25 @@ impl DownloadsWatcher {
         }
     }
 
-    fn is_eligible_path(&self, path: &Path) -> bool {
+    fn eligible_mode_for_path(&self, path: &Path) -> Option<WatchMode> {
         if self.is_in_recent_dir(path) {
-            return false;
+            return None;
         }
 
-        let Some(parent) = path.parent() else {
-            return false;
-        };
-        let is_top_level = parent == self.downloads_dir
-            || self
-                .canonical_downloads_dir
-                .as_deref()
-                .is_some_and(|canon| parent == canon);
-        if !is_top_level {
-            return false;
+        let file_name = path.file_name().and_then(|n| n.to_str())?;
+        if file_name.is_empty() || is_secret_filename(file_name) || has_temp_extension(path) {
+            return None;
         }
 
-        let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
-            return false;
-        };
-        if file_name.is_empty() || self.ignore_globs.is_match(file_name) {
-            return false;
+        for root in &self.roots {
+            if root.matches_path(path) {
+                if root.ignore_globs.is_match(file_name) {
+                    return None;
+                }
+                return Some(root.mode);
+            }
         }
-        if has_temp_extension(path) {
-            return false;
-        }
-
-        true
+        None
     }
 
     fn is_in_recent_dir(&self, path: &Path) -> bool {
@@ -348,6 +490,23 @@ fn compile_ignore_globs(patterns: &[String]) -> CoreResult<GlobSet> {
     builder
         .build()
         .map_err(|err| CoreError::InvalidInput(format!("failed to compile ignore globs: {err}")))
+}
+
+fn is_protected_dir_name(name: &str) -> bool {
+    PROTECTED_DIRS.contains(&name)
+}
+
+fn is_secret_filename(file_name: &str) -> bool {
+    let lower = file_name.to_ascii_lowercase();
+    if (lower == ".env" || lower.starts_with(".env."))
+        && !ALLOWED_ENV_TEMPLATES.contains(&lower.as_str())
+    {
+        return true;
+    }
+    Path::new(&lower)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| SECRET_EXTENSIONS.contains(&ext))
 }
 
 fn has_temp_extension(path: &Path) -> bool {

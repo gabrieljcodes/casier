@@ -732,3 +732,38 @@ fn long_stems_over_80_bytes_resolve_collisions_without_infinite_loop() {
     assert_ne!(s2.symlink_path, s3.symlink_path);
     assert_ne!(s1.symlink_path, s3.symlink_path);
 }
+
+#[test]
+fn index_only_ingest_never_moves_or_quarantines() {
+    use casier_core::fs::pipeline::IngestOptions;
+    use std::time::Duration;
+
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let mut cfg = test_config(tmp.path());
+    cfg.general.dry_run = false;
+    let src = cfg.paths.downloads_dir.join("keep_me.pdf");
+    std::fs::create_dir_all(&cfg.paths.downloads_dir).expect("mkdir downloads");
+    std::fs::write(&src, b"%PDF-1.4 index only test").expect("write pdf");
+
+    let mut db = Database::in_memory().expect("db");
+    let guard = SelfWriteGuard::new(Duration::from_secs(30));
+    let opts = IngestOptions {
+        index_only: true,
+        ..IngestOptions::default()
+    };
+
+    let resp = OrganizerService::ingest_path_with_opts(
+        &mut db, &cfg, &guard, &src, true, false, &opts,
+    )
+    .expect("index_only ingest");
+
+    assert_eq!(resp.item.item.status, ItemStatus::Archived);
+    assert_eq!(resp.item.item.metadata_json.get("index_only"), Some(&serde_json::json!(true)));
+    assert!(resp.duplicate_of.is_none());
+    assert!(src.exists(), "index_only file must stay in place");
+
+    let processed = OrganizerService::process_cooling_due(&mut db, &cfg, &guard, i64::MAX)
+        .expect("process cooling");
+    assert_eq!(processed.len(), 0);
+    assert!(src.exists(), "index_only file must remain untouched after cooling");
+}

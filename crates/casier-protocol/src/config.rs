@@ -180,12 +180,43 @@ impl GeneralConfig {
     }
 }
 
+/// Mode controlling how a watched directory handles newly stabilized files.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WatchMode {
+    /// Classify, apply cooling period, and move/quarantine files automatically.
+    #[default]
+    Organize,
+    /// Extract metadata/OCR/embeddings for search without ever moving, renaming, or quarantining.
+    IndexOnly,
+}
+
+/// Configuration for a single watched directory entry in `paths.watch_dirs`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WatchDirConfig {
+    /// Directory path to watch.
+    pub path: PathBuf,
+    /// Whether files are organized (moved) or strictly indexed in place.
+    #[serde(default)]
+    pub mode: WatchMode,
+    /// Walk and watch subdirectories recursively (always skipping symlinks and protected dirs).
+    #[serde(default)]
+    pub recursive: bool,
+    /// Additional glob patterns ignored inside this watched directory.
+    #[serde(default)]
+    pub ignore_globs: Vec<String>,
+}
+
 /// Filesystem paths used by `casier`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PathsConfig {
     /// Watched downloads directory.
     pub downloads_dir: PathBuf,
+    /// Optional list of watched directories with per-directory mode (`organize` or `index_only`).
+    /// When empty, defaults to watching `downloads_dir` non-recursively in `organize` mode.
+    #[serde(default)]
+    pub watch_dirs: Vec<WatchDirConfig>,
     /// Root destination library directory (XDG personal dirs stay untouched).
     pub library_dir: PathBuf,
     /// View directory holding TTL-bounded symlinks to recent downloads.
@@ -208,6 +239,7 @@ impl Default for PathsConfig {
     fn default() -> Self {
         Self {
             downloads_dir: PathBuf::from("~/Downloads"),
+            watch_dirs: Vec::new(),
             library_dir: PathBuf::from("~/Biblioteca"),
             recent_symlinks_dir: PathBuf::from("~/Downloads/Recentes"),
             quarantine_dir: PathBuf::from("~/.local/share/casier/quarantine"),
@@ -223,6 +255,20 @@ impl Default for PathsConfig {
 impl PathsConfig {
     fn validate(&self) -> Result<(), ProtocolError> {
         require_non_empty_path("paths.downloads_dir", &self.downloads_dir)?;
+        let mut seen_watch = BTreeSet::new();
+        for (idx, entry) in self.watch_dirs.iter().enumerate() {
+            let field = format!("paths.watch_dirs[{idx}]");
+            require_non_empty_path(&format!("{field}.path"), &entry.path)?;
+            if !seen_watch.insert(entry.path.clone()) {
+                return Err(ProtocolError::validation(
+                    format!("{field}.path"),
+                    format!("duplicate watch directory `{}`", entry.path.display()),
+                ));
+            }
+            for (gidx, glob) in entry.ignore_globs.iter().enumerate() {
+                validate_glob(&format!("{field}.ignore_globs[{gidx}]"), glob)?;
+            }
+        }
         require_non_empty_path("paths.library_dir", &self.library_dir)?;
         require_non_empty_path("paths.recent_symlinks_dir", &self.recent_symlinks_dir)?;
         require_non_empty_path("paths.quarantine_dir", &self.quarantine_dir)?;
@@ -243,6 +289,22 @@ impl PathsConfig {
         self.expand_all_with_lookup(|var| std::env::var(var).ok())
     }
 
+    /// Returns the effective list of watched directories, falling back to a single
+    /// non-recursive `Organize` entry for `downloads_dir` when `watch_dirs` is empty.
+    #[must_use]
+    pub fn effective_watch_dirs(&self) -> Vec<WatchDirConfig> {
+        if self.watch_dirs.is_empty() {
+            vec![WatchDirConfig {
+                path: self.downloads_dir.clone(),
+                mode: WatchMode::Organize,
+                recursive: false,
+                ignore_globs: Vec::new(),
+            }]
+        } else {
+            self.watch_dirs.clone()
+        }
+    }
+
     /// Expands all paths using a caller-supplied environment lookup function.
     ///
     /// # Errors
@@ -252,8 +314,18 @@ impl PathsConfig {
         &self,
         lookup: impl Fn(&str) -> Option<String>,
     ) -> Result<Self, ProtocolError> {
+        let mut watch_dirs = Vec::with_capacity(self.watch_dirs.len());
+        for entry in &self.watch_dirs {
+            watch_dirs.push(WatchDirConfig {
+                path: expand_path_with_lookup(&entry.path, &lookup)?,
+                mode: entry.mode,
+                recursive: entry.recursive,
+                ignore_globs: entry.ignore_globs.clone(),
+            });
+        }
         Ok(Self {
             downloads_dir: expand_path_with_lookup(&self.downloads_dir, &lookup)?,
+            watch_dirs,
             library_dir: expand_path_with_lookup(&self.library_dir, &lookup)?,
             recent_symlinks_dir: expand_path_with_lookup(&self.recent_symlinks_dir, &lookup)?,
             quarantine_dir: expand_path_with_lookup(&self.quarantine_dir, &lookup)?,

@@ -20,7 +20,8 @@ pub use api::{
 pub use config::{
     AiCpuConfig, AiGpuConfig, CasierConfig, CategoryConfig, GeneralConfig, InboxConfig,
     MirrorConfig, NotesMirrorMode, OcrConfig, OrganizerConfig, PathsConfig, ResolvedRemoteProfile,
-    ServerConfig, UiLocale, VlmProfile, VlmProfileKind, default_categories, default_config_path,
+    ServerConfig, UiLocale, VlmProfile, VlmProfileKind, WatchDirConfig, WatchMode,
+    default_categories, default_config_path,
     default_config_path_with_lookup, default_reserved_tags, default_uds_path,
     default_uds_path_with_lookup, default_vlm_profiles, expand_path, expand_path_with_lookup,
 };

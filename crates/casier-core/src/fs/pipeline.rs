@@ -44,6 +44,8 @@ pub struct IngestOptions {
     pub tags: Vec<String>,
     /// Optional explicit category slug override.
     pub category_slug: Option<String>,
+    /// When `true`, index the file in place without moving, renaming, quarantining, or creating recent symlinks.
+    pub index_only: bool,
 }
 
 /// Stateless organizer pipeline orchestrating inspection, deduplication,
@@ -1137,15 +1139,21 @@ fn prepare_ingest(
     let inspection = inspect_file(path)?;
     let (origin_url, referrer_url, origin_domain) = resolve_ingest_origin(&inspection, opts);
 
-    let (group_id, is_sidecar_of, sidecar_paths) = resolve_sidecar_links(conn, path)?;
-    let canonical = if is_sidecar_of.is_some() {
+    let (group_id, is_sidecar_of, sidecar_paths) = if opts.index_only {
+        (None, None, Vec::new())
+    } else {
+        resolve_sidecar_links(conn, path)?
+    };
+    let canonical = if is_sidecar_of.is_some() || opts.index_only {
         None
     } else {
         files::find_canonical_by_blake3(conn, &inspection.blake3, None)?
     };
     let duplicate_of = canonical.as_ref().map(|entry| entry.item_id);
 
-    let category_slug = if let Some(ref canon) = canonical {
+    let category_slug = if opts.index_only {
+        opts.category_slug.clone()
+    } else if let Some(ref canon) = canonical {
         items::get(conn, canon.item_id)?.and_then(|i| i.category_slug)
     } else if let Some(ref explicit) = opts.category_slug {
         if find_category(config, explicit).is_none() {
@@ -1159,7 +1167,9 @@ fn prepare_ingest(
             .map(|cat| cat.slug.clone())
     };
 
-    let status = if duplicate_of.is_some() || category_slug.is_some() {
+    let status = if opts.index_only {
+        ItemStatus::Archived
+    } else if duplicate_of.is_some() || category_slug.is_some() {
         ItemStatus::Cooling
     } else {
         ItemStatus::QueuedVlm
@@ -1174,9 +1184,13 @@ fn prepare_ingest(
     } else {
         None
     };
-    let metadata_json = match duplicate_of {
-        Some(canon_id) => json!({ "duplicate_of": canon_id.to_string() }),
-        None => json!({}),
+    let metadata_json = if opts.index_only {
+        json!({ "index_only": true })
+    } else {
+        match duplicate_of {
+            Some(canon_id) => json!({ "duplicate_of": canon_id.to_string() }),
+            None => json!({}),
+        }
     };
 
     let item = Item {

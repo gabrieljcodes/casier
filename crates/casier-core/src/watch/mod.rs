@@ -6,7 +6,7 @@ pub mod reconciler;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use casier_protocol::config::CasierConfig;
+use casier_protocol::config::{CasierConfig, WatchDirConfig};
 
 pub use downloads::{DownloadsWatcher, StabilizedFile};
 pub use reconciler::{LibraryReconciler, ReconcileEvent, ReconcileOutcome};
@@ -22,8 +22,10 @@ pub const DEFAULT_REMOVAL_GRACE: Duration = Duration::from_millis(500);
 /// Paths should already be expanded (for example via `CasierConfig::paths.expand_all()`).
 #[derive(Debug, Clone)]
 pub struct WatchConfig {
-    /// Watched downloads directory (observed non-recursively).
+    /// Watched downloads directory (observed non-recursively when `watch_dirs` is empty).
     pub downloads_dir: PathBuf,
+    /// Optional explicit multi-watch directory list with per-directory mode.
+    pub watch_dirs: Vec<WatchDirConfig>,
     /// Root destination library directory (observed recursively).
     pub library_dir: PathBuf,
     /// Directory containing TTL-bounded symlinks to recent downloads (ignored by `DownloadsWatcher`).
@@ -48,7 +50,8 @@ impl WatchConfig {
             .expand_all()
             .unwrap_or_else(|_| config.paths.clone());
         Self {
-            downloads_dir: paths.downloads_dir,
+            downloads_dir: paths.downloads_dir.clone(),
+            watch_dirs: paths.effective_watch_dirs(),
             library_dir: paths.library_dir,
             recent_symlinks_dir: paths.recent_symlinks_dir,
             ignored_subdirs: vec![

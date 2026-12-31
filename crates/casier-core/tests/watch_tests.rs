@@ -42,6 +42,7 @@ fn setup_dirs() -> TestDirs {
 fn watch_config(dirs: &TestDirs, quiet_window: Duration, removal_grace: Duration) -> WatchConfig {
     WatchConfig {
         downloads_dir: dirs.downloads.clone(),
+        watch_dirs: Vec::new(),
         library_dir: dirs.library.clone(),
         recent_symlinks_dir: dirs.recent.clone(),
         ignored_subdirs: Vec::new(),
@@ -851,4 +852,86 @@ fn ignored_subdirs_are_excluded_from_reconcile_full_scan() {
             .current_path,
         ghost_path.to_string_lossy()
     );
+}
+
+#[test]
+fn multi_watch_dirs_respects_mode_and_safety_exclusions() {
+    use casier_protocol::config::{WatchDirConfig, WatchMode};
+
+    let dirs = setup_dirs();
+    let code_dir = dirs.root.path().join("code");
+    let nested_ok = code_dir.join("project");
+    let nested_git = code_dir.join("project/.git");
+    let nested_modules = code_dir.join("project/node_modules");
+    let nested_venv = code_dir.join("project/.venv");
+    let nested_dist = code_dir.join("project/dist");
+    std::fs::create_dir_all(&nested_ok).expect("mkdir project");
+    std::fs::create_dir_all(&nested_git).expect("mkdir .git");
+    std::fs::create_dir_all(&nested_modules).expect("mkdir node_modules");
+    std::fs::create_dir_all(&nested_venv).expect("mkdir .venv");
+    std::fs::create_dir_all(&nested_dist).expect("mkdir dist");
+
+    let dl_file = dirs.downloads.join("photo.png");
+    let code_file = nested_ok.join("notes.md");
+    let env_file = nested_ok.join(".env");
+    let env_example = nested_ok.join(".env.example");
+    let pem_file = nested_ok.join("cert.pem");
+    let git_file = nested_git.join("config");
+    let mod_file = nested_modules.join("pkg.js");
+    let venv_file = nested_venv.join("pyvenv.cfg");
+    let dist_file = nested_dist.join("bundle.js");
+    let sym_file = nested_ok.join("link.md");
+
+    for f in [
+        &dl_file,
+        &code_file,
+        &env_file,
+        &env_example,
+        &pem_file,
+        &git_file,
+        &mod_file,
+        &venv_file,
+        &dist_file,
+    ] {
+        std::fs::write(f, b"hello").expect("write test file");
+    }
+    symlink(&code_file, &sym_file).expect("create symlink");
+
+    let mut cfg = watch_config(&dirs, Duration::from_secs(2), Duration::from_secs(1));
+    cfg.watch_dirs = vec![
+        WatchDirConfig {
+            path: dirs.downloads.clone(),
+            mode: WatchMode::Organize,
+            recursive: false,
+            ignore_globs: Vec::new(),
+        },
+        WatchDirConfig {
+            path: code_dir.clone(),
+            mode: WatchMode::IndexOnly,
+            recursive: true,
+            ignore_globs: Vec::new(),
+        },
+    ];
+
+    let mut watcher = DownloadsWatcher::new(&cfg).expect("create multi watcher");
+    let t0 = Instant::now();
+    let count = watcher.initial_scan(t0).expect("initial scan");
+    assert_eq!(count, 2, "expected only photo.png and notes.md (got {count})");
+
+    let ready = watcher.poll_stabilized(t0 + Duration::from_secs(3));
+    assert_eq!(ready.len(), 2);
+
+    let dl_ev = ready.iter().find(|r| r.path == dl_file).expect("dl file");
+    assert_eq!(dl_ev.mode, WatchMode::Organize);
+
+    let code_ev = ready.iter().find(|r| r.path == code_file).expect("code file");
+    assert_eq!(code_ev.mode, WatchMode::IndexOnly);
+
+    assert!(!ready.iter().any(|r| r.path == env_file));
+    assert!(!ready.iter().any(|r| r.path == pem_file));
+    assert!(!ready.iter().any(|r| r.path == git_file));
+    assert!(!ready.iter().any(|r| r.path == mod_file));
+    assert!(!ready.iter().any(|r| r.path == venv_file));
+    assert!(!ready.iter().any(|r| r.path == dist_file));
+    assert!(!ready.iter().any(|r| r.path == sym_file));
 }

@@ -1127,3 +1127,38 @@ fn marco6_meta_views_and_backwards_compat_dtos() {
     let detail: ItemDetail = serde_json::from_value(legacy_detail_json).expect("legacy detail");
     assert_eq!(detail.sidecars, Vec::new());
 }
+
+#[test]
+fn watch_dirs_config_roundtrip_and_fallback() {
+    use casier_protocol::config::{CasierConfig, WatchMode};
+
+    let defaults = CasierConfig::default();
+    let fallback = defaults.paths.effective_watch_dirs();
+    assert_eq!(fallback.len(), 1);
+    assert_eq!(fallback[0].path, defaults.paths.downloads_dir);
+    assert_eq!(fallback[0].mode, WatchMode::Organize);
+    assert!(!fallback[0].recursive);
+
+    let toml_str = r#"
+[paths]
+downloads_dir = "~/Downloads"
+watch_dirs = [
+  { path = "~/Downloads", mode = "organize", recursive = false },
+  { path = "~/code", mode = "index_only", recursive = true, ignore_globs = ["*.log"] },
+]
+"#;
+    let parsed = CasierConfig::from_toml_str(toml_str).expect("parse watch_dirs toml");
+    assert_eq!(parsed.paths.watch_dirs.len(), 2);
+    assert_eq!(parsed.paths.watch_dirs[1].mode, WatchMode::IndexOnly);
+    assert!(parsed.paths.watch_dirs[1].recursive);
+    assert_eq!(parsed.paths.watch_dirs[1].ignore_globs, vec!["*.log"]);
+
+    let dup_toml = r#"
+[paths]
+watch_dirs = [
+  { path = "~/Downloads", mode = "organize" },
+  { path = "~/Downloads", mode = "index_only" },
+]
+"#;
+    assert!(CasierConfig::from_toml_str(dup_toml).is_err());
+}
