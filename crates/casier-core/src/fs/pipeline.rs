@@ -413,10 +413,36 @@ impl OrganizerService {
             if item.pinned {
                 continue;
             }
-            if let Some(moved) =
-                Self::process_single_cooling_item(db, config, guard, entry.item_id, now_secs)?
-            {
-                results.push(moved);
+            match Self::process_single_cooling_item(db, config, guard, entry.item_id, now_secs) {
+                Ok(Some(moved)) => results.push(moved),
+                Ok(None) => {}
+                Err(CoreError::Io(ref io_err))
+                    if io_err.kind() == std::io::ErrorKind::NotFound =>
+                {
+                    tracing::warn!(
+                        item_id = %entry.item_id,
+                        path = %entry.current_path,
+                        error = %io_err,
+                        "cooling source file disappeared; marking item as missing"
+                    );
+                    let _ = mark_cooling_item_missing(db, entry.item_id, now_secs);
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        item_id = %entry.item_id,
+                        path = %entry.current_path,
+                        error = %err,
+                        "failed to move cooling item; deferring retry"
+                    );
+                    let retry_at = now_secs.saturating_add(60);
+                    let _ = db.with_transaction(|tx| {
+                        if let Some(mut f) = files::get(tx, entry.item_id)? {
+                            f.cooling_until = Some(retry_at);
+                            files::upsert(tx, &f)?;
+                        }
+                        Ok(())
+                    });
+                }
             }
         }
         Ok(results)
@@ -954,6 +980,16 @@ impl OrganizerService {
         let Some(file) = files::get(db.conn(), item_id)? else {
             return Ok(None);
         };
+        let src_path = Path::new(&file.current_path);
+        if !src_path.exists() {
+            tracing::warn!(
+                item_id = %item.id,
+                path = %src_path.display(),
+                "cooling source path missing on disk; marking item as missing"
+            );
+            mark_cooling_item_missing(db, item_id, now_secs)?;
+            return Ok(None);
+        }
         let blake3 = file.blake3.as_deref().unwrap_or_default();
         let is_bundle = item.kind == ItemKind::Bundle || is_bundle_manifest_hash(blake3);
         if is_bundle {
@@ -1227,6 +1263,19 @@ impl OrganizerService {
             item: detail,
         })
     }
+}
+
+fn mark_cooling_item_missing(db: &mut Database, item_id: Uuid, now_secs: i64) -> CoreResult<()> {
+    db.with_transaction(|tx| {
+        if let Some(mut entry) = files::get(tx, item_id)? {
+            entry.cooling_until = None;
+            files::upsert(tx, &entry)?;
+        }
+        if items::get(tx, item_id)?.is_some() {
+            items::set_status(tx, item_id, ItemStatus::Missing, now_secs)?;
+        }
+        Ok(())
+    })
 }
 
 /// Returns `true` if `path` is ignored by `ignore_globs`, internal temp prefix,

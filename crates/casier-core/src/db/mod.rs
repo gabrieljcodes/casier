@@ -198,7 +198,9 @@ fn configure_connection(conn: &Connection, enable_wal: bool) -> CoreResult<()> {
         tracing::debug!(journal_mode = %mode, "configured sqlite journal mode");
         conn.execute_batch("PRAGMA synchronous = NORMAL;")?;
     }
-    conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+    conn.execute_batch(
+        "PRAGMA foreign_keys = ON; PRAGMA cache_size = -8000; PRAGMA temp_store = MEMORY;",
+    )?;
     Ok(())
 }
 

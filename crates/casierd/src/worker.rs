@@ -31,7 +31,7 @@ const WATCH_POLL_INTERVAL: Duration = Duration::from_millis(250);
 const COOLING_TICK_INTERVAL: Duration = Duration::from_secs(5);
 const RECENTS_GC_INTERVAL: Duration = Duration::from_secs(600);
 const CPU_JOB_POLL_INTERVAL: Duration = Duration::from_millis(500);
-const IDLE_UNLOAD_CHECK_INTERVAL: Duration = Duration::from_secs(30);
+const IDLE_UNLOAD_CHECK_INTERVAL: Duration = Duration::from_secs(15);
 pub(crate) const OCR_MARKER: &str = "\n\n[OCR]\n";
 
 /// Spawns the background downloads watcher, library reconciler, Tier 1 CPU job
@@ -437,11 +437,17 @@ fn spawn_cpu_jobs_worker(state: AppState, mut shutdown: watch::Receiver<bool>) -
                     }
                 }
                 _ = poll_tick.tick() => {
+                    let mut processed_any = false;
                     while !*shutdown.borrow() {
                         let worked = process_next_cpu_job(&state).await;
-                        if !worked {
+                        if worked {
+                            processed_any = true;
+                        } else {
                             break;
                         }
+                    }
+                    if processed_any {
+                        casier_core::ai::trim_process_heap();
                     }
                 }
             }

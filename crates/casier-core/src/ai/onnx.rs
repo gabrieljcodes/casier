@@ -51,15 +51,49 @@ fn ensure_ort_initialized() -> CoreResult<()> {
     }
 }
 
+/// Advises the OS allocator (`glibc` on Linux) to release free heap and mmap'd arena pages back to the kernel.
+pub fn trim_process_heap() {
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: `libc::malloc_trim(0)` is thread-safe in glibc and releases unused top-of-heap
+        // and free arena chunks back to the OS without invalidating live allocations.
+        unsafe {
+            let _ = libc::malloc_trim(0);
+        }
+    }
+}
+
 pub(crate) fn build_cpu_session(model_path: &Path, intra_op_threads: usize) -> CoreResult<Session> {
     ensure_ort_initialized()?;
     let threads = intra_op_threads.max(1);
     Session::builder()
         .map_err(|err| CoreError::Validation(format!("ort Session::builder failed: {err}")))?
+        .with_execution_providers([ort::ep::CPU::default().with_arena_allocator(false).build()])
+        .map_err(|err| {
+            CoreError::Validation(format!("ort CPU execution provider failed: {err}"))
+        })?
+        .with_memory_pattern(false)
+        .map_err(|err| {
+            CoreError::Validation(format!("ort disable memory_pattern failed: {err}"))
+        })?
+        .with_prepacking(false)
+        .map_err(|err| CoreError::Validation(format!("ort disable prepacking failed: {err}")))?
+        .with_device_allocated_initializers()
+        .map_err(|err| {
+            CoreError::Validation(format!("ort device_allocated_initializers failed: {err}"))
+        })?
+        .with_parallel_execution(false)
+        .map_err(|err| CoreError::Validation(format!("ort sequential execution failed: {err}")))?
         .with_optimization_level(GraphOptimizationLevel::Level3)
         .map_err(|err| CoreError::Validation(format!("ort optimization level failed: {err}")))?
         .with_intra_threads(threads)
         .map_err(|err| CoreError::Validation(format!("ort intra_op_threads failed: {err}")))?
+        .with_inter_threads(1)
+        .map_err(|err| CoreError::Validation(format!("ort inter_op_threads failed: {err}")))?
+        .with_intra_op_spinning(false)
+        .map_err(|err| CoreError::Validation(format!("ort intra_op_spinning failed: {err}")))?
+        .with_inter_op_spinning(false)
+        .map_err(|err| CoreError::Validation(format!("ort inter_op_spinning failed: {err}")))?
         .commit_from_file(model_path)
         .map_err(|err| {
             CoreError::Validation(format!(
@@ -78,7 +112,18 @@ fn load_tokenizer(path: &Path) -> CoreResult<Tokenizer> {
     })
 }
 
+struct SiglipTextBundle {
+    session: Session,
+    tokenizer: Tokenizer,
+    pad_token_id: u32,
+    eos_token_id: u32,
+    last_used: Instant,
+}
+
 /// CPU-only `SigLIP 2 Base Patch16 256` ONNX Runtime embedder (`vision_model` + `text_model`).
+///
+/// Vision (`~91 MiB`) and text (`~271 MiB` + `tokenizer.json`) sub-sessions are loaded
+/// lazily and independently so background image indexing never loads the text encoder.
 ///
 /// Enforces exact preprocessing:
 /// - Text: `trim().to_lowercase()`, fixed padded length of `64` tokens.
@@ -88,11 +133,12 @@ pub struct Siglip2OrtEmbedder {
     model_id: String,
     dims: usize,
     calibration: SiglipCalibration,
-    vision_session: Mutex<Session>,
-    text_session: Mutex<Session>,
-    tokenizer: Tokenizer,
-    pad_token_id: u32,
-    eos_token_id: u32,
+    vision_path: PathBuf,
+    text_path: PathBuf,
+    tokenizer_path: PathBuf,
+    intra_op_threads: usize,
+    vision_session: Mutex<Option<(Session, Instant)>>,
+    text_session: Mutex<Option<SiglipTextBundle>>,
 }
 
 impl std::fmt::Debug for Siglip2OrtEmbedder {
@@ -101,12 +147,15 @@ impl std::fmt::Debug for Siglip2OrtEmbedder {
             .field("model_id", &self.model_id)
             .field("dims", &self.dims)
             .field("calibration", &self.calibration)
+            .field("vision_loaded", &self.is_vision_subsession_loaded())
+            .field("text_loaded", &self.is_text_subsession_loaded())
             .finish_non_exhaustive()
     }
 }
 
 impl Siglip2OrtEmbedder {
-    /// Loads split `SigLIP` 2 ONNX sessions and tokenizer from `model_dir`.
+    /// Validates split `SigLIP` 2 ONNX artifact paths in `model_dir` and defers
+    /// loading the vision/text sessions until each modality is actually used.
     pub fn load_from_dir(
         model_dir: &Path,
         model_id: impl Into<String>,
@@ -156,42 +205,45 @@ impl Siglip2OrtEmbedder {
                 ))
             })?;
 
-        let tokenizer = load_tokenizer(&tokenizer_path)?;
-        let pad_token_id = tokenizer
-            .get_padding()
-            .map(|p| p.pad_id)
-            .or_else(|| tokenizer.token_to_id("<pad>"))
-            .or_else(|| tokenizer.token_to_id("[PAD]"))
-            .unwrap_or(0);
-        let eos_token_id = tokenizer
-            .token_to_id("</s>")
-            .or_else(|| tokenizer.token_to_id("<eos>"))
-            .unwrap_or(1);
-
         let calibration = SiglipCalibration::load_from_dir(model_dir);
-        let vision_session = build_cpu_session(&vision_path, intra_op_threads)?;
-        let text_session = build_cpu_session(&text_path, intra_op_threads)?;
 
         Ok(Self {
             model_id: model_id.into(),
             dims: SIGLIP2_DIMS,
             calibration,
-            vision_session: Mutex::new(vision_session),
-            text_session: Mutex::new(text_session),
-            tokenizer,
-            pad_token_id,
-            eos_token_id,
+            vision_path,
+            text_path,
+            tokenizer_path,
+            intra_op_threads: intra_op_threads.max(1),
+            vision_session: Mutex::new(None),
+            text_session: Mutex::new(None),
         })
     }
 
-    fn tokenize_fixed_64(&self, text: &str) -> CoreResult<(Vec<i64>, Vec<i64>)> {
+    /// Returns `true` when the vision ONNX sub-session is currently loaded in RAM.
+    #[must_use]
+    pub fn is_vision_subsession_loaded(&self) -> bool {
+        self.vision_session.lock().is_ok_and(|g| g.is_some())
+    }
+
+    /// Returns `true` when the text ONNX sub-session and tokenizer are currently loaded in RAM.
+    #[must_use]
+    pub fn is_text_subsession_loaded(&self) -> bool {
+        self.text_session.lock().is_ok_and(|g| g.is_some())
+    }
+
+    fn tokenize_fixed_64(
+        tokenizer: &Tokenizer,
+        pad_token_id: u32,
+        eos_token_id: u32,
+        text: &str,
+    ) -> CoreResult<(Vec<i64>, Vec<i64>)> {
         let lower = text.trim().to_lowercase();
-        let encoding = self
-            .tokenizer
+        let encoding = tokenizer
             .encode(lower, true)
             .map_err(|err| CoreError::Validation(format!("SigLIP 2 tokenization failed: {err}")))?;
 
-        let mut ids = vec![i64::from(self.pad_token_id); SIGLIP2_MAX_TOKENS];
+        let mut ids = vec![i64::from(pad_token_id); SIGLIP2_MAX_TOKENS];
         let mut mask = vec![0_i64; SIGLIP2_MAX_TOKENS];
 
         let raw_ids = encoding.get_ids();
@@ -204,7 +256,7 @@ impl Siglip2OrtEmbedder {
 
         // Preserve trailing EOS when truncating longer prompts.
         if raw_ids.len() > SIGLIP2_MAX_TOKENS {
-            ids[SIGLIP2_MAX_TOKENS - 1] = i64::from(self.eos_token_id);
+            ids[SIGLIP2_MAX_TOKENS - 1] = i64::from(eos_token_id);
             mask[SIGLIP2_MAX_TOKENS - 1] = 1;
         }
 
@@ -231,13 +283,19 @@ impl VisualEmbedder for Siglip2OrtEmbedder {
             CoreError::Validation(format!("SigLIP 2 pixel tensor build failed: {err}"))
         })?;
 
-        let mut session = self
+        let mut guard = self
             .vision_session
             .lock()
             .map_err(|_| CoreError::Conflict("SigLIP 2 vision session lock poisoned".to_owned()))?;
+        if guard.is_none() {
+            let session = build_cpu_session(&self.vision_path, self.intra_op_threads)?;
+            *guard = Some((session, Instant::now()));
+        }
+        let (session, last_used) = guard.as_mut().expect("vision session just initialized");
+        *last_used = Instant::now();
 
-        let input_name = find_session_input(&session, &["pixel_values", "image"])
-            .unwrap_or_else(|| session_first_input(&session));
+        let input_name = find_session_input(session, &["pixel_values", "image"])
+            .unwrap_or_else(|| session_first_input(session));
         let outputs = session
             .run(vec![(
                 Cow::Owned(input_name),
@@ -255,11 +313,37 @@ impl VisualEmbedder for Siglip2OrtEmbedder {
     }
 
     fn embed_text_visual(&self, text: &str) -> CoreResult<Vec<f32>> {
-        let (ids, mask) = self.tokenize_fixed_64(text)?;
-        let mut session = self
+        let mut guard = self
             .text_session
             .lock()
             .map_err(|_| CoreError::Conflict("SigLIP 2 text session lock poisoned".to_owned()))?;
+        if guard.is_none() {
+            let tokenizer = load_tokenizer(&self.tokenizer_path)?;
+            let pad_token_id = tokenizer
+                .get_padding()
+                .map(|p| p.pad_id)
+                .or_else(|| tokenizer.token_to_id("<pad>"))
+                .or_else(|| tokenizer.token_to_id("[PAD]"))
+                .unwrap_or(0);
+            let eos_token_id = tokenizer
+                .token_to_id("</s>")
+                .or_else(|| tokenizer.token_to_id("<eos>"))
+                .unwrap_or(1);
+            let session = build_cpu_session(&self.text_path, self.intra_op_threads)?;
+            *guard = Some(SiglipTextBundle {
+                session,
+                tokenizer,
+                pad_token_id,
+                eos_token_id,
+                last_used: Instant::now(),
+            });
+        }
+        let bundle = guard.as_mut().expect("text bundle just initialized");
+        bundle.last_used = Instant::now();
+
+        let (ids, mask) =
+            Self::tokenize_fixed_64(&bundle.tokenizer, bundle.pad_token_id, bundle.eos_token_id, text)?;
+        let session = &mut bundle.session;
 
         let input_names: Vec<String> = session
             .inputs()
@@ -304,6 +388,27 @@ impl VisualEmbedder for Siglip2OrtEmbedder {
         )?;
         l2_normalize(&mut vec);
         Ok(vec)
+    }
+
+    fn unload_idle_subsessions(&self, now: Instant, idle_unload: Duration) -> bool {
+        let mut unloaded = false;
+        if let Ok(mut guard) = self.vision_session.lock()
+            && let Some((_, last_used)) = guard.as_ref()
+            && now.saturating_duration_since(*last_used) >= idle_unload
+        {
+            *guard = None;
+            unloaded = true;
+            tracing::info!(model = %self.model_id, "unloaded idle SigLIP 2 vision ONNX sub-session");
+        }
+        if let Ok(mut guard) = self.text_session.lock()
+            && let Some(bundle) = guard.as_ref()
+            && now.saturating_duration_since(bundle.last_used) >= idle_unload
+        {
+            *guard = None;
+            unloaded = true;
+            tracing::info!(model = %self.model_id, "unloaded idle SigLIP 2 text ONNX sub-session");
+        }
+        unloaded
     }
 }
 
@@ -772,14 +877,18 @@ impl LazyCpuAiManager {
     pub fn unload_if_idle(&self, now: Instant, idle_unload: Duration) -> (bool, bool) {
         let mut visual_unloaded = false;
         let mut text_unloaded = false;
+        let mut sub_unloaded = false;
 
         if let Ok(mut guard) = self.visual_slot.lock()
             && let Some(slot) = guard.as_ref()
-            && now.saturating_duration_since(slot.last_used) >= idle_unload
         {
-            *guard = None;
-            visual_unloaded = true;
-            tracing::info!(model = %self.visual_model_id, "unloaded idle visual ONNX session");
+            if now.saturating_duration_since(slot.last_used) >= idle_unload {
+                *guard = None;
+                visual_unloaded = true;
+                tracing::info!(model = %self.visual_model_id, "unloaded idle visual ONNX session");
+            } else {
+                sub_unloaded = slot.embedder.unload_idle_subsessions(now, idle_unload);
+            }
         }
 
         if let Ok(mut guard) = self.text_slot.lock()
@@ -789,6 +898,10 @@ impl LazyCpuAiManager {
             *guard = None;
             text_unloaded = true;
             tracing::info!(model = %self.text_model_id, "unloaded idle text ONNX session");
+        }
+
+        if visual_unloaded || text_unloaded || sub_unloaded {
+            trim_process_heap();
         }
 
         (visual_unloaded, text_unloaded)

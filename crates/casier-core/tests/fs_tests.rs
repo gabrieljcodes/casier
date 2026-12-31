@@ -732,3 +732,54 @@ fn long_stems_over_80_bytes_resolve_collisions_without_infinite_loop() {
     assert_ne!(s2.symlink_path, s3.symlink_path);
     assert_ne!(s1.symlink_path, s3.symlink_path);
 }
+
+#[test]
+fn cooling_due_marks_missing_source_and_continues_moving_valid_items() {
+    let dir = tempdir().unwrap();
+    let cfg = test_config(dir.path());
+    let guard = SelfWriteGuard::default();
+    let mut db = Database::in_memory().unwrap();
+
+    let missing_path = cfg.paths.downloads_dir.join("vanished.pdf");
+    let valid_path = cfg.paths.downloads_dir.join("kept.pdf");
+    std::fs::write(&missing_path, b"%PDF-1.4 vanished").unwrap();
+    std::fs::write(&valid_path, b"%PDF-1.4 kept").unwrap();
+
+    let missing_item =
+        OrganizerService::ingest_path(&mut db, &cfg, &guard, &missing_path, false, false)
+            .unwrap()
+            .item
+            .item;
+    let valid_item =
+        OrganizerService::ingest_path(&mut db, &cfg, &guard, &valid_path, false, false)
+            .unwrap()
+            .item
+            .item;
+
+    // Make both items due immediately.
+    let now = 2_000_000_000_i64;
+    for id in [missing_item.id, valid_item.id] {
+        let mut fe = casier_core::db::repos::files::get(db.conn(), id)
+            .unwrap()
+            .unwrap();
+        fe.cooling_until = Some(now - 10);
+        casier_core::db::repos::files::upsert(db.conn(), &fe).unwrap();
+    }
+
+    // Delete the first file out-of-band before cooling executes.
+    std::fs::remove_file(&missing_path).unwrap();
+
+    let moved = OrganizerService::process_cooling_due(&mut db, &cfg, &guard, now).unwrap();
+    assert_eq!(moved.len(), 1);
+    assert_eq!(moved[0].item.item.id, valid_item.id);
+    assert_eq!(moved[0].item.item.status, ItemStatus::Archived);
+
+    let refreshed_missing = casier_core::db::repos::items::get(db.conn(), missing_item.id)
+        .unwrap()
+        .unwrap();
+    let refreshed_missing_file = casier_core::db::repos::files::get(db.conn(), missing_item.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(refreshed_missing.status, ItemStatus::Missing);
+    assert_eq!(refreshed_missing_file.cooling_until, None);
+}

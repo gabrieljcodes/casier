@@ -853,6 +853,7 @@ impl FaceAiRuntime {
             && now.saturating_duration_since(loaded.last_used) >= idle_unload
         {
             *guard = None;
+            crate::ai::onnx::trim_process_heap();
             tracing::info!("unloaded idle CPU face ONNX sessions");
             return true;
         }

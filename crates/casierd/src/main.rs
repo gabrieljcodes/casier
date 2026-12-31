@@ -5,7 +5,7 @@ use casier_protocol::config::default_config_path;
 use casierd::{load_raw_config, run_daemon_with_config_path};
 use tracing_subscriber::EnvFilter;
 
-#[tokio::main]
+#[tokio::main(worker_threads = 4)]
 async fn main() -> ExitCode {
     let config_path = match parse_args(std::env::args_os().skip(1)) {
         Ok(Some(path)) => path,

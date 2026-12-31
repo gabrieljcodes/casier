@@ -660,8 +660,13 @@ fn real_onnx_siglip2_and_e5_smoke() {
         2,
     )
     .expect("load SigLIP 2 ONNX");
+    assert!(!siglip.is_vision_subsession_loaded());
+    assert!(!siglip.is_text_subsession_loaded());
     let img_emb = siglip.embed_image(&solid_image(200, 40, 40)).expect("img");
+    assert!(siglip.is_vision_subsession_loaded());
+    assert!(!siglip.is_text_subsession_loaded());
     let txt_emb = siglip.embed_text_visual("red square").expect("txt");
+    assert!(siglip.is_text_subsession_loaded());
     assert_eq!(img_emb.len(), SIGLIP2_DIMS);
     assert_eq!(txt_emb.len(), SIGLIP2_DIMS);
 

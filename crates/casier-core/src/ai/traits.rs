@@ -116,6 +116,15 @@ pub trait VisualEmbedder: Send + Sync {
 
     /// Embeds a text query into the shared visual space (L2-normalized).
     fn embed_text_visual(&self, text: &str) -> CoreResult<Vec<f32>>;
+
+    /// Drops any internally cached sub-sessions idle for at least `idle_unload`.
+    fn unload_idle_subsessions(
+        &self,
+        _now: std::time::Instant,
+        _idle_unload: std::time::Duration,
+    ) -> bool {
+        false
+    }
 }
 
 /// Semantic multilingual text embedding provider (e.g. `multilingual-e5-small`).

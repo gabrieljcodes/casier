@@ -785,7 +785,7 @@ impl Default for AiCpuConfig {
         Self {
             visual_model: "siglip2-base-patch16-256".to_owned(),
             text_model: "multilingual-e5-small".to_owned(),
-            idle_unload_secs: 300,
+            idle_unload_secs: 60,
             intra_op_threads: 4,
             max_concurrent_jobs: 2,
             subprocess_timeout_secs: 25,

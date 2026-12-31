@@ -129,18 +129,18 @@ pub const DEFAULT_MODEL_ARTIFACTS: &[ModelArtifact] = &[
         size_bytes: Some(34_363_039),
         size_hint_mib: Some(33),
     },
-    // multilingual-e5-small (universal FP32 ONNX + tokenizer)
+    // multilingual-e5-small (quantized INT8 ONNX + tokenizer)
     ModelArtifact {
         id: "multilingual-e5-small",
         artifact_id: "multilingual-e5-small/model",
         kind: ModelKind::Text,
-        repo_id: "intfloat/multilingual-e5-small",
-        revision: "614241f622f53c4eeff9890bdc4f31cfecc418b3",
-        remote_path: "onnx/model.onnx",
-        local_rel_path: "multilingual-e5-small/model.onnx",
-        expected_sha256: Some("ca456c06b3a9505ddfd9131408916dd79290368331e7d76bb621f1cba6bc8665"),
-        size_bytes: Some(470_268_510),
-        size_hint_mib: Some(448),
+        repo_id: "Xenova/multilingual-e5-small",
+        revision: "761b726dd34fb83930e26aab4e9ac3899aa1fa78",
+        remote_path: "onnx/model_quantized.onnx",
+        local_rel_path: "multilingual-e5-small/model_quantized.onnx",
+        expected_sha256: Some("f80102d3f2a1229f387d3c81909990d8945513e347b0eab049f7de3c6f98c193"),
+        size_bytes: Some(118_308_185),
+        size_hint_mib: Some(113),
     },
     ModelArtifact {
         id: "multilingual-e5-small",

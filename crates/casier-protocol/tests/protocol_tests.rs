@@ -178,6 +178,7 @@ fn default_config_is_valid_and_reflects_approved_defaults() {
     assert_eq!(cfg.ai_cpu.ocr.languages, vec!["eng", "por"]);
     assert_eq!(cfg.ai_cpu.visual_model, "siglip2-base-patch16-256");
     assert_eq!(cfg.ai_cpu.text_model, "multilingual-e5-small");
+    assert_eq!(cfg.ai_cpu.idle_unload_secs, 60);
     assert_eq!(cfg.ai_cpu.max_concurrent_jobs, 2);
     assert_eq!(cfg.ai_cpu.subprocess_timeout_secs, 25);
     assert_eq!(cfg.ai_cpu.pdf_max_pages, 20);
