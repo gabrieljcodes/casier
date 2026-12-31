@@ -21,7 +21,8 @@ pub struct FontLoadReport {
 }
 
 /// Discovers `.ttf`, `.otf`, and `.ttc` font files recursively under `roots`,
-/// pruning redundant multi-face TTC collections, unused `JetBrainsMonoNL` variants,
+/// keeping `Inter.ttc` (static `"Inter"` family) while pruning `InterVariable*`,
+/// unused `JetBrainsMonoNL` variants, variable `JetBrainsMono[*]` fonts,
 /// duplicate `.otf` weights when `.ttf` exists, and unused `JetBrainsMono` weights.
 pub fn collect_font_files(roots: &[PathBuf]) -> Vec<PathBuf> {
     let mut files = Vec::new();
@@ -42,10 +43,10 @@ fn prune_redundant_font_files(files: Vec<PathBuf>) -> Vec<PathBuf> {
         "jetbrainsmono-bolditalic",
     ];
 
-    let has_inter_variable = files.iter().any(|p| {
+    let has_inter_ttc = files.iter().any(|p| {
         p.file_name()
             .and_then(|n| n.to_str())
-            .is_some_and(|n| n.eq_ignore_ascii_case("intervariable.ttf"))
+            .is_some_and(|n| n.eq_ignore_ascii_case("inter.ttc"))
     });
     let has_standard_jetbrains = files.iter().any(|p| {
         p.file_stem()
@@ -61,24 +62,23 @@ fn prune_redundant_font_files(files: Vec<PathBuf>) -> Vec<PathBuf> {
     let mut by_stem: std::collections::BTreeMap<String, PathBuf> =
         std::collections::BTreeMap::new();
     for path in files {
-        let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
         let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
             continue;
         };
-        let name_lower = file_name.to_ascii_lowercase();
         let stem_lower = stem.to_ascii_lowercase();
 
-        if has_inter_variable && (name_lower == "inter.ttc" || stem_lower.starts_with("inter-")) {
+        if has_inter_ttc
+            && (stem_lower.starts_with("intervariable") || stem_lower.starts_with("inter-"))
+        {
             continue;
         }
         if has_standard_jetbrains && stem_lower.starts_with("jetbrainsmononl-") {
             continue;
         }
         if has_jetbrains_regular
-            && stem_lower.starts_with("jetbrainsmono-")
-            && !KEEP_JETBRAINS_STEMS.contains(&stem_lower.as_str())
+            && (stem_lower.starts_with("jetbrainsmono[")
+                || (stem_lower.starts_with("jetbrainsmono-")
+                    && !KEEP_JETBRAINS_STEMS.contains(&stem_lower.as_str())))
         {
             continue;
         }
@@ -215,6 +215,7 @@ mod tests {
             "Inter.ttc",
             "InterVariable.ttf",
             "InterVariable-Italic.ttf",
+            "JetBrainsMono[wght].ttf",
             "JetBrainsMono-Regular.ttf",
             "JetBrainsMonoNL-Regular.ttf",
             "JetBrainsMono-Bold.ttf",
@@ -232,8 +233,7 @@ mod tests {
         assert_eq!(
             names,
             vec![
-                "InterVariable-Italic.ttf",
-                "InterVariable.ttf",
+                "Inter.ttc",
                 "JetBrainsMono-Bold.ttf",
                 "JetBrainsMono-Regular.ttf",
             ]
