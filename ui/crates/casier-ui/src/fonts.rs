@@ -20,14 +20,92 @@ pub struct FontLoadReport {
     pub files_loaded: usize,
 }
 
-/// Discovers `.ttf` and `.otf` font files recursively under `roots`.
+/// Discovers `.ttf`, `.otf`, and `.ttc` font files recursively under `roots`,
+/// pruning redundant multi-face TTC collections, unused `JetBrainsMonoNL` variants,
+/// duplicate `.otf` weights when `.ttf` exists, and unused `JetBrainsMono` weights.
 pub fn collect_font_files(roots: &[PathBuf]) -> Vec<PathBuf> {
     let mut files = Vec::new();
     for root in roots {
         walk_font_dir(root, &mut files);
     }
     files.sort();
-    files
+    prune_redundant_font_files(files)
+}
+
+fn prune_redundant_font_files(files: Vec<PathBuf>) -> Vec<PathBuf> {
+    const KEEP_JETBRAINS_STEMS: &[&str] = &[
+        "jetbrainsmono-regular",
+        "jetbrainsmono-medium",
+        "jetbrainsmono-semibold",
+        "jetbrainsmono-bold",
+        "jetbrainsmono-italic",
+        "jetbrainsmono-bolditalic",
+    ];
+
+    let has_inter_variable = files.iter().any(|p| {
+        p.file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case("intervariable.ttf"))
+    });
+    let has_standard_jetbrains = files.iter().any(|p| {
+        p.file_stem()
+            .and_then(|s| s.to_str())
+            .is_some_and(|s| s.to_ascii_lowercase().starts_with("jetbrainsmono-"))
+    });
+    let has_jetbrains_regular = files.iter().any(|p| {
+        p.file_stem()
+            .and_then(|s| s.to_str())
+            .is_some_and(|s| s.eq_ignore_ascii_case("jetbrainsmono-regular"))
+    });
+
+    let mut by_stem: std::collections::BTreeMap<String, PathBuf> =
+        std::collections::BTreeMap::new();
+    for path in files {
+        let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let name_lower = file_name.to_ascii_lowercase();
+        let stem_lower = stem.to_ascii_lowercase();
+
+        if has_inter_variable && (name_lower == "inter.ttc" || stem_lower.starts_with("inter-")) {
+            continue;
+        }
+        if has_standard_jetbrains && stem_lower.starts_with("jetbrainsmononl-") {
+            continue;
+        }
+        if has_jetbrains_regular
+            && stem_lower.starts_with("jetbrainsmono-")
+            && !KEEP_JETBRAINS_STEMS.contains(&stem_lower.as_str())
+        {
+            continue;
+        }
+
+        let is_ttf = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("ttf"));
+        match by_stem.get(&stem_lower) {
+            Some(existing) => {
+                let existing_is_ttf = existing
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("ttf"));
+                if is_ttf && !existing_is_ttf {
+                    by_stem.insert(stem_lower, path);
+                }
+            }
+            None => {
+                by_stem.insert(stem_lower, path);
+            }
+        }
+    }
+
+    let mut out: Vec<PathBuf> = by_stem.into_values().collect();
+    out.sort();
+    out
 }
 
 fn walk_font_dir(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -121,6 +199,45 @@ mod tests {
         assert_eq!(found.len(), 2);
         assert!(found[0].ends_with("Inter-Regular.ttf"));
         assert!(found[1].ends_with("JetBrainsMono.otf"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prunes_ttc_nl_otf_duplicates_and_unused_jetbrains_weights() {
+        let dir =
+            std::env::temp_dir().join(format!("casier-ui-fonts-prune-{}", uuid::Uuid::now_v7()));
+        let ttf = dir.join("truetype");
+        let otf = dir.join("opentype");
+        fs::create_dir_all(&ttf).expect("create ttf dir");
+        fs::create_dir_all(&otf).expect("create otf dir");
+        for name in [
+            "Inter.ttc",
+            "InterVariable.ttf",
+            "InterVariable-Italic.ttf",
+            "JetBrainsMono-Regular.ttf",
+            "JetBrainsMonoNL-Regular.ttf",
+            "JetBrainsMono-Bold.ttf",
+            "JetBrainsMono-Thin.ttf",
+        ] {
+            fs::write(ttf.join(name), b"fake").unwrap();
+        }
+        fs::write(otf.join("JetBrainsMono-Regular.otf"), b"fake").unwrap();
+
+        let found = collect_font_files(std::slice::from_ref(&dir));
+        let names: Vec<String> = found
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "InterVariable-Italic.ttf",
+                "InterVariable.ttf",
+                "JetBrainsMono-Bold.ttf",
+                "JetBrainsMono-Regular.ttf",
+            ]
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
