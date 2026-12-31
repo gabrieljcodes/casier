@@ -8,6 +8,7 @@ pub mod routes;
 pub mod state;
 pub mod systemd;
 pub mod uds;
+pub mod utcp;
 pub mod worker;
 
 use std::net::SocketAddr;

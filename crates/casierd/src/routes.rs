@@ -59,6 +59,7 @@ const SSE_KEEP_ALIVE_SECS: u64 = 15;
 pub fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/v1/status", get(get_status))
+        .route("/v1/utcp.json", get(get_utcp_manual))
         .route("/v1/meta", get(get_meta))
         .route("/v1/config", get(get_config).patch(patch_config))
         .route("/v1/config/profiles", post(create_profile))
@@ -263,6 +264,10 @@ fn extract_json<T>(res: Result<Json<T>, JsonRejection>) -> Result<T, HttpApiErro
 fn extract_query<T>(res: Result<Query<T>, QueryRejection>) -> Result<T, HttpApiError> {
     res.map(|Query(inner)| inner)
         .map_err(|err| HttpApiError::bad_request(err.body_text()))
+}
+
+async fn get_utcp_manual(State(state): State<AppState>) -> Json<serde_json::Value> {
+    Json(crate::utcp::build_utcp_manual(&state.config()))
 }
 
 async fn get_status(State(state): State<AppState>) -> Result<Json<StatusResponse>, HttpApiError> {

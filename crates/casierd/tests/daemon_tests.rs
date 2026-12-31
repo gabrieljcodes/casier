@@ -2322,3 +2322,41 @@ async fn config_api_redacts_api_keys_hotswaps_local_remote_and_retriages_safely(
     let _ = shutdown_tx.send(true);
     let _ = server.await;
 }
+
+#[tokio::test]
+async fn utcp_manifest_endpoint_returns_valid_manual() {
+    use tower::ServiceExt;
+
+    let dir = TempDir::new().expect("tempdir");
+    let config = test_config(dir.path());
+    let db = Database::open(&config.paths.db_path).expect("open db");
+    let state = AppState::new(
+        Arc::new(config),
+        Arc::new(std::sync::Mutex::new(db)),
+        Arc::new(SelfWriteGuard::default()),
+        None,
+    );
+    let app = casierd::build_router(state);
+    let req = http::Request::builder()
+        .method(Method::GET)
+        .uri("/v1/utcp.json")
+        .body(axum::body::Body::empty())
+        .expect("build request");
+    let resp = app.oneshot(req).await.expect("oneshot");
+    assert_eq!(resp.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+        .await
+        .expect("read body");
+    let body: serde_json::Value = parse_json(&bytes);
+    assert_eq!(body["utcp_version"], "1.0.0");
+    assert_eq!(body["manual_version"], "1.0.0");
+    let names: Vec<&str> = body["tools"]
+        .as_array()
+        .expect("tools array")
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert!(names.contains(&"casier_search"));
+    assert!(names.contains(&"casier_get_item"));
+    assert!(names.contains(&"casier_ingest"));
+}
