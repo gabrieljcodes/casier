@@ -20,7 +20,8 @@ pub use extractors::{
     parse_github_repo,
 };
 pub use mirror::{
-    mirror_filename_for_item, render_markdown_mirror, write_markdown_mirror_atomic,
+    NotesMirrorWatcher, ParsedMirrorNote, mirror_filename_for_item, parse_markdown_mirror,
+    render_markdown_mirror, sync_markdown_mirror_to_db, write_markdown_mirror_atomic,
     yaml_escape_scalar,
 };
 pub use net::{

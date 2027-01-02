@@ -1550,13 +1550,15 @@ impl AiGpuConfig {
     }
 }
 
-/// Direction of the Markdown notes mirror (v1 supports `SQLite -> .md` only).
+/// Direction of the Markdown notes mirror.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NotesMirrorMode {
     /// Export changes strictly from SQLite to `.md` files.
     #[default]
     Unidirectional,
+    /// Export from SQLite to `.md` and sync Obsidian edits (title, tags, body, wikilinks) back to SQLite.
+    Bidirectional,
 }
 
 /// Configuration for derived filesystem mirrors.

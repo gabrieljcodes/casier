@@ -775,3 +775,99 @@ async fn mock_notifier_records_when_available_and_reports_unavailable_when_headl
     assert_eq!(out2, NotifyOutcome::Unavailable);
     assert_eq!(notifier.recorded().len(), 1);
 }
+
+#[test]
+fn obsidian_bidirectional_mirror_roundtrip_and_sync() {
+    use casier_core::inbox::{
+        NotesMirrorWatcher, parse_markdown_mirror, render_markdown_mirror,
+        sync_markdown_mirror_to_db, write_markdown_mirror_atomic,
+    };
+    use casier_protocol::domain::{Item, ItemKind, ItemStatus, TagSource};
+    use notify::Event;
+    use notify::event::{CreateKind, EventKind};
+
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let mirror_dir = tmp.path().join("mirror");
+    std::fs::create_dir_all(&mirror_dir).expect("mkdir mirror");
+
+    let mut db = Database::in_memory().expect("db");
+    let item_id = uuid::Uuid::now_v7();
+    let item = Item {
+        id: item_id,
+        kind: ItemKind::Note,
+        status: ItemStatus::Archived,
+        title: "Initial: Title".to_owned(),
+        summary: String::new(),
+        body_text: "Original body".to_owned(),
+        origin_url: None,
+        referrer_url: None,
+        origin_domain: None,
+        category_slug: None,
+        ai_confidence: None,
+        pinned: false,
+        metadata_json: serde_json::json!({}),
+        created_at: 1_700_000_000,
+        updated_at: 1_700_000_000,
+        mirror_md_path: None,
+    };
+    casier_core::db::repos::items::insert(db.conn(), &item).expect("insert item");
+    casier_core::db::repos::tags::attach(db.conn(), item_id, "old-tag", TagSource::User)
+        .expect("attach tag");
+
+    let rendered = render_markdown_mirror(&item, &["old-tag".to_owned()], &[], None);
+    let parsed = parse_markdown_mirror(&rendered).expect("parse rendered");
+    assert_eq!(parsed.id, item_id);
+    assert_eq!(parsed.title.as_deref(), Some("Initial: Title"));
+    assert_eq!(parsed.tags, vec!["old-tag"]);
+    assert_eq!(parsed.body_text, "Original body");
+
+    let guard = std::sync::Arc::new(SelfWriteGuard::new(std::time::Duration::from_secs(30)));
+    let md_path = write_markdown_mirror_atomic(&mirror_dir, &item, &rendered, &guard)
+        .expect("write mirror");
+
+    // SelfWriteGuard suppresses Casier's own write
+    let watcher = NotesMirrorWatcher::new(mirror_dir.clone(), guard.clone());
+    let ev = Event {
+        kind: EventKind::Create(CreateKind::File),
+        paths: vec![md_path.clone()],
+        attrs: Default::default(),
+    };
+    let suppressed = watcher.handle_notify_event(&mut db, &ev).expect("suppressed");
+    assert!(suppressed.is_empty());
+
+    // Unrelated Obsidian note without Casier id is safely ignored
+    let unrelated = mirror_dir.join("random-obsidian.md");
+    std::fs::write(&unrelated, "# Random Note\nJust a note").expect("write unrelated");
+    assert!(sync_markdown_mirror_to_db(&mut db, &unrelated).expect("sync unrelated").is_none());
+
+    // Simulate Obsidian edit: update title, replace tag, add wikilinks and body text
+    let edited = format!(
+        "---\nid: {item_id}\nkind: note\ntitle: \"Updated Title\"\ntags:\n  - obsidian\n  - new-tag\n---\n\n# Updated Title\n\nEdited body referencing [[Architecture]] and [[Docs|My Docs]].\n"
+    );
+    std::fs::write(&md_path, edited).expect("write edited");
+
+    let updated = sync_markdown_mirror_to_db(&mut db, &md_path).expect("sync edited");
+    assert_eq!(updated, Some(item_id));
+
+    let after = casier_core::db::repos::items::get(db.conn(), item_id)
+        .expect("get item")
+        .expect("exists");
+    assert_eq!(after.title, "Updated Title");
+    assert_eq!(
+        after.body_text,
+        "Edited body referencing [[Architecture]] and [[Docs|My Docs]]."
+    );
+    assert_eq!(
+        after.metadata_json.get("obsidian_wikilinks"),
+        Some(&serde_json::json!(["Architecture", "Docs"]))
+    );
+    let after_tags: Vec<String> = casier_core::db::repos::tags::list_for_item(db.conn(), item_id)
+        .expect("list tags")
+        .into_iter()
+        .map(|t| t.slug)
+        .collect();
+    assert_eq!(after_tags, vec!["new-tag", "obsidian"]);
+
+    // Second sync with no changes is idempotent
+    assert!(sync_markdown_mirror_to_db(&mut db, &md_path).expect("resync").is_none());
+}

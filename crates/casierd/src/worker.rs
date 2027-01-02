@@ -54,7 +54,7 @@ pub fn spawn_background_workers(
     let audio_handle =
         crate::audio_worker::spawn_audio_transcribe_worker(state.clone(), shutdown.clone());
     let reminder_handle = spawn_reminder_worker(state.clone(), shutdown.clone());
-    let maintenance_handle = spawn_maintenance_worker(state.clone(), shutdown);
+    let maintenance_handle = spawn_maintenance_worker(state.clone(), shutdown.clone());
 
     state.set_watcher_active(downloads_started && reconciler_started);
 
@@ -64,6 +64,13 @@ pub fn spawn_background_workers(
     }
     if let Some(h) = reconciler_handle {
         handles.push(h);
+    }
+    if cfg.mirror.notes_mode == casier_protocol::config::NotesMirrorMode::Bidirectional {
+        let mirror_dir = casier_protocol::config::expand_path(&cfg.paths.notes_mirror_dir)
+            .unwrap_or_else(|_| cfg.paths.notes_mirror_dir.clone());
+        if let Some(h) = spawn_notes_mirror_worker(state.clone(), mirror_dir, shutdown.clone()) {
+            handles.push(h);
+        }
     }
     handles.push(cpu_jobs_handle);
     handles.push(gpu_vlm_handle);
@@ -111,6 +118,73 @@ fn bridge_notify_channel(
         tracing::error!(thread = thread_name, error = %err, "failed to spawn notify bridge thread");
     }
     (std_tx, tokio_rx)
+}
+
+fn spawn_notes_mirror_worker(
+    state: AppState,
+    mirror_dir: PathBuf,
+    mut shutdown: watch::Receiver<bool>,
+) -> Option<JoinHandle<()>> {
+    if let Err(err) = std::fs::create_dir_all(&mirror_dir) {
+        tracing::warn!(path = %mirror_dir.display(), error = %err, "failed to create notes_mirror_dir");
+        return None;
+    }
+    let mirror_watcher =
+        casier_core::inbox::NotesMirrorWatcher::new(mirror_dir.clone(), state.guard.clone());
+    let (std_tx, mut notify_rx) = bridge_notify_channel("casier-notes-mirror-notify");
+    let os_watcher = match mirror_watcher.start_watcher(std_tx) {
+        Ok(w) => w,
+        Err(err) => {
+            tracing::error!(path = %mirror_dir.display(), error = %err, "failed to start notes mirror watcher");
+            return None;
+        }
+    };
+
+    Some(tokio::spawn(async move {
+        let _os_watcher = os_watcher;
+        loop {
+            tokio::select! {
+                _ = shutdown.changed() => {
+                    if *shutdown.borrow() {
+                        break;
+                    }
+                }
+                maybe_ev = notify_rx.recv() => {
+                    match maybe_ev {
+                        Some(Ok(event)) => {
+                            let db = state.db.clone();
+                            let watcher_ref = mirror_watcher.clone();
+                            let updated = tokio::task::spawn_blocking(move || {
+                                let mut db_guard = db.lock().unwrap_or_else(PoisonError::into_inner);
+                                watcher_ref.handle_notify_event(&mut db_guard, &event)
+                            })
+                            .await;
+                            match updated {
+                                Ok(Ok(ids)) => {
+                                    for item_id in ids {
+                                        state.publish_event(SseEvent::ItemUpdated {
+                                            item_id,
+                                            status: ItemStatus::Archived,
+                                        });
+                                    }
+                                }
+                                Ok(Err(err)) => {
+                                    tracing::warn!(error = %err, "failed to sync obsidian mirror edit");
+                                }
+                                Err(join_err) => {
+                                    tracing::error!(error = %join_err, "notes mirror sync task panicked");
+                                }
+                            }
+                        }
+                        Some(Err(err)) => {
+                            tracing::warn!(error = %err, "notes mirror watcher error event");
+                        }
+                        None => break,
+                    }
+                }
+            }
+        }
+    }))
 }
 
 fn spawn_downloads_worker(
