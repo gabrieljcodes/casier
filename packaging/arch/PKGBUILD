@@ -1,0 +1,64 @@
+# Maintainer: gabrieljcodes
+pkgname=casier-git
+pkgver=0.1.0.r0.g0b80e23
+pkgrel=1
+pkgdesc='Local-first Downloads organizer, hybrid search daemon, and native GPUI desktop app'
+arch=('x86_64')
+url='https://github.com/gabrieljcodes/casier'
+license=('AGPL-3.0-only')
+depends=(
+  'gcc-libs'
+  'glibc'
+  'onnxruntime'
+  'sqlite'
+)
+makedepends=(
+  'cargo'
+  'git'
+  'pkgconf'
+)
+optdepends=(
+  'ffmpeg: video keyframe extraction and thumbnails'
+  'ggml-cuda: CUDA GPU acceleration for llama-server VLM profiles'
+  'llama-cpp: local VLM server (llama-server)'
+  'poppler: PDF text extraction and cover rendering'
+  'tesseract: OCR text extraction for images and scanned PDFs'
+  'tesseract-data-eng: English OCR language data'
+  'tesseract-data-por: Portuguese OCR language data'
+  'yt-dlp: video metadata extraction for Inbox URL captures'
+)
+provides=('casier')
+conflicts=('casier')
+source=("git+${url}.git")
+sha256sums=('SKIP')
+
+pkgver() {
+  cd "${srcdir}/casier"
+  printf "0.1.0.r%s.g%s" "$(git rev-list --count HEAD)" "$(git rev-parse --short=7 HEAD)"
+}
+
+build() {
+  cd "${srcdir}/casier"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo build --release --locked --workspace
+
+  cd "${srcdir}/casier/ui"
+  cargo build --release --locked
+}
+
+package() {
+  cd "${srcdir}/casier"
+  install -Dm755 "target/release/casier" "${pkgdir}/usr/bin/casier"
+  install -Dm755 "target/release/casierd" "${pkgdir}/usr/bin/casierd"
+  install -Dm755 "ui/target/release/casier-ui" "${pkgdir}/usr/bin/casier-ui"
+
+  install -Dm644 "packaging/systemd/casierd.service" \
+    "${pkgdir}/usr/lib/systemd/user/casierd.service"
+  sed -i \
+    -e 's|^ExecStart=casierd$|ExecStart=/usr/bin/casierd|' \
+    -e '/^Environment=RUST_LOG=info$/a Environment=ORT_DYLIB_PATH=/usr/lib/libonnxruntime.so' \
+    "${pkgdir}/usr/lib/systemd/user/casierd.service"
+
+  install -Dm644 "LICENSE" "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+}
